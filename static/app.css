@@ -1493,10 +1493,8 @@ ol.lrows { padding: 0; margin: 0; list-style: none; gap: 0; }
   .proj-tabs { display: none; }
 }
 
-/* Usage as one page (the owner, 2026-11-23, D-238): Tasks by cost as a card beside How big a
-   window is, every task in a dialog (/usage/tasks). */
-.usage-pair { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); gap: 16px; align-items: start; }
-.usage-pair > :only-child { grid-column: 1 / -1; }
+/* Usage as one page (the owner, 2026-11-23, D-238): Tasks by cost as a card, every task in a dialog
+   (/usage/tasks). */
 .tk-table.nums tbody th[scope=row] { font-weight: 400; white-space: normal; }
 .tk-table th[scope=row] a { color: var(--ink); text-decoration: none; }
 .tk-table th[scope=row] a:hover { color: var(--accent); }
@@ -1512,7 +1510,6 @@ ol.lrows { padding: 0; margin: 0; list-style: none; gap: 0; }
 .tk-out th[scope=row] { color: var(--ink2); }
 .tk-note { margin-top: 14px; }
 .only-phone.tk-ph { display: none; }
-@media (max-width: 1100px) { .usage-pair { grid-template-columns: minmax(0, 1fr); } }
 @media (max-width: 700px) {
   .only-phone.tk-ph { display: block; margin-top: 2px; font-size: var(--fs-sub); }
   .cbar { width: 40px; }

@@ -1111,6 +1111,7 @@ async fn the_usage_page_shows_the_plan_and_the_cost() {
         !page.contains("at API prices ≈") && !page.contains("mp-est"),
         "no estimate box under the meters (D-296): {page}"
     );
+    assert!(!page.contains("How big a window is") && !page.contains("est-h"), "no window card (D-297): {page}");
     assert!(
         page.contains("42%") && page.contains("81%") && page.contains(r#"<div class="meter" role="meter""#),
         "{page}"
@@ -5399,7 +5400,7 @@ fn two_column_pages_end_level() {
             let class = &t[i + 7..i + 7 + t[i + 7..].find('"').unwrap()];
             let first = class.split([' ', '{']).next().unwrap_or("");
             // The dashboard's side holds no cards and the conversations fill the window already.
-            let two_columns = matches!(first, "ov-lay" | "plan-lay" | "npage" | "usage-pair")
+            let two_columns = matches!(first, "ov-lay" | "plan-lay" | "npage")
                 || (first == "split" && !class.starts_with("split conv") && name != "dashboard.html");
             if two_columns {
                 assert!(class.split([' ', '{']).any(|c| c == "level"), "{name}: class=\"{class}\" ends level");
@@ -5407,7 +5408,7 @@ fn two_column_pages_end_level() {
             }
         }
     }
-    assert_eq!(seen.into_iter().collect::<Vec<_>>(), ["npage", "ov-lay", "plan-lay", "split", "usage-pair"]);
+    assert_eq!(seen.into_iter().collect::<Vec<_>>(), ["npage", "ov-lay", "plan-lay", "split"]);
     let record = std::fs::read_to_string(root.join("templates/record.html")).unwrap();
     assert!(record.contains(r#"<div class="split rec-lay level">"#));
 }
