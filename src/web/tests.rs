@@ -1108,6 +1108,10 @@ async fn the_usage_page_shows_the_plan_and_the_cost() {
     assert!(page.contains(r#"<button class="ibtn" type="submit""#) && page.contains("newest call"), "{page}");
     assert!(!page.contains("Tokens and their cost at API prices"), "the subtitle is gone");
     assert!(
+        !page.contains("at API prices ≈") && !page.contains("mp-est"),
+        "no estimate box under the meters (D-296): {page}"
+    );
+    assert!(
         page.contains("42%") && page.contains("81%") && page.contains(r#"<div class="meter" role="meter""#),
         "{page}"
     );

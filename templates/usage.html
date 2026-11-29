@@ -39,7 +39,6 @@
       <div class="meter" role="meter" aria-valuenow="{{ m.width }}" aria-valuemin="0" aria-valuemax="100" aria-label="{{ m.label }}: {{ m.pct }} used"><i style="width: {{ m.width }}%"{% if m.warn %} class="warn"{% endif %}></i><span class="mark" style="left: 80%" title="80%: a push"></span></div>
       {% endif %}
       <p class="mp-sofar"><span class="sub">So far</span> <span class="mono">{{ m.so_far }}</span> <span class="sub">· {{ m.so_far_sub }}</span></p>
-      <p class="mp-est">{{ crate::web::icons::icon("info")|safe }}<span>{{ m.estimate }}</span>{% if !m.basis.is_empty() %}<span class="sub">{{ m.basis }}</span>{% endif %}</p>
     </div>
     {% endfor %}
   </div>

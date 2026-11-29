@@ -153,9 +153,6 @@ struct Meter {
     reset: String,
     so_far: String,
     so_far_sub: String,
-    /// "100% ≈ $250 at API prices ≈ 10.3M new tokens", and what it's based on.
-    estimate: String,
-    basis: String,
     /// The Week's pace, drawn as a burn-up chart instead of the bar (D-295).
     pace: Option<WeekPace>,
 }
@@ -790,8 +787,8 @@ struct PlanData {
     /// Tokens since the current 5-hour window and week began.
     five_now: Tokens,
     week_now: Tokens,
+    /// Finished 5-hour windows, for "How big a window is".
     five_past: Vec<(crate::plan::Past, Tokens)>,
-    week_past: Vec<(crate::plan::Past, Tokens)>,
     /// The samples in the chart's range, for the strip.
     samples: Vec<crate::plan::Sample>,
     /// The week's pace, while a week runs.
@@ -819,16 +816,11 @@ fn plan_data(c: &rusqlite::Connection, now: i64, from: i64, to: i64) -> anyhow::
     for p in crate::plan::past(c, true, now, 12)? {
         five_past.push((p, total(p.start, p.end)?));
     }
-    let mut week_past = Vec::new();
-    for p in crate::plan::past(c, false, now, 6)? {
-        week_past.push((p, total(p.start, p.end)?));
-    }
     Ok(PlanData {
         latest,
         five_now,
         week_now,
         five_past,
-        week_past,
         samples: crate::plan::between(c, from, to)?,
         pace: crate::plan::week_pace(c, now)?,
     })
@@ -852,15 +844,14 @@ fn until(t: i64, now: i64) -> String {
 fn plan_view(p: &PlanData, now: i64, tz: &Tz) -> (Vec<Meter>, Vec<EstRow>, (String, String)) {
     let mut meters = Vec::new();
     if let Some(s) = p.latest {
-        for (label, pct, reset, so_far, past, five) in [
-            ("5 hours", s.five_pct, s.five_reset, &p.five_now, &p.five_past, true),
-            ("Week", s.week_pct, s.week_reset, &p.week_now, &p.week_past, false),
+        for (label, pct, reset, so_far, five) in [
+            ("5 hours", s.five_pct, s.five_reset, &p.five_now, true),
+            ("Week", s.week_pct, s.week_reset, &p.week_now, false),
         ] {
             let (Some(pct), Some(reset)) = (pct, reset) else { continue };
             let over = reset <= now;
             let pct = if over { 0.0 } else { pct };
             let when = if five { tz.hm(reset) } else { tz.short(reset) };
-            let est = crate::usage_report::estimate(past, so_far, pct, five);
             meters.push(Meter {
                 label,
                 pct: format!("{pct:.0}%"),
@@ -873,13 +864,6 @@ fn plan_view(p: &PlanData, now: i64, tz: &Tz) -> (Vec<Meter>, Vec<EstRow>, (Stri
                 } else {
                     format!("{} new tokens · {} cache reads", short(so_far.new_tokens()), short(so_far.cache_read))
                 },
-                estimate: match &est {
-                    Some((u, t, _)) => {
-                        format!("100% ≈ {} at API prices ≈ {} new tokens", crate::prices::dollars(*u), short(*t as i64))
-                    }
-                    None => "100%: known once the window is 5% used".into(),
-                },
-                basis: est.map(|e| e.2).unwrap_or_default(),
                 pace: if five || over { None } else { p.pace.as_ref().map(|x| week_pace(x, tz)) },
             });
         }

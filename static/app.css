@@ -1233,9 +1233,6 @@ ol.lrows { padding: 0; margin: 0; list-style: none; gap: 0; }
 .mp-top .ink { color: var(--ink); }
 .mp-pct { display: flex; align-items: flex-end; gap: 10px; }
 .mp-sofar { margin: 4px 0 0; font-size: var(--fs-sm); }
-.mp-est { margin: 0; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 10px 12px; border-radius: var(--r-md); background: var(--accent-bg); border: 1px solid var(--accent-line); font-size: var(--fs-sm); }
-.mp-est .i { width: var(--ic); height: var(--ic); color: var(--hover); flex: none; }
-.mp-est .sub { margin-left: auto; }
 .pct-strip { margin-top: 14px; }
 .pct-strip .pct-title { display: block; margin-bottom: 4px; }
 .pct-strip .y-max { display: none; }
