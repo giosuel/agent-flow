@@ -153,9 +153,6 @@ struct Meter {
     reset: String,
     so_far: String,
     so_far_sub: String,
-    /// "100% ≈ $250 at API prices ≈ 10.3M new tokens", and what it's based on.
-    estimate: String,
-    basis: String,
     /// The Week's pace, drawn as a burn-up chart instead of the bar (D-295).
     pace: Option<WeekPace>,
 }
@@ -352,19 +349,6 @@ fn week_pace(p: &crate::plan::Pace, tz: &Tz) -> WeekPace {
     }
 }
 
-/// A finished 5-hour window in "How big a window is".
-struct EstRow {
-    /// Raw values to sort by: when it started, % used, cost, cost per 1%, new tokens per 1%.
-    v: (i64, f64, f64, f64, f64),
-    day: String,
-    span: String,
-    used: String,
-    limit: String,
-    cost: String,
-    per_pct: String,
-    tokens_per_pct: String,
-}
-
 struct TaskRow {
     /// Counted against a task, not "Not in a task".
     in_task: bool,
@@ -432,8 +416,6 @@ struct UsagePage {
     /// The plan's % under the bars: its title and chart, empty without samples.
     strip: String,
     strip_title: String,
-    est_rows: Vec<EstRow>,
-    est_median: (String, String),
     /// Calls of models without a price in this window, not in the cost.
     unpriced: i64,
 }
@@ -618,7 +600,7 @@ async fn page(
             k => format!("metric={k}&"),
         }
     );
-    let (meters, est_rows, est_median) = plan_view(&plan, now, &tz);
+    let meters = plan_view(&plan, now, &tz);
     render(UsagePage {
         reading: super::READING.load(std::sync::atomic::Ordering::Relaxed),
         nav: nav(&state, &actor, "/usage").await,
@@ -666,8 +648,6 @@ async fn page(
             charts::percent_line("the plan's % used", &labels, &strip_values(&plan.samples, &bounds, day.is_some()))
         },
         meters,
-        est_rows,
-        est_median,
         unpriced: window.unpriced,
     })
 }
@@ -790,8 +770,6 @@ struct PlanData {
     /// Tokens since the current 5-hour window and week began.
     five_now: Tokens,
     week_now: Tokens,
-    five_past: Vec<(crate::plan::Past, Tokens)>,
-    week_past: Vec<(crate::plan::Past, Tokens)>,
     /// The samples in the chart's range, for the strip.
     samples: Vec<crate::plan::Sample>,
     /// The week's pace, while a week runs.
@@ -815,20 +793,10 @@ fn plan_data(c: &rusqlite::Connection, now: i64, from: i64, to: i64) -> anyhow::
     };
     let five_now = since(latest.and_then(|s| s.five_reset), FIVE_HOURS)?;
     let week_now = since(latest.and_then(|s| s.week_reset), WEEK)?;
-    let mut five_past = Vec::new();
-    for p in crate::plan::past(c, true, now, 12)? {
-        five_past.push((p, total(p.start, p.end)?));
-    }
-    let mut week_past = Vec::new();
-    for p in crate::plan::past(c, false, now, 6)? {
-        week_past.push((p, total(p.start, p.end)?));
-    }
     Ok(PlanData {
         latest,
         five_now,
         week_now,
-        five_past,
-        week_past,
         samples: crate::plan::between(c, from, to)?,
         pace: crate::plan::week_pace(c, now)?,
     })
@@ -848,19 +816,18 @@ fn until(t: i64, now: i64) -> String {
     }
 }
 
-/// The plan card's two meters and "How big a window is", from the samples.
-fn plan_view(p: &PlanData, now: i64, tz: &Tz) -> (Vec<Meter>, Vec<EstRow>, (String, String)) {
+/// The plan card's two meters, from the samples.
+fn plan_view(p: &PlanData, now: i64, tz: &Tz) -> Vec<Meter> {
     let mut meters = Vec::new();
     if let Some(s) = p.latest {
-        for (label, pct, reset, so_far, past, five) in [
-            ("5 hours", s.five_pct, s.five_reset, &p.five_now, &p.five_past, true),
-            ("Week", s.week_pct, s.week_reset, &p.week_now, &p.week_past, false),
+        for (label, pct, reset, so_far, five) in [
+            ("5 hours", s.five_pct, s.five_reset, &p.five_now, true),
+            ("Week", s.week_pct, s.week_reset, &p.week_now, false),
         ] {
             let (Some(pct), Some(reset)) = (pct, reset) else { continue };
             let over = reset <= now;
             let pct = if over { 0.0 } else { pct };
             let when = if five { tz.hm(reset) } else { tz.short(reset) };
-            let est = crate::usage_report::estimate(past, so_far, pct, five);
             meters.push(Meter {
                 label,
                 pct: format!("{pct:.0}%"),
@@ -873,38 +840,11 @@ fn plan_view(p: &PlanData, now: i64, tz: &Tz) -> (Vec<Meter>, Vec<EstRow>, (Stri
                 } else {
                     format!("{} new tokens · {} cache reads", short(so_far.new_tokens()), short(so_far.cache_read))
                 },
-                estimate: match &est {
-                    Some((u, t, _)) => {
-                        format!("100% ≈ {} at API prices ≈ {} new tokens", crate::prices::dollars(*u), short(*t as i64))
-                    }
-                    None => "100%: known once the window is 5% used".into(),
-                },
-                basis: est.map(|e| e.2).unwrap_or_default(),
                 pace: if five || over { None } else { p.pace.as_ref().map(|x| week_pace(x, tz)) },
             });
         }
     }
-    let rows = p
-        .five_past
-        .iter()
-        .filter(|(w, _)| w.peak >= 1.0)
-        .take(6)
-        .map(|(w, t)| EstRow {
-            v: (w.start, w.peak, t.usd(), t.usd() / w.peak.max(1.0), t.new_tokens() as f64 / w.peak.max(1.0)),
-            day: tz.date(w.start),
-            span: format!("{}–{}", tz.hm(w.start), tz.hm(w.end)),
-            used: format!("{:.0}%", w.peak),
-            limit: w.limit_at.map(|a| format!("limit {}", tz.hm(a))).unwrap_or_default(),
-            cost: cost_of(t),
-            per_pct: crate::prices::dollars(t.usd() / w.peak.max(1.0)),
-            tokens_per_pct: short((t.new_tokens() as f64 / w.peak.max(1.0)) as i64),
-        })
-        .collect();
-    let median = match crate::usage_report::estimate(&p.five_past, &Tokens::default(), 0.0, true) {
-        Some((u, t, _)) => (crate::prices::dollars(u / 100.0), short((t / 100.0) as i64)),
-        None => (String::new(), String::new()),
-    };
-    (meters, rows, median)
+    meters
 }
 
 /// The strip's values: the last sample in each bar's span (the week's % for days, the 5 hours'
