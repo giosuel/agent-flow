@@ -1121,6 +1121,7 @@ async fn the_usage_page_shows_the_plan_and_the_cost() {
     // 81% used with 84% of the week gone: behind an even pace, and it lasts at this pace (D-295).
     assert!(page.contains(r#"<span class="chip ok pace-chip""#) && page.contains(">3 points behind<"), "{page}");
     assert!(page.contains("<strong>lasts until the reset</strong>, ending near 9"), "{page}");
+    assert!(page.contains(r#"<span class="sub">resets <span class="ink">"#), "{page}");
     let page = get("/usage?metric=cost").await;
     assert!(page.contains("Cost per day") && page.contains(r#"aria-current="true">Cost<"#), "{page}");
     assert!(get("/usage?metric=total").await.contains("Total tokens per day"));
@@ -1143,6 +1144,28 @@ async fn the_usage_page_shows_the_plan_and_the_cost() {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     assert_eq!(usage_pushes, 1);
+}
+
+/// A window that has reset with no sample since says "reset at 19:16", not "resets reset at 19:16".
+#[tokio::test]
+async fn a_plan_window_that_has_reset_says_so_once() {
+    use crate::plan::{Limits, Window};
+    let s = TestServer::start().await;
+    let cookie = s.owner_cookie().await;
+    let now = crate::util::now_ms();
+    s.db.call(move |c| {
+        let l = Limits {
+            five_hour: Some(Window { used_percentage: 70.0, resets_at: (now - 3_600_000) / 1000 }),
+            seven_day: None,
+        };
+        crate::plan::store(c, &l, now - 7_200_000, None, "m")?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let page = owner_page(&s, &cookie, "/usage").await;
+    assert!(page.contains(r#"<span class="sub">reset at <span class="ink">"#), "{page}");
+    assert!(!page.contains("resets reset") && page.contains("no session has reported since"), "{page}");
 }
 
 #[tokio::test]

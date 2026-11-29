@@ -150,6 +150,8 @@ struct Meter {
     pct: String,
     width: f64,
     warn: bool,
+    /// The window has reset and no sample has come since: "reset at …", not "resets …".
+    over: bool,
     reset: String,
     so_far: String,
     so_far_sub: String,
@@ -833,7 +835,8 @@ fn plan_view(p: &PlanData, now: i64, tz: &Tz) -> Vec<Meter> {
                 pct: format!("{pct:.0}%"),
                 width: pct.clamp(0.0, 100.0),
                 warn: pct >= 80.0,
-                reset: if over { format!("reset at {when}") } else { format!("{when} · in {}", until(reset, now)) },
+                over,
+                reset: if over { when } else { format!("{when} · in {}", until(reset, now)) },
                 so_far: if over { "–".into() } else { cost_of(so_far) },
                 so_far_sub: if over {
                     "no session has reported since".into()
