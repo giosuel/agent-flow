@@ -18,7 +18,7 @@
   <div class="plan-meters">
     {% for m in meters %}
     <div class="meter-p">
-      <div class="mp-top"><span class="label">{{ m.label }}</span><span class="sub">resets <span class="ink">{{ m.reset }}</span></span></div>
+      <div class="mp-top"><span class="label">{{ m.label }}</span><span class="sub">{% if m.over %}reset at{% else %}resets{% endif %} <span class="ink">{{ m.reset }}</span></span></div>
       {% if let Some(p) = m.pace %}
       {# The week against an even pace, as a burn-up chart (D-295). #}
       <div class="mp-pct"><strong class="t-num{% if m.warn %} warn-text{% endif %}">{{ m.pct }}</strong><span class="sub">used · {{ p.gone }}</span><span class="chip{% if !p.chip_tone.is_empty() %} {{ p.chip_tone }}{% endif %} pace-chip" title="{{ p.chip_title }}">{{ p.chip }}</span></div>
