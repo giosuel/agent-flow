@@ -185,8 +185,8 @@ impl FlowMcp {
                     let r = &o.record;
                     list.push(json!({
                         "position": o.position, "id": r.ref_id, "title": r.title, "after": o.after.map(|n| format!("PR-{n}")),
-                        "ci": r.str("ci"), "ready": r.data.get("ready"), "mergeable_now": prs::merge_ready(r).is_ok() && o.after.is_none(),
-                        "not_mergeable_because": prs::merge_ready(r).err(),
+                        "ci": r.str("ci"), "ready": r.data.get("ready"), "mergeable_now": prs::ready_in_order(&o).is_ok() && o.after.is_none(),
+                        "not_mergeable_because": prs::ready_in_order(&o).err(),
                     }));
                 }
                 let mut releases = Vec::new();

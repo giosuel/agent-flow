@@ -109,7 +109,45 @@ pub fn sync(
             records::event(conn, Some(project.id), Some(r.id), kind, &what, author)?;
         }
     }
+    if result.merged {
+        tell_stacked(conn, project, &r, author)?;
+    }
     Ok((r, result))
+}
+
+/// The open PRs still based on a PR's branch after it merged: GitHub moves them onto its base only
+/// when the branch is deleted, so each one's agent hears to retarget it (03-3). In a poll round the
+/// open PRs are read before the merged one, so a PR GitHub did move is on its new base already.
+fn tell_stacked(conn: &Connection, project: &Project, merged: &Record, author: &str) -> anyhow::Result<()> {
+    let (head, into) = (merged.str("head"), merged.str("base"));
+    if head.is_empty() || is_main_branch(head) || merged.data.get("fork").and_then(Value::as_bool).unwrap_or(false) {
+        return Ok(());
+    }
+    let open = records::query(
+        conn,
+        &Query {
+            project_id: Some(project.id),
+            kinds: vec![Kind::Pr],
+            states: vec!["open".into()],
+            limit: 0,
+            ..Default::default()
+        },
+    )?;
+    for r in open.iter().filter(|r| r.str("base") == head && r.id != merged.id) {
+        records::event(
+            conn,
+            Some(project.id),
+            Some(r.id),
+            "pr.retarget",
+            &format!(
+                "#{n} is still based on {head}, which #{m} merged into {into}: retarget it (`gh pr edit {n} --base {into}`)",
+                n = r.number,
+                m = merged.number
+            ),
+            author,
+        )?;
+    }
+    Ok(())
 }
 
 /// A repository's main line: where a PR that isn't stacked on another open PR must point.
@@ -123,7 +161,11 @@ pub fn is_main_branch(base: &str) -> bool {
 pub fn ready_in_order(o: &Ordered) -> Result<(), String> {
     merge_ready(&o.record)?;
     if o.after.is_none() && !o.base_ok {
-        return Err(format!("based on {}, which isn't main and has no open PR", o.record.str("base")));
+        let base = o.record.str("base");
+        return Err(match &o.merged_base {
+            Some((n, into)) => format!("based on {base} (merged in #{n}): retarget it to {into}"),
+            None => format!("based on {base}, which isn't main and has no open PR"),
+        });
     }
     Ok(())
 }
@@ -344,9 +386,11 @@ pub struct Ordered {
     pub position: usize,
     /// The open PR this one is based on, which must be merged first.
     pub after: Option<i64>,
-    /// At the bottom of the order: whether it points at main (or at the branch of a PR just merged,
-    /// which GitHub moves onto main).
+    /// At the bottom of the order: whether it points at main.
     pub base_ok: bool,
+    /// At the bottom and not on main: the merged PR whose branch it is still based on, and where
+    /// that PR went (03-3).
+    pub merged_base: Option<(i64, String)>,
 }
 
 /// Open PRs in merge order: a PR based on another PR's branch comes after it. Independent stacks
@@ -375,7 +419,10 @@ pub fn merge_order(conn: &Connection, project_id: i64) -> anyhow::Result<Vec<Ord
         })
         .map(|r| (r.str("head").to_owned(), r.number))
         .collect();
-    let merged_heads: std::collections::HashSet<String> = records::query(
+    // A PR based on a merged PR's branch isn't on main: GitHub moves it onto the merged PR's base
+    // only when the branch is deleted, which merging on GitHub doesn't do by itself, and merging it
+    // as it is merges it into that branch (03-3, T-171). Which PR merged the branch says what to do.
+    let mut merged = records::query(
         conn,
         &Query {
             project_id: Some(project_id),
@@ -384,13 +431,16 @@ pub fn merge_order(conn: &Connection, project_id: i64) -> anyhow::Result<Vec<Ord
             limit: 0,
             ..Default::default()
         },
-    )?
-    .iter()
-    .map(|r| r.str("head").to_owned())
-    .collect();
+    )?;
+    merged.sort_by_key(|r| r.number);
+    let merged_heads: HashMap<String, (i64, String)> = merged
+        .iter()
+        .filter(|r| !r.data.get("fork").and_then(Value::as_bool).unwrap_or(false))
+        .map(|r| (r.str("head").to_owned(), (r.number, r.str("base").to_owned())))
+        .collect();
     let base_ok = |r: &Record| {
         let b = r.str("base");
-        b.is_empty() || is_main_branch(b) || merged_heads.contains(b)
+        b.is_empty() || is_main_branch(b)
     };
     let parent = |r: &Record| by_head.get(r.str("base")).copied().filter(|&n| n != r.number);
     let mut out = Vec::new();
@@ -406,7 +456,13 @@ pub fn merge_order(conn: &Connection, project_id: i64) -> anyhow::Result<Vec<Ord
         if !placed.insert(r.number) {
             return;
         }
-        out.push(Ordered { record: r.clone(), position: out.len() + 1, after: parent(r), base_ok: false });
+        out.push(Ordered {
+            record: r.clone(),
+            position: out.len() + 1,
+            after: parent(r),
+            base_ok: false,
+            merged_base: None,
+        });
         for child in open.iter().filter(|c| parent(c) == Some(r.number)) {
             place(child, open, parent, placed, out);
         }
@@ -418,11 +474,20 @@ pub fn merge_order(conn: &Connection, project_id: i64) -> anyhow::Result<Vec<Ord
     for r in &open {
         if !placed.contains(&r.number) {
             placed.insert(r.number);
-            out.push(Ordered { record: r.clone(), position: out.len() + 1, after: parent(r), base_ok: false });
+            out.push(Ordered {
+                record: r.clone(),
+                position: out.len() + 1,
+                after: parent(r),
+                base_ok: false,
+                merged_base: None,
+            });
         }
     }
     for o in &mut out {
         o.base_ok = base_ok(&o.record);
+        if o.after.is_none() && !o.base_ok {
+            o.merged_base = merged_heads.get(o.record.str("base")).cloned();
+        }
     }
     Ok(out)
 }
@@ -638,6 +703,36 @@ mod tests {
             let after = |n: i64| order.iter().find(|o| o.record.number == n).unwrap().after;
             assert_eq!((after(7), after(8)), (None, None), "#7 is based on main, #8 on a branch of this repository");
             assert_eq!(records::find_str(c, "v/PR-5", None)?.data["fork"], true);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// A PR left on a merged PR's branch would merge into that branch, not main: GitHub moves it
+    /// onto main only when the branch is deleted, which merging on GitHub doesn't do by itself
+    /// (03-3, T-171). It isn't ready, and its agent hears to retarget it.
+    #[test]
+    fn a_pr_left_on_a_merged_branch_is_not_ready() {
+        let db = Db::open_memory();
+        db.call_blocking(|c| {
+            let p = crate::projects::create(c, "v", "V", "t")?;
+            sync(c, &p, "o/r", &pr(10, "main", "b10"), "poller")?;
+            sync(c, &p, "o/r", &pr(11, "b10", "b11"), "poller")?;
+            let mut merged = pr(10, "main", "b10");
+            merged.state = "merged".into();
+            sync(c, &p, "o/r", &merged, "poller")?; // b10 wasn't deleted: #11 is still based on it
+            let eleven = |c: &Connection| -> anyhow::Result<Ordered> {
+                Ok(merge_order(c, p.id)?.into_iter().find(|o| o.record.number == 11).unwrap())
+            };
+            assert_eq!(ready_in_order(&eleven(c)?).unwrap_err(), "based on b10 (merged in #10): retarget it to main");
+            let events = records::recent_events(c, Some(p.id), 10)?;
+            assert!(
+                events.iter().any(|e| e.kind == "pr.retarget" && e.summary.contains("`gh pr edit 11 --base main`")),
+                "{events:?}"
+            );
+            // Retargeted on GitHub: its turn.
+            sync(c, &p, "o/r", &pr(11, "main", "b11"), "poller")?;
+            assert!(ready_in_order(&eleven(c)?).is_ok());
             Ok(())
         })
         .unwrap();
