@@ -768,6 +768,7 @@ document.addEventListener("change", (e) => {
 (() => {
   let panel = null;
   let away = null;
+  const TABBABLE = "a[href], button:not([disabled]), input:not([disabled]):not([type=hidden]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex='-1'])";
   // One panel at a time: a second click while the first is loading waits for it (04-12).
   let loading = false;
   const open = async (bell, keyboard) => {
@@ -802,12 +803,26 @@ document.addEventListener("change", (e) => {
     fetch("/notifications/read" + q, { method: "POST", credentials: "same-origin", headers: { Accept: "application/json" } }).catch(() => {});
     // Opened from the keyboard, focus goes into it (it sits at the end of the page, 27 Tabs away
     // otherwise), and it closes once the focus is somewhere else on the page (09-11).
+    const box = panel;
     if (keyboard) {
-      const box = panel;
       (box.body.querySelector("a[href], button") || box.el.querySelector(".dlg-x")).focus({ preventScroll: true });
       away = (e) => { if (!box.el.contains(e.target) && !bell.contains(e.target)) box.close(); };
       document.addEventListener("focusin", away);
     }
+    // Its place in the page is the end of <body>, not beside the bell: Tab past its last item goes
+    // on to what follows the bell (the gear), Shift+Tab before its first back to the bell, and it
+    // closes. The browser's own order took the focus to the page's last link and scrolled there.
+    box.el.addEventListener("keydown", (e) => {
+      if (e.key !== "Tab" || e.altKey || e.ctrlKey || e.metaKey) return;
+      const shown = (x) => x.getClientRects().length > 0;
+      const f = [...box.el.querySelectorAll(TABBABLE)].filter(shown);
+      if (document.activeElement !== (e.shiftKey ? f[0] : f[f.length - 1])) return;
+      e.preventDefault();
+      const page = [...document.querySelectorAll(TABBABLE)].filter((x) => shown(x) && !box.el.contains(x));
+      const to = e.shiftKey ? bell : page[page.indexOf(bell) + 1] || bell;
+      box.close();
+      to.focus();
+    });
   };
   // A direct link to /notifications: the server sent the dashboard; the panel opens over it.
   const o = document.body.dataset;
