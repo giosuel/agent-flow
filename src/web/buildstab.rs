@@ -300,11 +300,13 @@ pub fn view(
         "none" => build_of(r).is_none(),
         b => build_of(r).as_deref() == Some(b),
     };
-    // Unfiltered, the list leaves out what the newest build's card shows.
+    // Unfiltered, the list leaves out what the newest build's card shows. Picking a category or a
+    // build filters, so those menus count the newest build's items too, as the list then shows
+    // them (03-2; the states count with the filter they'd set the same way).
     let filtering = f.filtering();
     let listed = |r: &Record| filtering || !in_newest(r);
     let mut cat_n: Vec<(String, usize)> = Vec::new();
-    for r in items.iter().filter(|r| listed(r) && f.state_ok(r) && from_ok(r) && search_ok(r)) {
+    for r in items.iter().filter(|r| f.state_ok(r) && from_ok(r) && search_ok(r)) {
         let cat = r.str("category").to_owned();
         match cat_n.iter_mut().find(|x| x.0 == cat) {
             Some(x) => x.1 += 1,
@@ -331,13 +333,7 @@ pub fn view(
         let short = p.short_id();
         let n = items
             .iter()
-            .filter(|r| {
-                listed(r)
-                    && f.state_ok(r)
-                    && cat_ok(r)
-                    && search_ok(r)
-                    && build_of(r).as_deref() == Some(short.as_str())
-            })
+            .filter(|r| f.state_ok(r) && cat_ok(r) && search_ok(r) && build_of(r).as_deref() == Some(short.as_str()))
             .count();
         if n == 0 && f.from != short {
             continue;
@@ -345,10 +341,7 @@ pub fn view(
         let label = format!("{short} · {}", tz.day(p.created_at));
         froms.push((label, n.to_string(), f.with(|x| x.from = short.clone()).href(slug), f.from == short));
     }
-    let before = items
-        .iter()
-        .filter(|r| listed(r) && f.state_ok(r) && cat_ok(r) && search_ok(r) && build_of(r).is_none())
-        .count();
+    let before = items.iter().filter(|r| f.state_ok(r) && cat_ok(r) && search_ok(r) && build_of(r).is_none()).count();
     if before > 0 || f.from == "none" {
         froms.push((
             "Before any build".into(),
@@ -551,6 +544,44 @@ mod tests {
             let picked = Filter::new(None, None, Some("B-2"), None);
             let v = view(c, "vinculum", p, &picked, true, false, 300, &Tz::default())?;
             assert_eq!(v.groups.iter().map(|g| g.items.len()).sum::<usize>(), 1);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn the_menus_count_what_picking_shows() {
+        let db = crate::db::Db::open_memory();
+        db.call_blocking(|c| {
+            let p = crate::projects::create(c, "vinculum", "Vinculum", "test")?.id;
+            let add = |kind, title: &str, at: i64, data: Value| {
+                let data = data.as_object().cloned().unwrap_or_default();
+                let new = NewRecord {
+                    kind: Some(kind),
+                    title: title.into(),
+                    created_at: Some(at),
+                    data,
+                    ..Default::default()
+                };
+                records::create(c, p, "vinculum", new)
+            };
+            // One item from an earlier build (B-1), one from the newest (B-2), both in UI.
+            add(Kind::Test, "Old menu", 50, json!({"category": "UI"}))?;
+            add(Kind::Build, "One", 100, json!({"commit": "c1"}))?;
+            add(Kind::Test, "New menu", 150, json!({"category": "UI"}))?;
+            add(Kind::Build, "Two", 200, json!({"commit": "c2"}))?;
+            let shown = |f: &Filter| -> anyhow::Result<usize> {
+                let v = view(c, "vinculum", p, f, true, false, 300, &Tz::default())?;
+                Ok(v.groups.iter().map(|g| g.items.len()).sum())
+            };
+            let v = view(c, "vinculum", p, &Filter::default(), true, false, 300, &Tz::default())?;
+            // Unfiltered, the list holds the earlier one; the newest build's card has the other.
+            assert_eq!(shown(&Filter::default())?, 1);
+            let ui = v.cats.iter().find(|x| x.0 == "UI").expect("UI in the menu");
+            assert_eq!(ui.1, shown(&Filter::new(None, Some("UI"), None, None))?.to_string(), "{:?}", v.cats);
+            assert_eq!(ui.1, "2");
+            let b2 = v.froms.iter().find(|x| x.0.starts_with("B-2 ")).expect("the newest build in From");
+            assert_eq!(b2.1, shown(&Filter::new(None, None, Some("B-2"), None))?.to_string(), "{:?}", v.froms);
             Ok(())
         })
         .unwrap();
