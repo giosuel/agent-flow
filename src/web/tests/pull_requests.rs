@@ -121,7 +121,8 @@ async fn prs_are_listed_read_only_and_merged_on_github() {
 }
 
 /// A PR stacked on one that can't be merged yet (a draft, failing CI) waits for it: no place in
-/// the order and no "ready", or merging it first would put it into that PR's branch (03-1).
+/// the order and no "ready", or merging it first would put it into that PR's branch (03-1). "The
+/// agent was told" only when it was (03-5).
 #[test]
 fn a_pr_stacked_on_a_draft_waits_for_it() {
     use crate::github::fake::pr;
@@ -137,17 +138,21 @@ fn a_pr_stacked_on_a_draft_waits_for_it() {
         {
             crate::prs::sync(c, &p, "o/r", &info, "poller")?;
         }
+        // An older PR, imported: no news of its conflicts.
+        let mut imported = pr(40, "main", "b40");
+        imported.mergeable = "conflicting".into();
+        crate::prs::sync(c, &p, "o/r", &imported, "import")?;
         let lines = crate::web::buttons::pr_lines(c, p.id)?;
-        let shown = |n: i64| {
-            let l = lines.iter().find(|l| l.number == n).unwrap();
-            (l.position, l.chip.clone())
-        };
+        let line = |n: i64| lines.iter().find(|l| l.number == n).unwrap();
+        let shown = |n: i64| (line(n).position, line(n).chip.clone());
         assert_eq!(shown(11), (0, "waits for #10".to_owned()));
         assert_eq!(shown(12), (0, "waits for #10".to_owned()), "down the whole stack");
         assert_eq!(shown(20), (1, "CI failing".to_owned()));
         assert_eq!(shown(21), (0, "waits for #20".to_owned()));
         assert_eq!(shown(30), (2, "ready".to_owned()));
         assert_eq!(shown(10), (0, "draft".to_owned()));
+        assert_eq!(line(20).note, "the agent was told");
+        assert_eq!((shown(40), line(40).note.as_str()), ((3, "conflicts".to_owned()), ""));
         Ok(())
     })
     .unwrap();

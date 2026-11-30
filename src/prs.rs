@@ -38,6 +38,17 @@ pub fn sync(
         "closed" => "closed",
         _ => "open",
     };
+    let existing = records::try_find(
+        conn,
+        &records::RecordRef { project: Some(project.slug.clone()), kind: Kind::Pr, number: info.number },
+        None,
+    )?;
+    // GitHub answers "unknown" while it works out whether a PR conflicts, which it does again for
+    // every open PR after each merge: what it said last stays until it knows (03-8).
+    let mergeable = match &existing {
+        Some(old) if info.mergeable == "unknown" && !old.str("mergeable").is_empty() => old.str("mergeable").to_owned(),
+        _ => info.mergeable.clone(),
+    };
     let mut data = Map::new();
     data.insert("repo".into(), repo.into());
     data.insert("url".into(), info.url.clone().into());
@@ -48,16 +59,10 @@ pub fn sync(
     }
     data.insert("draft".into(), info.draft.into());
     data.insert("fork".into(), info.fork.into());
-    data.insert("mergeable".into(), info.mergeable.clone().into());
+    data.insert("mergeable".into(), mergeable.clone().into());
     data.insert("ci".into(), info.ci.clone().into());
 
-    let existing = records::try_find(
-        conn,
-        &records::RecordRef { project: Some(project.slug.clone()), kind: Kind::Pr, number: info.number },
-        None,
-    )?;
     let Some(old) = existing else {
-        // Seen for the first time: nothing to announce yet.
         let r = records::create(
             conn,
             project.id,
@@ -72,14 +77,24 @@ pub fn sync(
             },
         )?;
         link_by_branch(conn, project.id, &r, &info.head, author)?;
-        return Ok((r, SyncResult { created: true, merged: state == "merged", ..Default::default() }));
+        // Seen for the first time: a PR that conflicts or fails CI already is news for its agent
+        // (the poller finds a PR up to three minutes after it was opened, 03-5). Not a draft's, and
+        // not for older PRs brought in by import, which the agent hears of in one line.
+        let news = state == "open" && !info.draft && author != "import";
+        let first = SyncResult {
+            ci_failed: news && info.ci == "failing",
+            conflicted: news && mergeable == "conflicting",
+            ..Default::default()
+        };
+        announce(conn, project, &r, &first, author)?;
+        return Ok((r, SyncResult { created: true, merged: state == "merged", ..first }));
     };
     let was_ready = merge_ready(&old).is_ok();
     let mut result = SyncResult {
         merged: state == "merged" && old.state != "merged",
         closed: state == "closed" && old.state != "closed",
         ci_failed: info.ci == "failing" && old.str("ci") != "failing",
-        conflicted: state == "open" && info.mergeable == "conflicting" && old.str("mergeable") != "conflicting",
+        conflicted: state == "open" && mergeable == "conflicting" && old.str("mergeable") != "conflicting",
         ..Default::default()
     };
     // The revision keeps what changed; the events below say what matters (merged, closed, CI).
@@ -93,8 +108,13 @@ pub fn sync(
     result.became_mergeable = !was_ready && merge_ready(&r).is_ok();
     link_by_branch(conn, project.id, &r, &info.head, author)?;
     withdraw_merge_buttons(conn, &r)?;
-    // The agent hears about what GitHub did to its PR, and fixes a conflict before the owner
-    // merges on GitHub (Q-37).
+    announce(conn, project, &r, &result, author)?;
+    Ok((r, result))
+}
+
+/// The agent hears about what GitHub did to its PR, and fixes a conflict before the owner merges
+/// on GitHub (Q-37).
+fn announce(conn: &Connection, project: &Project, r: &Record, result: &SyncResult, author: &str) -> anyhow::Result<()> {
     for (happened, kind, what) in [
         (result.merged, "pr.merged", format!("#{} merged: {}", r.number, r.title)),
         (result.closed, "pr.closed", format!("#{} closed without merging", r.number)),
@@ -110,9 +130,9 @@ pub fn sync(
         }
     }
     if result.merged {
-        tell_stacked(conn, project, &r, author)?;
+        tell_stacked(conn, project, r, author)?;
     }
-    Ok((r, result))
+    Ok(())
 }
 
 /// The open PRs still based on a PR's branch after it merged: GitHub moves them onto its base only
@@ -733,6 +753,61 @@ mod tests {
             // Retargeted on GitHub: its turn.
             sync(c, &p, "o/r", &pr(11, "main", "b11"), "poller")?;
             assert!(ready_in_order(&eleven(c)?).is_ok());
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// A PR that conflicts or fails CI already when AgentFlow first sees it (the poller finds an
+    /// agent's PR minutes after it was opened) is news for its agent, once (03-5). A draft's and an
+    /// imported PR's aren't.
+    #[test]
+    fn a_pr_with_problems_from_the_start_reaches_the_agent() {
+        let db = Db::open_memory();
+        db.call_blocking(|c| {
+            let p = crate::projects::create(c, "v", "V", "t")?;
+            let troubled = |n: i64, draft: bool| {
+                let mut info = pr(n, "main", &format!("b{n}"));
+                (info.mergeable, info.ci, info.draft) = ("conflicting".into(), "failing".into(), draft);
+                info
+            };
+            sync(c, &p, "o/r", &troubled(48, false), "poller")?;
+            sync(c, &p, "o/r", &troubled(48, false), "poller")?;
+            sync(c, &p, "o/r", &troubled(49, true), "poller")?;
+            sync(c, &p, "o/r", &troubled(50, false), "import")?;
+            let mut told: Vec<String> = records::recent_events(c, Some(p.id), 20)?
+                .into_iter()
+                .filter(|e| ["pr.ci_failed", "pr.conflicting"].contains(&e.kind.as_str()))
+                .map(|e| e.summary)
+                .collect();
+            told.sort();
+            assert_eq!(told, ["#48 has conflicts with main: merge main into it", "CI failing on #48"]);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// GitHub says "unknown" while it works out conflicts again, after every merge to main: the PR
+    /// keeps what GitHub said last, so one that still conflicts isn't "ready to merge" for a round,
+    /// and its agent isn't told again (03-8).
+    #[test]
+    fn a_conflict_stays_while_github_checks_again() {
+        let db = Db::open_memory();
+        db.call_blocking(|c| {
+            let p = crate::projects::create(c, "v", "V", "t")?;
+            let at = |mergeable: &str| {
+                let mut info = pr(48, "main", "b48");
+                info.mergeable = mergeable.into();
+                info
+            };
+            sync(c, &p, "o/r", &at("conflicting"), "poller")?;
+            let (r, res) = sync(c, &p, "o/r", &at("unknown"), "poller")?;
+            assert!(!res.became_mergeable && merge_ready(&r).is_err(), "{:?}", r.data);
+            let (_, res) = sync(c, &p, "o/r", &at("conflicting"), "poller")?;
+            assert!(!res.conflicted, "told once");
+            // Resolved: GitHub says so, and it's ready.
+            let (_, res) = sync(c, &p, "o/r", &at("mergeable"), "poller")?;
+            assert!(res.became_mergeable);
             Ok(())
         })
         .unwrap();

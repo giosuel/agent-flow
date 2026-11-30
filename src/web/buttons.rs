@@ -109,6 +109,16 @@ pub fn pr_lines(c: &Connection, project_id: i64) -> anyhow::Result<Vec<PrLine>> 
         }
         None
     };
+    // "The agent was told" only when it was: a PR that conflicted before AgentFlow announced
+    // conflicts, or a draft's problems, weren't news (03-5).
+    let told = |r: &Record, kind: &str| -> anyhow::Result<&'static str> {
+        let was: bool = c.query_row(
+            "SELECT EXISTS (SELECT 1 FROM events WHERE project_id = ?1 AND record_id = ?2 AND kind = ?3)",
+            rusqlite::params![r.project_id, r.id, kind],
+            |row| row.get(0),
+        )?;
+        Ok(if was { "the agent was told" } else { "" })
+    };
     let mut lines = Vec::new();
     let mut position = 0;
     for o in &order {
@@ -123,9 +133,11 @@ pub fn pr_lines(c: &Connection, project_id: i64) -> anyhow::Result<Vec<PrLine>> 
                     Some(n) => (format!("waits for #{n}"), tone("waiting"), ""),
                     None => ("ready".to_owned(), tone("ready"), ""),
                 },
-                Err(_) if r.str("ci") == "failing" => ("CI failing".to_owned(), tone("failing"), "the agent was told"),
+                Err(_) if r.str("ci") == "failing" => {
+                    ("CI failing".to_owned(), tone("failing"), told(r, "pr.ci_failed")?)
+                }
                 Err(_) if r.str("mergeable") == "conflicting" => {
-                    ("conflicts".to_owned(), tone("failing"), "the agent was told")
+                    ("conflicts".to_owned(), tone("failing"), told(r, "pr.conflicting")?)
                 }
                 Err(_) if r.str("ci") == "pending" => ("CI running".to_owned(), tone("running"), ""),
                 Err(why) => (why, tone("waiting"), ""),
