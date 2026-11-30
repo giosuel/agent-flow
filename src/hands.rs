@@ -396,11 +396,20 @@ mod tests {
             std::fs::read_to_string(format!("/proc/{}/stat", pid.trim()))
                 .is_ok_and(|stat| !stat.rsplit(')').next().unwrap_or("").trim_start().starts_with('Z'))
         };
+        // A killed process is gone a moment after its pipes close.
+        let gone = |file: &str| {
+            (0..100).any(|_| {
+                !alive(file) || {
+                    std::thread::sleep(Duration::from_millis(20));
+                    false
+                }
+            })
+        };
         let t = std::time::Instant::now();
         let out = exec(&sh("sleep 30 & echo $! > bg; echo started"), Some(dir.path()), 30).unwrap();
         assert_eq!((out.code, out.stdout.as_str(), out.timed_out), (Some(0), "started\n", false));
         assert!(t.elapsed() < Duration::from_secs(10), "waited {:?} for the background sleep", t.elapsed());
-        assert!(!alive("bg"), "what held its output is gone");
+        assert!(gone("bg"), "what held its output is gone");
         // One that doesn't hold the output isn't waited for, and lives on.
         let out = exec(&sh("sleep 30 >/dev/null 2>&1 & echo $! > quiet; echo started"), Some(dir.path()), 30).unwrap();
         assert_eq!(out.stdout, "started\n");
@@ -416,7 +425,7 @@ mod tests {
         assert!(out.timed_out && out.code.is_none());
         assert_eq!(out.stdout, "before\n", "what it said before the limit");
         assert!(t.elapsed() < Duration::from_secs(10), "the limit killed sh only: waited {:?}", t.elapsed());
-        assert!(!alive("child"), "the limit ended what the command started");
+        assert!(gone("child"), "the limit ended what the command started");
     }
 
     #[test]
