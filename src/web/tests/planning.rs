@@ -1208,10 +1208,13 @@ async fn decisions_come_a_page_at_a_time() {
     // Only the link back to page 2 names a page: the filters start again at the first.
     assert_eq!(last.matches("dpage=").count(), 1, "{last}");
     assert!(last.contains("dpage=2#decided"), "{last}");
+    // A later page isn't a filter: nothing to clear (05-5).
+    assert!(!last.contains(">Clear</a>"), "{last}");
     // A page past the end shows the last one; a list that fits one page has no pager.
     assert!(get("/p/vinculum?tab=questions&dpage=9").await.contains("41–45 of 45"));
     let found = get("/p/vinculum?tab=questions&dq=rule+0").await;
     assert!(found.contains("13 found") && !found.contains("pager links"), "{found}");
+    assert!(found.contains(">Clear</a>"), "{found}");
     // Notes sort in the page, so they page there too, 25 rows at a time.
     let notes = get("/p/vinculum?tab=notes").await;
     assert!(notes.contains(r#"data-pager="25""#) && notes.contains(r#"<div class="pager" hidden>"#), "{notes}");
@@ -1257,4 +1260,30 @@ async fn a_question_doesnt_revive_tasks_that_were_put_away() {
             .await
             .unwrap();
     assert_eq!(archived, "");
+}
+
+/// An archived milestone's decisions are archived with it, and the Questions tab's Scope menu
+/// lists it with the closed milestones: without it nothing on the page reached them (03-4).
+#[tokio::test]
+async fn an_archived_milestones_decisions_can_be_reached() {
+    let s = TestServer::start().await;
+    let token = s.token(TokenKind::Project, Some("vinculum")).await;
+    let sess = mcp_session(&s, &token).await;
+    let call = |name: &'static str, args: Value| {
+        let (s, token, sess) = (&s, token.clone(), sess.clone());
+        async move { mcp_tool(s, &token, &sess, name, args).await }
+    };
+    let hello = json!({"session": "V", "machine": "m", "model": "o", "effort": "h"});
+    assert!(call("hello", hello).await.0);
+    assert!(call("add_milestone", json!({"name": "M1", "title": "Keybinds"})).await.0);
+    let d = json!({"title": "Vim keys by default", "owner_words": "yes", "source": "owner", "scope": "M1"});
+    let (ok, r) = call("record_decision", d).await;
+    assert!(ok, "{r}");
+    let (ok, r) = call("archive_milestone", json!({"milestone": "M1", "reason": "dropped"})).await;
+    assert!(ok, "{r}");
+    let cookie = s.owner_cookie().await;
+    let page = owner_page(&s, &cookie, "/p/vinculum?tab=questions").await;
+    assert!(page.contains(r#"data-name="M1 Keybinds""#), "{page}");
+    let picked = owner_page(&s, &cookie, "/p/vinculum?tab=questions&dscope=M1&dstate=all").await;
+    assert!(picked.contains("Vim keys by default"), "{picked}");
 }

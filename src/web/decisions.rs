@@ -249,6 +249,10 @@ pub fn view(
     let people = crate::people::Names::load(c, me)?;
     let ms: Vec<_> =
         crate::projects::milestones(c, project_id)?.into_iter().filter(|m| m.parent_id.is_none()).collect();
+    // Archived milestones keep their decisions; the Scope menu lists them with the closed ones, or
+    // nothing would reach them (03-4).
+    let archived_ms: Vec<_> =
+        crate::projects::archived_milestones(c, project_id)?.into_iter().filter(|m| m.parent_id.is_none()).collect();
     let all = records::query(
         c,
         &records::Query {
@@ -330,7 +334,9 @@ pub fn view(
     let closed_ms: Vec<&str> = {
         let mut v: Vec<_> = ms.iter().filter(|m| m.state == "closed").collect();
         v.sort_by(|a, b| b.position.total_cmp(&a.position));
-        v.into_iter().map(|m| m.name.as_str()).collect()
+        let mut archived: Vec<_> = archived_ms.iter().collect();
+        archived.sort_by(|a, b| b.position.total_cmp(&a.position));
+        v.into_iter().chain(archived).map(|m| m.name.as_str()).collect()
     };
     let default_scopes: Vec<String> =
         std::iter::once("project".to_owned()).chain(open_ms.iter().map(|s| (*s).to_owned())).collect();
@@ -366,7 +372,7 @@ pub fn view(
         (label, count_scope(name).to_string(), toggle(name).href(slug), picked.iter().any(|s| s == name))
     };
     let ms_label = |name: &str| {
-        let title = ms.iter().find(|m| m.name == name).map(|m| m.title.as_str()).unwrap_or("");
+        let title = ms.iter().chain(&archived_ms).find(|m| m.name == name).map(|m| m.title.as_str()).unwrap_or("");
         if title.is_empty() { name.to_owned() } else { format!("{name} {title}") }
     };
     let mut scopes_open = vec![scope_choice("project", "Project-wide".into())];
@@ -520,7 +526,8 @@ pub fn view(
         .into(),
         states,
         ranges,
-        reset: (*f != Filter::default()).then(|| Filter::default().href(slug)),
+        // The page isn't a filter: page 2 of everything has nothing to clear (05-5).
+        reset: (*f != Filter { page: f.page, ..Filter::default() }).then(|| Filter::default().href(slug)),
         days: days.into_iter().map(|(_, d)| d).collect(),
         pager,
         summary,
