@@ -556,10 +556,28 @@ async fn stream(
     // since the page loaded would come again.
     let resumed = headers.get("last-event-id").and_then(|v| v.to_str().ok()?.trim().parse::<i64>().ok());
     let mut after = sq.after.max(resumed.unwrap_or(0));
+    let Actor::Owner { session_id, .. } = actor else {
+        return super::json_error(axum::http::StatusCode::FORBIDDEN, "owner only");
+    };
     tokio::spawn(async move {
         loop {
             let f = filter.clone();
-            let rows = state.db.call(move |c| logview::newer(c, &f, after)).await.unwrap_or_default();
+            // The cookie was checked once, when the stream opened: every round asks again, so
+            // someone removed or signed out since gets nothing more (the second review).
+            let round = state
+                .db
+                .call(move |c| {
+                    if !crate::auth::session_alive(c, session_id)? {
+                        return Ok(None);
+                    }
+                    Ok(Some(logview::newer(c, &f, after)?))
+                })
+                .await;
+            let rows = match round {
+                Ok(Some(rows)) => rows,
+                Ok(None) => return,
+                Err(_) => Vec::new(),
+            };
             if let Some(last) = rows.last() {
                 after = after.max(last.seq);
                 // Oldest first from the database; the page puts the newest on top.
