@@ -16,7 +16,7 @@ use super::{AppResult, AppState};
 use crate::auth::Actor;
 use crate::records::{self, Kind, Record};
 use crate::util::{ago, now_ms};
-use crate::{machine, markdown, projects, waiting};
+use crate::{markdown, projects, waiting};
 
 pub fn routes() -> Router<AppState> {
     Router::new().route("/", get(dashboard))
@@ -368,7 +368,7 @@ async fn dashboard(
         nav: nav(&state, &actor, "/").await,
         online,
         agents,
-        machine: machine::snapshot().summary(),
+        machine: overview.machine_line.clone(),
         warnings,
         today,
         notice,
