@@ -465,10 +465,13 @@ async fn passkey_finish(
             (jar, Json(serde_json::json!({"ok": true}))).into_response()
         }
         Err(e) => {
-            let entry =
-                Entry::new(&Actor::Anonymous, Via::Page, Action::Denied, format!("passkey sign-in failed: {e:#}"))
-                    .ip(Some(ip));
-            activity::write(&state.db, entry).await;
+            // Anyone can post here in a loop: an address's first rows a minute say enough (T-191).
+            if state.log_denial(&ip) {
+                let entry =
+                    Entry::new(&Actor::Anonymous, Via::Page, Action::Denied, format!("passkey sign-in failed: {e:#}"))
+                        .ip(Some(ip));
+                activity::write(&state.db, entry).await;
+            }
             json_error(StatusCode::UNAUTHORIZED, "that passkey didn't work")
         }
     }

@@ -672,6 +672,26 @@ async fn anonymous_requests_dont_fill_the_log_or_the_database() {
     assert_eq!(kept, 0);
 }
 
+/// T-191: failed passkey sign-ins get the same allowance as the other refusals.
+#[tokio::test]
+async fn failed_passkey_sign_ins_dont_fill_the_log() {
+    let s = TestServer::start().await;
+    let junk = json!({
+        "id": "nope",
+        "credential": {
+            "id": "AA", "rawId": "AA", "type": "public-key", "extensions": {},
+            "response": {"authenticatorData": "AA", "clientDataJSON": "AA", "signature": "AA", "userHandle": null}
+        }
+    });
+    for _ in 0..60 {
+        let res = s.http.post(s.url("/login/passkey/finish")).header(ORIGIN, &s.base).json(&junk).send().await.unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "{}", res.text().await.unwrap());
+    }
+    // 20 a minute (twice, if the minute turned).
+    let rows = s.log_summaries().await.iter().filter(|l| l.starts_with("passkey sign-in failed")).count();
+    assert!((1..=40).contains(&rows), "{rows} rows from one address in a minute");
+}
+
 #[tokio::test]
 async fn rotate_is_offered_only_where_the_token_file_is() {
     let s = TestServer::start().await;
