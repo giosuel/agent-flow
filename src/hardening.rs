@@ -22,7 +22,14 @@ pub fn managed_settings(config: &Config) -> serde_json::Value {
         deny.push(format!("Read({d}/**)"));
         deny.push(format!("Edit({d}/**)"));
     }
-    for file in ["~/.config/agentflow/config.toml", "~/.claude.json"] {
+    // The machine's own token (`flow connect`) and a builder's (`flow builder add`) too: each
+    // reaches more than any project's token (01-8).
+    for file in [
+        "~/.config/agentflow/config.toml",
+        "~/.config/agentflow/token",
+        "~/.config/agentflow/builder.token",
+        "~/.claude.json",
+    ] {
         deny.push(format!("Read({file})"));
         deny.push(format!("Edit({file})"));
     }
@@ -63,8 +70,13 @@ mod tests {
     fn denies_tokens_data_and_claude_config() {
         let c = crate::config::Config::default();
         let v = super::managed_settings(&c).to_string();
-        for want in ["Read(~/.config/agentflow/tokens/**)", "Edit(~/.local/state/agentflow/**)", "Read(~/.claude.json)"]
-        {
+        for want in [
+            "Read(~/.config/agentflow/tokens/**)",
+            "Edit(~/.local/state/agentflow/**)",
+            "Read(~/.claude.json)",
+            "Read(~/.config/agentflow/token)",
+            "Edit(~/.config/agentflow/builder.token)",
+        ] {
             assert!(v.contains(want), "{want} in {v}");
         }
         let dir = tempfile::tempdir().unwrap();
