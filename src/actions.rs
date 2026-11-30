@@ -596,12 +596,12 @@ mod tests {
             // The poller saw the tag first and marked the release: a press that finishes after
             // it records its result and leaves the release alone.
             let revs = records::revisions(c, rel.id)?.len();
-            finish(c, &row, &RunResult { ok: true, exit_code: Some(0), output: String::new() })?;
+            finish(c, &row, &RunResult { ok: true, exit_code: Some(0), output: String::new() }, "giosuel")?;
             assert_eq!(records::revisions(c, rel.id)?.len(), revs);
             // And all of `finish` is one unit: inside a write that fails, nothing of it stays.
             c.execute("UPDATE actions SET state = 'running' WHERE id = ?1", [id])?;
             let undone: anyhow::Result<()> = crate::db::atomic(c, |c| {
-                finish(c, &row, &RunResult { ok: false, exit_code: Some(1), output: String::new() })?;
+                finish(c, &row, &RunResult { ok: false, exit_code: Some(1), output: String::new() }, "giosuel")?;
                 anyhow::bail!("the connection went away")
             });
             assert!(undone.is_err());

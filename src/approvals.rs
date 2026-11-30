@@ -653,8 +653,8 @@ mod tests {
             let a = crate::projects::create(c, "vinculum", "Vinculum", "t")?;
             let repo = crate::projects::ProjectPatch { repo: Some("giosuel/vinculum".into()), ..Default::default() };
             crate::projects::update(c, a.id, &repo, "owner")?;
-            let ap = decide(c, &code, true)?;
-            let out = execute(c, &ap, std::path::Path::new("/nonexistent"));
+            let ap = decide(c, &code, true, None)?;
+            let out = execute(c, &ap, std::path::Path::new("/nonexistent"), &Actor::System("test"));
             assert!(format!("{:#}", out.unwrap_err()).contains("the repository of the project vinculum"));
             assert!(crate::projects::get(c, "vinculum2")?.is_none(), "the failed setup left the project behind");
             let tokens: i64 = c.query_row("SELECT count(*) FROM tokens", [], |r| r.get(0))?;
