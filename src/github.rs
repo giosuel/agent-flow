@@ -155,19 +155,16 @@ async fn pr_query(args: &[&str]) -> anyhow::Result<Vec<u8>> {
     }
 }
 
-/// Every PR of a repository, any state, newest first (for `flow import-prs`): `gh pr
-/// list` as the agents' user, without CI (history doesn't need it).
-pub fn all_prs_blocking(repo: &str, limit: u32) -> anyhow::Result<Vec<PrInfo>> {
+/// Every PR of a repository, any state, newest first (for `flow import-prs`), without CI (history
+/// doesn't need it). Run like the poller's: by the server with its own token, or as the agents'
+/// user with their `gh` login, which the server's user doesn't have on an install of its own
+/// (06-11). Up to 5 minutes: a thousand PRs are ten pages.
+pub async fn all_prs(repo: &str, limit: u32) -> anyhow::Result<Vec<PrInfo>> {
     check_repo(repo)?;
-    let out = std::process::Command::new("gh")
-        .envs(crate::secrets::gh_env())
-        .args(["pr", "list", "-R", repo, "--state", "all", "--limit", &limit.to_string(), "--json", FIELDS_NO_CI])
-        .output()
-        .context("running gh")?;
-    if !out.status.success() {
-        bail!("gh pr list: {}", String::from_utf8_lossy(&out.stderr).trim());
-    }
-    let prs: Vec<GhPr> = serde_json::from_slice(&out.stdout).context("reading gh's answer")?;
+    let limit = limit.to_string();
+    let args = ["pr", "list", "-R", repo, "--state", "all", "--limit", &limit, "--json", FIELDS_NO_CI];
+    let out = GhCli::run_for(&args, 300).await?;
+    let prs: Vec<GhPr> = serde_json::from_slice(&out).context("reading gh's answer")?;
     Ok(prs.into_iter().map(PrInfo::from).collect())
 }
 
@@ -238,11 +235,18 @@ pub struct GhCli;
 impl GhCli {
     /// As the agents' user, with its `gh` login (see [`crate::hands`]).
     async fn run(args: &[&str]) -> anyhow::Result<Vec<u8>> {
+        Self::run_for(args, 60).await
+    }
+
+    /// The same, with a time limit of `secs`.
+    async fn run_for(args: &[&str], secs: u64) -> anyhow::Result<Vec<u8>> {
+        let late =
+            || format!("gh took longer than {}", if secs == 60 { "a minute".into() } else { format!("{secs} s") });
         // With the server's own token, gh runs here: the token never reaches the agents' user.
         let env = crate::secrets::gh_env();
         if !env.is_empty() {
             let out = tokio::time::timeout(
-                std::time::Duration::from_secs(60),
+                std::time::Duration::from_secs(secs),
                 tokio::process::Command::new("gh")
                     .args(args)
                     .envs(env)
@@ -251,7 +255,7 @@ impl GhCli {
                     .output(),
             )
             .await
-            .context("gh took longer than a minute")?
+            .with_context(late)?
             .context("running gh (is it installed for the server's user?)")?;
             if !out.status.success() {
                 bail!("gh {}: {}", args.first().unwrap_or(&""), String::from_utf8_lossy(&out.stderr).trim());
@@ -260,9 +264,9 @@ impl GhCli {
         }
         let argv = std::iter::once("gh").chain(args.iter().copied()).map(String::from).collect();
         let out: crate::hands::ExecOut =
-            crate::hands::run_async(crate::hands::Job::Exec { argv, cwd: None, timeout_s: 60 }).await?;
+            crate::hands::run_async(crate::hands::Job::Exec { argv, cwd: None, timeout_s: secs }).await?;
         if out.timed_out {
-            bail!("gh took longer than a minute");
+            bail!(late());
         }
         if !out.success() {
             bail!("gh {}: {}", args.first().unwrap_or(&""), out.stderr.trim());
