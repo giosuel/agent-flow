@@ -185,6 +185,32 @@ async fn the_log_page_filters_and_streams() {
     assert_eq!(res.headers()["content-type"], "text/event-stream");
 }
 
+/// A-12: an open Machines page asks for itself every 5 seconds; those rounds aren't in the Log.
+#[tokio::test]
+async fn a_machines_page_refreshing_itself_isnt_logged() {
+    let s = TestServer::start().await;
+    let cookie = s.owner_cookie().await;
+    let token = s.token(TokenKind::Project, Some("vinculum")).await;
+    let get = |refresh: bool| {
+        let mut req = s.http.get(s.url("/machines")).header(COOKIE, &cookie);
+        if refresh {
+            req = req.header("x-agentflow-refresh", "1");
+        }
+        async move { assert_eq!(req.send().await.unwrap().status(), StatusCode::OK) }
+    };
+    get(false).await;
+    for _ in 0..3 {
+        get(true).await;
+    }
+    let rows = s.log_summaries().await;
+    assert_eq!(rows.iter().filter(|l| *l == "GET /machines").count(), 1, "{rows:?}");
+    // Only a person's own page: anyone else's request is logged whatever it says.
+    let res = s.http.get(s.url("/machines")).bearer_auth(&token).header("x-agentflow-refresh", "1").send().await;
+    assert!(res.is_ok());
+    let rows = s.log_summaries().await;
+    assert_eq!(rows.iter().filter(|l| *l == "GET /machines").count(), 2, "{rows:?}");
+}
+
 #[tokio::test]
 async fn archived_reads_take_their_place_among_older_entries() {
     use crate::activity::Action;

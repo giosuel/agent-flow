@@ -805,7 +805,7 @@ fn plan_data(c: &rusqlite::Connection, now: i64, from: i64, to: i64) -> anyhow::
 }
 
 /// "3 h 20 min", "4 days": how long until `t`.
-fn until(t: i64, now: i64) -> String {
+pub(super) fn until(t: i64, now: i64) -> String {
     let m = ((t - now).max(0) + 59_999) / 60_000;
     match m {
         0..=59 => format!("{m} min"),
@@ -828,6 +828,12 @@ fn plan_view(p: &PlanData, now: i64, tz: &Tz) -> Vec<Meter> {
         ] {
             let (Some(pct), Some(reset)) = (pct, reset) else { continue };
             let over = reset <= now;
+            // The Week says the % its chip, chart and notice use: the week's highest sample, not
+            // the newest, which an idle session can send lower (04-2).
+            let pct = match &p.pace {
+                Some(x) if !five => x.used,
+                _ => pct,
+            };
             let pct = if over { 0.0 } else { pct };
             let when = if five { tz.hm(reset) } else { tz.short(reset) };
             meters.push(Meter {

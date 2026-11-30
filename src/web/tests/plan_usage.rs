@@ -64,16 +64,18 @@ async fn the_usage_page_shows_the_plan_and_the_cost() {
     let (ok, v) = mcp_tool(&s, &token, &sess, "usage", json!({"all": true})).await;
     assert!(ok && v["plan"]["week"]["used"] == 81.0, "{v}");
     // The week was past 80% with its first sample: one push, in the bell.
-    let mut usage_pushes = 0;
+    let mut usage_pushes = Vec::new();
     for _ in 0..50 {
         let bell = s.db.call(|c| crate::notifications::list(c, 1, 10)).await.unwrap();
-        usage_pushes = bell.iter().filter(|n| n.kind == "usage").count();
-        if usage_pushes > 0 {
+        usage_pushes = bell.into_iter().filter(|n| n.kind == "usage").collect();
+        if !usage_pushes.is_empty() {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    assert_eq!(usage_pushes, 1);
+    assert_eq!(usage_pushes.len(), 1);
+    // In how long it resets: the server doesn't know the owner's time zone (04-5).
+    assert!(usage_pushes[0].body.ends_with("of the plan used; it resets in 1 day."), "{}", usage_pushes[0].body);
 }
 
 /// A window that has reset with no sample since says "reset at 19:16", not "resets reset at 19:16".
@@ -96,6 +98,40 @@ async fn a_plan_window_that_has_reset_says_so_once() {
     let page = owner_page(&s, &cookie, "/usage").await;
     assert!(page.contains(r#"<span class="sub">reset at <span class="ink">"#), "{page}");
     assert!(!page.contains("resets reset") && page.contains("no session has reported since"), "{page}");
+}
+
+/// 04-2: the Week's number is the one its chip, chart and notice use, on Usage, for agents and on
+/// the Dashboard.
+#[tokio::test]
+async fn the_weeks_number_and_its_pace_agree() {
+    use crate::plan::{DAY, Limits, Window};
+    let s = TestServer::start().await;
+    let token = s.token(TokenKind::Project, Some("vinculum")).await;
+    let cookie = s.owner_cookie().await;
+    let now = crate::util::now_ms();
+    s.db.call(move |c| {
+        let reset = (now + 3 * DAY) / 60_000 * 60;
+        let l =
+            |pct: f64| Limits { five_hour: None, seven_day: Some(Window { used_percentage: pct, resets_at: reset }) };
+        // One session says 50%; an idle one then sends the 30% of its last reply.
+        assert!(crate::plan::store(c, &l(50.0), now - 2 * 3_600_000, None, "a")?.kept);
+        assert!(crate::plan::store(c, &l(30.0), now - 3_600_000, None, "b")?.kept);
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let page = owner_page(&s, &cookie, "/usage").await;
+    assert!(page.contains(r#"title="50% used with "#), "the pace takes the week's highest: {page}");
+    let at = page.find(r#"<div class="mp-pct"><strong class="t-num"#).expect("the Week meter");
+    let big: String = page[at..].chars().take(70).collect();
+    assert!(big.contains(">50%</strong>"), "the big number beside it: {big}");
+    let v: Value = s.http.get(s.url("/api/usage")).bearer_auth(&token).send().await.unwrap().json().await.unwrap();
+    assert_eq!(v["plan"]["week"]["used"], 50.0, "{v}");
+    let gone = v["plan"]["week"]["pace"]["week_gone"].as_f64().unwrap();
+    let ahead = v["plan"]["week"]["pace"]["ahead_points"].as_f64().unwrap();
+    assert!((50.0 - gone - ahead).abs() < 0.2, "{v}");
+    let home = owner_page(&s, &cookie, "/").await;
+    assert!(home.contains("50% · ") && !home.contains("30% · "), "{home}");
 }
 
 #[tokio::test]

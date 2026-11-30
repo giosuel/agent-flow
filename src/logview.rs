@@ -171,7 +171,9 @@ impl Filter {
             sql.push_str(&format!(" AND {expr} {} ?{}", if *neg { "!=" } else { "=" }, args.len()));
         }
         for w in &self.words {
-            args.push(V::Text(format!("%{}%", w.replace('%', "\\%").replace('_', "\\_"))));
+            // The escape character first, or `C:\Users` would lose its backslash (R1 04-10).
+            let w = w.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+            args.push(V::Text(format!("%{w}%")));
             let n = args.len();
             sql.push_str(&format!(
                 " AND (lower(summary) LIKE ?{n} ESCAPE '\\' OR lower(actor) LIKE ?{n} ESCAPE '\\' OR lower(coalesce(target, '')) LIKE ?{n} ESCAPE '\\')"
@@ -299,8 +301,9 @@ fn archive_file(data_dir: &Path, month: &str) -> PathBuf {
     archive_dir(data_dir).join(format!("{month}-reads.jsonl.zst"))
 }
 
-/// Beside each month's file, how many reads it holds: the page's footer shows it on every view,
-/// and counting means decompressing the whole month.
+/// Beside each month's file, how many reads it holds and the lowest seq among them: the page's
+/// footer shows the count on every view, and paging back skips the months whose reads are all
+/// newer than the page (04-7); both would otherwise mean decompressing the whole month.
 fn count_file(data_dir: &Path, month: &str) -> PathBuf {
     archive_dir(data_dir).join(format!("{month}-reads.count"))
 }
@@ -318,33 +321,61 @@ fn months(data_dir: &Path) -> Vec<String> {
     out
 }
 
-fn stored_count(data_dir: &Path, month: &str) -> Option<u64> {
-    std::fs::read_to_string(count_file(data_dir, month)).ok()?.trim().parse().ok()
+/// A month's count file: "reads lowest-seq", or only "reads" when written before the seq was kept
+/// (or for a month without reads).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Tally {
+    reads: u64,
+    first: Option<i64>,
 }
 
-fn store_count(data_dir: &Path, month: &str, n: u64) {
+fn stored_count(data_dir: &Path, month: &str) -> Option<Tally> {
+    let text = std::fs::read_to_string(count_file(data_dir, month)).ok()?;
+    let mut parts = text.split_whitespace();
+    let reads = parts.next()?.parse().ok()?;
+    Some(Tally { reads, first: parts.next().and_then(|v| v.parse().ok()) })
+}
+
+fn store_count(data_dir: &Path, month: &str, t: Tally) {
     let path = count_file(data_dir, month);
     let tmp = path.with_extension("count.tmp");
-    if std::fs::write(&tmp, n.to_string()).and_then(|_| std::fs::rename(&tmp, &path)).is_err() {
+    let text = match t.first {
+        Some(first) => format!("{} {first}", t.reads),
+        None => t.reads.to_string(),
+    };
+    if std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, &path)).is_err() {
         // A stale count is worse than none: without one, the month is counted again.
         let _ = std::fs::remove_file(&path);
     }
 }
 
-/// The lines of an archive file, counted without parsing them (0 when there's no file yet).
-fn count_lines(path: &Path) -> u64 {
-    let Ok(file) = std::fs::File::open(path) else { return 0 };
-    let Ok(dec) = zstd::Decoder::new(file) else { return 0 };
+/// The lines of an archive file and their lowest seq, without parsing them: each line starts
+/// with its seq, as `append_frame` writes it. No seq when a line has none to read.
+fn count_lines(path: &Path) -> Tally {
+    let mut t = Tally { reads: 0, first: None };
+    let Ok(file) = std::fs::File::open(path) else { return t };
+    let Ok(dec) = zstd::Decoder::new(file) else { return t };
     let mut reader = std::io::BufReader::new(dec);
-    let (mut n, mut buf) = (0, Vec::new());
+    let (mut buf, mut unknown) = (Vec::new(), false);
     while reader.read_until(b'\n', &mut buf).is_ok_and(|len| len > 0) {
-        n += 1;
+        t.reads += 1;
+        let seq = buf.strip_prefix(b"{\"seq\":").and_then(|rest| {
+            let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+            std::str::from_utf8(&rest[..digits]).ok()?.parse::<i64>().ok()
+        });
+        match seq {
+            Some(seq) => t.first = Some(t.first.map_or(seq, |f| f.min(seq))),
+            None => unknown = true,
+        }
         buf.clear();
     }
-    n
+    if unknown {
+        t.first = None;
+    }
+    t
 }
 
-fn month_count(data_dir: &Path, month: &str) -> u64 {
+fn month_count(data_dir: &Path, month: &str) -> Tally {
     stored_count(data_dir, month).unwrap_or_else(|| count_lines(&archive_file(data_dir, month)))
 }
 
@@ -359,9 +390,9 @@ fn month_of(ms: i64) -> String {
 /// database. Each run appends one zstd frame; readers handle any number of frames. Returns how
 /// many rows moved.
 pub fn archive_old_reads(conn: &mut Connection, data_dir: &Path, now: i64) -> anyhow::Result<usize> {
-    // Months archived before their counts were kept get theirs, once.
+    // Months archived before their counts (or their lowest seq) were kept get them, once.
     for month in months(data_dir) {
-        if stored_count(data_dir, &month).is_none() {
+        if stored_count(data_dir, &month).is_none_or(|t| t.reads > 0 && t.first.is_none()) {
             store_count(data_dir, &month, count_lines(&archive_file(data_dir, &month)));
         }
     }
@@ -383,17 +414,29 @@ pub fn archive_old_reads(conn: &mut Connection, data_dir: &Path, now: i64) -> an
         by_month.entry(month_of(r.at)).or_default().push(r);
     }
     for (month, list) in &by_month {
+        let path = archive_file(data_dir, month);
         let had = month_count(data_dir, month);
-        let file = std::fs::OpenOptions::new().create(true).append(true).open(archive_file(data_dir, month))?;
-        let mut enc = zstd::Encoder::new(file, 9)?;
-        for r in list {
-            serde_json::to_writer(&mut enc, r)?;
-            enc.write_all(b"\n")?;
+        // No count while the month grows: if this stops halfway, the month is counted again
+        // rather than keeping a count these rows aren't in (T-191).
+        let _ = std::fs::remove_file(count_file(data_dir, month));
+        let file = std::fs::OpenOptions::new().create(true).append(true).open(&path)?;
+        let len = file.metadata()?.len();
+        if let Err(e) = append_frame(file, list) {
+            // A frame cut short (a full disk) would hide every frame after it from readers: cut
+            // it off, and the rows, still in the database, go in whole next time (07-9).
+            if std::fs::OpenOptions::new().write(true).open(&path).and_then(|f| f.set_len(len)).is_ok() {
+                store_count(data_dir, month, had);
+            }
+            return Err(e);
         }
-        let file = enc.finish()?;
-        // On disk before the rows leave the database.
-        file.sync_all()?;
-        store_count(data_dir, month, had + list.len() as u64);
+        // The lowest seq stays unknown when the month's earlier reads had none.
+        let lowest = list.iter().map(|r| r.seq).min();
+        let first = match (had.reads, had.first) {
+            (0, _) => lowest,
+            (_, Some(f)) => Some(lowest.map_or(f, |l| l.min(f))),
+            (_, None) => None,
+        };
+        store_count(data_dir, month, Tally { reads: had.reads + list.len() as u64, first });
     }
     let tx = conn.transaction()?;
     let last = rows.last().map(|r| r.seq).unwrap_or(0);
@@ -402,12 +445,25 @@ pub fn archive_old_reads(conn: &mut Connection, data_dir: &Path, now: i64) -> an
     Ok(rows.len())
 }
 
+/// Appends the rows to a month's file as one zstd frame, on disk before it returns.
+fn append_frame(file: std::fs::File, rows: &[&LogRow]) -> anyhow::Result<()> {
+    let mut enc = zstd::Encoder::new(file, 9)?;
+    for r in rows {
+        serde_json::to_writer(&mut enc, r)?;
+        enc.write_all(b"\n")?;
+    }
+    let file = enc.finish()?;
+    // On disk before the rows leave the database.
+    file.sync_all()?;
+    Ok(())
+}
+
 /// The archive's months, newest first, with how many reads each holds (for the page's footer).
 pub fn archive_months(data_dir: &Path) -> Vec<(String, u64)> {
     months(data_dir)
         .into_iter()
         .map(|m| {
-            let n = month_count(data_dir, &m);
+            let n = month_count(data_dir, &m).reads;
             (m, n)
         })
         .collect()
@@ -452,6 +508,12 @@ pub fn search_archive(data_dir: &Path, f: &Filter, before: Option<i64>, limit: u
         if f.to.is_some_and(|to| starts >= to) || f.from.is_some_and(|from| starts + 32 * 86_400_000 < from) {
             continue;
         }
+        // Paging back: a month whose reads all come after the page has none of the next (04-7).
+        if let Some(b) = before
+            && stored_count(data_dir, &month).and_then(|t| t.first).is_some_and(|first| first >= b)
+        {
+            continue;
+        }
         out.extend(read_archive(&archive_file(data_dir, &month), f, before, limit)?);
         if out.len() >= limit {
             break;
@@ -484,6 +546,37 @@ mod tests {
         // Unknown fields are words, so nothing reaches SQL as a column.
         let f = Filter::parse("seq:1;drop");
         assert!(f.fields.is_empty() && f.words == vec!["seq:1;drop"]);
+    }
+
+    #[test]
+    fn a_backslash_is_searched_as_itself() {
+        let db = Db::open_memory();
+        db.call_blocking(|c| {
+            let owner = Actor::Owner {
+                session_id: 1,
+                method: "passkey".into(),
+                person: 1,
+                admin: true,
+                ready: true,
+                name: "giosuel".into(),
+            };
+            let (path, plain) = (r"copied C:\Users\x", "copied C:Users");
+            write_conn(c, &Entry::new(&owner, Via::Page, Action::Write, path))?;
+            write_conn(c, &Entry::new(&owner, Via::Page, Action::Write, plain))?;
+            for (q, found) in
+                [(r"c:\users", vec![path]), (r"users\", vec![path]), ("c:users", vec![plain]), ("100%", vec![])]
+            {
+                let f = Filter::parse(q);
+                let rows = page(c, &f, None, 10)?;
+                assert_eq!(rows.iter().map(|r| r.summary.as_str()).collect::<Vec<_>>(), found, "{q}");
+                // The archive's test agrees.
+                let all = page(c, &Filter::default(), None, 10)?;
+                let archived: Vec<&str> = all.iter().filter(|r| f.matches(r)).map(|r| r.summary.as_str()).collect();
+                assert_eq!(archived, found, "{q} in the archive");
+            }
+            Ok(())
+        })
+        .unwrap();
     }
 
     #[test]
@@ -540,6 +633,52 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    #[test]
+    fn paging_back_skips_the_archive_months_after_the_page() {
+        let db = Db::open_memory();
+        let dir = tempfile::tempdir().unwrap();
+        let now = crate::util::now_ms();
+        db.call_blocking(|c| {
+            let owner = Actor::Owner {
+                session_id: 1,
+                method: "passkey".into(),
+                person: 1,
+                admin: true,
+                ready: true,
+                name: "giosuel".into(),
+            };
+            // Three reads in each of three months, oldest first.
+            for (days, summary) in [(200, "GET /a"), (160, "GET /b"), (120, "GET /c")] {
+                for _ in 0..3 {
+                    write_conn(c, &Entry::new(&owner, Via::Page, Action::Read, summary))?;
+                }
+                c.execute(
+                    "UPDATE log SET at = ?1 WHERE summary = ?2",
+                    rusqlite::params![now - days * 86_400_000, summary],
+                )?;
+            }
+            assert_eq!(archive_old_reads(c, dir.path(), now)?, 9);
+            Ok(())
+        })
+        .unwrap();
+        let months = archive_months(dir.path());
+        assert_eq!(months.iter().map(|(_, n)| *n).collect::<Vec<_>>(), vec![3, 3, 3]);
+        // Counts written before the lowest seq was kept get it at the next run.
+        for (m, n) in &months {
+            std::fs::write(count_file(dir.path(), m), n.to_string()).unwrap();
+        }
+        db.call_blocking(|c| archive_old_reads(c, dir.path(), now)).unwrap();
+        let first =
+            stored_count(dir.path(), &months[1].0).and_then(|t| t.first).expect("the middle month's lowest seq");
+        // A page older than the middle month's first read: the two newer months can't hold any of
+        // it, so they aren't opened (unreadable here, they would fail the search).
+        for (m, _) in &months[..2] {
+            std::fs::write(archive_file(dir.path(), m), b"not zstd").unwrap();
+        }
+        let rows = search_archive(dir.path(), &Filter::default(), Some(first), 100).unwrap();
+        assert_eq!(rows.iter().map(|r| r.summary.as_str()).collect::<Vec<_>>(), vec!["GET /a"; 3]);
     }
 
     #[test]

@@ -28,11 +28,15 @@ document.addEventListener("DOMContentLoaded", () => {
   };
   watch();
 
-  // Live: new rows on top, until paused.
+  // Live: new rows on top, until paused. A tab left open on a busy server would grow without end,
+  // so it pauses itself after this many new rows; Resume carries on (R1 04-4).
   const btn = document.getElementById("live");
   const dot = document.getElementById("livedot");
+  const LIVE_MAX = 1000;
   let source = null;
+  let added = 0;
   const start = () => {
+    added = 0;
     const u = "/log/stream?q=" + encodeURIComponent(btn.dataset.q || "") + "&range=" + encodeURIComponent(btn.dataset.range || "") + "&after=" + encodeURIComponent(btn.dataset.after || "0");
     source = new EventSource(u);
     source.onmessage = (m) => {
@@ -40,8 +44,9 @@ document.addEventListener("DOMContentLoaded", () => {
         const d = JSON.parse(m.data);
         btn.dataset.after = d.after;
         list.insertAdjacentHTML("afterbegin", d.html);
-        for (const li of list.querySelectorAll("li.lrow:not(.seen)")) { li.classList.add("seen", "fresh"); setTimeout(() => li.classList.remove("fresh"), 2500); }
+        for (const li of list.querySelectorAll("li.lrow:not(.seen)")) { li.classList.add("seen", "fresh"); setTimeout(() => li.classList.remove("fresh"), 2500); added++; }
       } catch (_) { /* a broken message */ }
+      if (added >= LIVE_MAX) stop();
     };
     btn.querySelector("span").textContent = "Pause";
     btn.classList.remove("on");

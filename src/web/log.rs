@@ -174,7 +174,8 @@ fn with_field(q: &str, field: &str, value: &str) -> String {
     let mut parts: Vec<String> = logview::tokens(q)
         .into_iter()
         .filter(|t| !t.trim_start_matches('-').to_lowercase().starts_with(&format!("{field}:")))
-        .map(str::to_owned)
+        // A quote left open (`say "hi`) would take in the field put after it: it's closed (04-6).
+        .map(|t| if !t.matches('"').count().is_multiple_of(2) { format!("{t}\"") } else { t.to_owned() })
         .collect();
     if !value.is_empty() {
         let v = if value.contains(' ') { format!("\"{value}\"") } else { value.to_owned() };
@@ -625,6 +626,20 @@ mod tests {
         assert_eq!(field_of(&q, "actor").as_deref(), Some("build servers"));
         assert_eq!(with_field(&q, "actor", "agentflow"), "merge actor:agentflow");
         assert_eq!(with_field(&q, "actor", ""), "merge");
+    }
+
+    #[test]
+    fn a_stray_quote_doesnt_swallow_the_field_after_it() {
+        // 04-6: every tab and dropdown link of a search with one `"` led to an empty list.
+        for q in ["say \"hi", "size 5\"", "a\"b c"] {
+            let with = with_field(q, "cat", "changes");
+            let f = Filter::parse(&with);
+            assert_eq!(f.fields, vec![("cat".into(), "changes".into(), false)], "{q} → {with}");
+            assert_eq!(field_of(&with, "cat").as_deref(), Some("changes"), "{with}");
+            assert_eq!(f.words, Filter::parse(q).words, "the words stay as they were: {with}");
+        }
+        let q = with_field("say \"hi", "actor", "build servers");
+        assert_eq!(Filter::parse(&q).fields, vec![("actor".into(), "build servers".into(), false)], "{q}");
     }
 
     #[test]

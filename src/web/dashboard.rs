@@ -16,7 +16,7 @@ use super::{AppResult, AppState};
 use crate::auth::Actor;
 use crate::records::{self, Kind, Record};
 use crate::util::{ago, now_ms};
-use crate::{machine, markdown, projects, waiting};
+use crate::{markdown, projects, waiting};
 
 pub fn routes() -> Router<AppState> {
     Router::new().route("/", get(dashboard))
@@ -279,16 +279,12 @@ async fn dashboard(
             }
 
             let mut seen = std::collections::HashSet::new();
-            let archived: Vec<&str> =
-                all_projects.iter().filter(|p| p.status == "archived").map(|p| p.slug.as_str()).collect();
-            let activity = records::recent_events(c, None, 60)?
+            // A button being added is part of the PR's story, each piece of feedback part of "Owner
+            // tried build #n", and a PR found on GitHub shows under "Merge and release"; none is
+            // news of its own. An archived project has no news. Left out in the query, as an
+            // import brings hundreds at once (R1 04-14).
+            let activity = records::recent_news(c, &["action.added", "feedback.created", "pr.created"], 60)?
                 .into_iter()
-                // An archived project has no news.
-                .filter(|e| e.project.as_deref().is_none_or(|p| !archived.contains(&p)))
-                // A button being added is part of the PR's story, each piece of feedback part of
-                // "Owner tried build #n", and a PR found on GitHub shows under "Merge and
-                // release"; none is news of its own (an import brings hundreds at once).
-                .filter(|e| !matches!(e.kind.as_str(), "action.added" | "feedback.created" | "pr.created"))
                 // A message lands in every recipient's feed; show it once.
                 .filter(|e| seen.insert((e.summary.clone(), e.actor.clone(), e.at / 1000)))
                 .take(12)
@@ -346,7 +342,8 @@ async fn dashboard(
                 });
             }
             let agents = all_projects.iter().filter(|p| p.status == "active" && p.agent.seen_at.is_some()).count();
-            let online = all_projects.iter().filter(|p| p.agent.online(now)).count();
+            // Online among the agents counted beside it: an archived project's isn't (R1 04-13).
+            let online = all_projects.iter().filter(|p| p.status == "active" && p.agent.online(now)).count();
             let warnings: i64 = c.query_row(
                 "SELECT count(*) FROM log WHERE severity IN ('warn', 'error') AND at > ?1",
                 [now - 86_400_000],
@@ -371,7 +368,7 @@ async fn dashboard(
         nav: nav(&state, &actor, "/").await,
         online,
         agents,
-        machine: machine::snapshot().summary(),
+        machine: overview.machine_line.clone(),
         warnings,
         today,
         notice,

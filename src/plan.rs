@@ -193,7 +193,7 @@ pub struct Pace {
     /// Whether `day_rate` covers a whole day.
     pub full_day: bool,
     /// The week's % used over time, oldest first: 0% at its start, the samples (thinned to one every
-    /// 20 minutes), and `used` now.
+    /// 20 minutes, but always the one that reached 100%), and `used` now.
     pub points: Vec<(i64, f64)>,
 }
 
@@ -212,8 +212,10 @@ impl Pace {
         if rate <= 0.0 {
             return None;
         }
-        let at = self.now + ((100.0 - self.used) / rate * DAY as f64) as i64;
-        (at < self.reset).then_some(at)
+        // In f64 until it's known to be before the reset: a rate near 0 puts it further away than
+        // an i64 of milliseconds reaches (04-3).
+        let ms = (100.0 - self.used) / rate * DAY as f64;
+        if ms < (self.reset - self.now) as f64 { Some(self.now + ms as i64) } else { None }
     }
 
     /// Where `rate` (% a day) from now ends at the reset, at most 100%.
@@ -249,8 +251,11 @@ pub fn week_pace(conn: &Connection, now: i64) -> anyhow::Result<Option<Pace>> {
         if (r - reset).abs() >= 120_000 {
             continue;
         }
+        // The sample that reached 100% stays whatever the thinning says: "used up" is its time, not
+        // the next kept point's or now's (04-1).
+        let reached = top < 100.0 && p >= 100.0;
         top = top.max(p);
-        if s.at - points[points.len() - 1].0 >= 20 * 60_000 {
+        if reached || s.at - points[points.len() - 1].0 >= 20 * 60_000 {
             points.push((s.at, top));
         }
     }
@@ -355,6 +360,53 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+    }
+
+    #[test]
+    fn used_up_is_when_a_sample_said_100_not_now() {
+        let db = Db::open_memory();
+        db.call_blocking(|c| {
+            let reset = 1_764_600_000_000_i64;
+            let start = reset - WEEK;
+            let sample = |at: i64, pct: f64| {
+                let l = Limits {
+                    five_hour: None,
+                    seven_day: Some(Window { used_percentage: pct, resets_at: reset / 1000 }),
+                };
+                store(c, &l, at, None, "")
+            };
+            let t0 = start + 3 * DAY;
+            sample(t0, 95.0)?;
+            // Under 20 minutes later, so thinning alone would drop it; then nothing (the limit is hit).
+            sample(t0 + 10 * 60_000, 100.0)?;
+            // The page opened 5 and 6 hours later says the same time.
+            for later in [5, 6] {
+                let p = week_pace(c, t0 + later * 3_600_000)?.unwrap();
+                assert_eq!(p.runs_out(0.0), Some(t0 + 10 * 60_000), "{later} h later");
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn a_rate_near_zero_never_runs_out() {
+        let now = 1_764_000_000_000_i64;
+        let p = Pace {
+            start: now - DAY,
+            reset: now + DAY,
+            now,
+            used: 40.0,
+            gone: 100.0 / 7.0,
+            day_rate: Some(1e-12),
+            week_rate: Some(1e-12),
+            full_day: true,
+            points: vec![(now - DAY, 0.0), (now, 40.0)],
+        };
+        assert_eq!(p.runs_out(1e-12), None);
+        assert_eq!(p.runs_out(f64::MIN_POSITIVE), None);
+        assert_eq!(p.runs_out(f64::NAN), None);
+        assert_eq!(p.runs_out(120.0), Some(now + DAY / 2));
     }
 
     #[test]

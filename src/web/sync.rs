@@ -69,15 +69,16 @@ async fn plan(State(state): State<AppState>, Extension(actor): Extension<Actor>,
     let now = crate::util::now_ms();
     match state.db.call(move |c| crate::plan::store(c, &b.rate_limits, now, Some(project_id), &b.machine)).await {
         Ok(stored) => {
-            let tz = crate::tz::Tz::default();
             for x in &stored.crossed {
-                let (what, when) =
-                    if x.five { ("The 5-hour window", tz.hm(x.reset)) } else { ("The week", tz.short(x.reset)) };
+                let what = if x.five { "The 5-hour window" } else { "The week" };
+                // How long, not a clock time: a push has no browser to say the owner's time zone,
+                // and the server's is UTC (04-5).
+                let when = super::usage::until(x.reset, now);
                 state.push.spawn(
                     crate::push::Kind::Usage,
                     crate::push::Notification {
                         title: format!("{what} passed 80%"),
-                        body: format!("{:.0}% of the plan used; it resets {when}.", x.pct),
+                        body: format!("{:.0}% of the plan used; it resets in {when}.", x.pct),
                         url: "/usage".into(),
                         tag: Some(format!("plan-{}", if x.five { "5h" } else { "week" })),
                     },

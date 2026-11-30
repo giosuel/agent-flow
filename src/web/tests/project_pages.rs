@@ -338,6 +338,102 @@ async fn the_dashboard_has_an_overview_of_the_plan_today_the_machine_and_builds(
     );
 }
 
+/// R1 09-2: the phone's Plan tile says "resets" only while the 5-hour window runs.
+#[tokio::test]
+async fn the_plan_tile_says_resets_only_with_a_time() {
+    let s = TestServer::start().await;
+    let cookie = s.owner_cookie().await;
+    let now = crate::util::now_ms();
+    s.db.call(move |c| {
+        let l = crate::plan::Limits {
+            five_hour: Some(crate::plan::Window { used_percentage: 42.0, resets_at: now / 1000 - 3_600 }),
+            seven_day: Some(crate::plan::Window { used_percentage: 71.0, resets_at: now / 1000 + 2 * 86_400 }),
+        };
+        crate::plan::store(c, &l, now - 2 * 3_600_000, None, "m")?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let html = owner_page(&s, &cookie, "/").await;
+    assert!(html.contains(r#"<span class="sub">week 71%</span>"#) && !html.contains("resets reset"), "{html}");
+}
+
+/// R1 09-8: the status line's warnings open the Log at them, not the whole Log.
+#[tokio::test]
+async fn the_dashboards_warnings_open_the_log_at_them() {
+    let s = TestServer::start().await;
+    let cookie = s.owner_cookie().await;
+    let token = s.token(TokenKind::Project, Some("vinculum")).await;
+    // An agent's refused request is a warning.
+    let res = s.http.get(s.url("/log")).bearer_auth(&token).send().await.unwrap();
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    let html = owner_page(&s, &cookie, "/").await;
+    assert!(html.contains(r#"<a href="/log?q=-severity:info&amp;range=24h" class="warn-text">"#), "{html}");
+}
+
+/// R1 09-10: the status line's cores are the Machine card's, not the load average.
+#[tokio::test]
+async fn the_dashboards_status_line_and_machine_card_agree() {
+    let s = TestServer::start().await;
+    let cookie = s.owner_cookie().await;
+    let now = crate::util::now_ms();
+    s.db.call(move |c| {
+        let t = crate::machine::Totals {
+            at: now - 10_000,
+            cpu: 57.3,
+            mem_gb: 1.0,
+            disk_free_gb: 10.0,
+            tmp_free_gb: 1.0,
+            load1: 0.0,
+        };
+        crate::machine::store_totals(c, &t)
+    })
+    .await
+    .unwrap();
+    let html = owner_page(&s, &cookie, "/").await;
+    assert!(html.contains(r#"<a href="/machines">machine 57.3 of "#), "{html}");
+    assert!(html.contains(r#"<span class="v">57.3 of "#), "the Machine card: {html}");
+}
+
+/// R1 04-13: "N of M agents online" counts the same agents twice: an archived project's isn't.
+#[tokio::test]
+async fn the_dashboard_counts_online_only_the_agents_it_counts() {
+    let s = TestServer::start().await;
+    let cookie = s.owner_cookie().await;
+    s.token(TokenKind::Project, Some("imaginarium")).await;
+    s.token(TokenKind::Project, Some("vinculum")).await;
+    let now = crate::util::now_ms();
+    s.db.call(move |c| {
+        c.execute("UPDATE projects SET agent_seen_at = ?1", [now])?;
+        c.execute("UPDATE projects SET status = 'archived' WHERE slug = 'vinculum'", [])?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let html = owner_page(&s, &cookie, "/").await;
+    assert!(html.contains("<span>1 of 1 agents online</span>"), "{html}");
+}
+
+/// R1 04-14: a burst of events that aren't news (an import's PRs) doesn't empty the activity.
+#[tokio::test]
+async fn the_dashboards_activity_outlasts_a_burst_of_other_events() {
+    let s = TestServer::start().await;
+    let cookie = s.owner_cookie().await;
+    s.token(TokenKind::Project, Some("vinculum")).await;
+    s.db.call(|c| {
+        let p: i64 = c.query_row("SELECT id FROM projects WHERE slug = 'vinculum'", [], |r| r.get(0))?;
+        crate::records::event(c, Some(p), None, "task.done", "probe task finished", "vinculum")?;
+        for i in 0..80 {
+            crate::records::event(c, Some(p), None, "pr.created", &format!("PR {i} found on GitHub"), "vinculum")?;
+        }
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let html = owner_page(&s, &cookie, "/").await;
+    assert!(html.contains("probe task finished") && !html.contains("found on GitHub"), "{html}");
+}
+
 #[tokio::test]
 async fn only_the_owner_starts_a_project_and_slugs_stay_unique() {
     let s = TestServer::start().await;

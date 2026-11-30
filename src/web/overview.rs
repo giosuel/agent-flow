@@ -47,6 +47,9 @@ pub struct Overview {
     pub cache_reads: String,
     pub top: Vec<ProjectBar>,
     pub machine: Vec<Meter>,
+    /// The status line's "2.2 of 8 cores, 9.4 of 22 GB": the CPU meter's busy cores, not the load
+    /// average beside it (R1 09-10).
+    pub machine_line: String,
     pub cpu_short: String,
     pub mem_short: String,
     pub online: usize,
@@ -72,10 +75,16 @@ pub fn load(c: &Connection, now: i64, tz: &Tz, online: usize, agents: usize) -> 
     let mut plan = Vec::new();
     let (mut plan_big, mut plan_sub) = (String::new(), String::new());
     if let Some(s) = crate::plan::latest(c)? {
+        // The week's % is its pace's (the highest sample), as on Usage (04-2).
+        let pace = crate::plan::week_pace(c, now)?;
         for (label, pct, reset, len) in
             [("5 hours", s.five_pct, s.five_reset, FIVE_HOURS), ("Week", s.week_pct, s.week_reset, WEEK)]
         {
             let (Some(pct), Some(reset)) = (pct, reset) else { continue };
+            let pct = match &pace {
+                Some(p) if len == WEEK => p.used,
+                _ => pct,
+            };
             let live = reset > now;
             let pct = if live { pct } else { 0.0 };
             let mark = live.then(|| ((now - (reset - len)) as f64 / len as f64 * 100.0).clamp(0.0, 100.0));
@@ -98,7 +107,11 @@ pub fn load(c: &Connection, now: i64, tz: &Tz, online: usize, agents: usize) -> 
             plan_big = format!("{:.0}%", f.pct);
             plan_sub = plan
                 .get(1)
-                .map(|w| format!("week {:.0}% · resets {}", w.pct, f.value.split(" · ").nth(1).unwrap_or("")))
+                .map(|w| match f.mark {
+                    Some(_) => format!("week {:.0}% · resets {}", w.pct, f.value.split(" · ").nth(1).unwrap_or("")),
+                    // A window that has reset has no time to give, or it says "resets reset" (R1 09-2).
+                    None => format!("week {:.0}%", w.pct),
+                })
                 .unwrap_or_default();
         }
     }
@@ -199,6 +212,7 @@ pub fn load(c: &Connection, now: i64, tz: &Tz, online: usize, agents: usize) -> 
         cache_reads: usage::short(today.cache_read),
         top,
         machine: Vec::new(),
+        machine_line: String::new(),
         cpu_short: String::new(),
         mem_short: String::new(),
         online,
@@ -247,6 +261,7 @@ pub fn with_machine(mut o: Overview) -> Overview {
             value: format!("{:.1} GB free", gb(tmp_free)),
         },
     ];
+    o.machine_line = format!("{cpu:.1} of {} cores, {:.1} of {:.0} GB", s.cores, s.mem_used_gb(), s.mem_total_gb());
     o.cpu_short = format!("{cpu:.1} / {}", s.cores);
     o.mem_short = format!("cores · {:.1} of {:.0} GB", s.mem_used_gb(), s.mem_total_gb());
     o

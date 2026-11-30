@@ -1031,6 +1031,19 @@ pub fn recent_events(conn: &Connection, project_id: Option<i64>, limit: i64) -> 
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
+/// The newest events but those of the `skip` kinds and of archived projects, newest first (the
+/// Dashboard's activity): left out before the limit, so a burst of them can't crowd out the rest.
+pub fn recent_news(conn: &Connection, skip: &[&str], limit: i64) -> anyhow::Result<Vec<Event>> {
+    let marks = vec!["?"; skip.len()].join(", ");
+    let mut stmt = conn.prepare(&format!(
+        "SELECT e.seq, e.at, p.slug, r.kind, r.number, e.kind, e.summary, e.actor
+         FROM events e LEFT JOIN projects p ON p.id = e.project_id LEFT JOIN records r ON r.id = e.record_id
+         WHERE e.kind NOT IN ({marks}) AND coalesce(p.status, '') != 'archived' ORDER BY e.seq DESC LIMIT {limit}"
+    ))?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(skip), event_from_row)?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
 /// Events by others since a time, oldest first: to see news again that was already read.
 pub fn events_by_others_since(
     conn: &Connection,
