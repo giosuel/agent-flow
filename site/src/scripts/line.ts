@@ -27,7 +27,7 @@ const CHATTER: [Cat, string, string, string][] = [
   ['api', 'orbit', 'orbit', 'flow note bench.md: “LAN sync benchmark”'],
   ['system', 'poller', 'kiln', '#31 CI passing'],
   ['agents', 'orbit', 'orbit', 'add_tasks: 4 tasks to M2/S3, 6 h estimated'],
-  ['api', 'orbit', 'orbit', 'flow remote --fetch target/release/orbit: exit 0'],
+  ['builds', 'orbit', 'orbit', 'Job #341 cargo build --release on forge: passed in 44 s'],
 ];
 
 export function start() {
@@ -179,37 +179,35 @@ export function start() {
       log('agents', 'lumen', 'lumen', 'update_task T-31 → done, T-32 → doing');
     }],
     [2100, () => {
-      pr('52', '', 'CI running', 'based on #51');
+      pr('52', '', 'CI running', 'after #51');
       desk('merge', 'ready');
       unlock('[data-btn="merge"]', false);
       $('[data-btn="merge"]').style.opacity = '0.55';
       $('[data-t="mergenote"]').textContent = 'Waits for CI on #52.';
       text('lumen', 'opened #52');
-      log('system', 'poller', 'lumen', '#52 opened: feat: drag photos onto an album, based on #51');
+      log('system', 'poller', 'lumen', '#52 opened: feat: drag photos onto an album, after #51');
     }],
     [2000, () => {
-      pr('52', 'ready', 'ready', 'based on #51, merges after it');
+      pr('52', 'ready', 'ready', 'after #51');
       unlock('[data-btn="merge"]', true);
       $('[data-btn="merge"]').style.opacity = '';
       $('[data-desk="merge"]').classList.add('live');
-      $('[data-t="mergenote"]').textContent = 'Merges from the bottom, stops at the first that fails.';
-      notify('Something to review · lumen', 'Merge #51–#52 is ready');
-      log('system', 'poller', 'lumen', '#52 CI passing: Merge #51–#52 is ready');
+      $('[data-t="mergenote"]').textContent = 'Merge them on GitHub, from the top.';
+      notify('lumen: ready to merge', '#52 feat: drag photos onto an album');
+      log('system', 'poller', 'lumen', '#52 CI passing: ready to merge');
     }],
+    // You merge on GitHub; the poller sees it.
     [1800, () => {
-      press('[data-btn="merge"]');
-      setTimeout(() => {
-        desk('merge', 'done');
-        pr('51', 'merged'); pr('52', 'merged');
-        waits('51', true); waits('52', true);
-        merged += 2; count('merged', merged);
-        $('[data-t="relnote"]').className = 'big-state ok';
-        $('[data-t="relnote"]').textContent = 'ready to tag: every PR merged';
-        desk('tag', 'ready', true); unlock('[data-btn="tag"]', true);
-        $('[data-t="tagnote"]').textContent = 'Every PR it waits for is merged.';
-        log('you', 'owner', 'lumen', 'Merge #51–#52: 2 of 2 merged');
-      }, 280);
-      setTimeout(() => { pr('51', 'gone'); pr('52', 'gone'); }, 1300);
+      desk('merge', 'done');
+      pr('51', 'merged'); pr('52', 'merged');
+      waits('51', true); waits('52', true);
+      merged += 2; count('merged', merged);
+      $('[data-t="relnote"]').className = 'big-state ok';
+      $('[data-t="relnote"]').textContent = 'ready to tag: every PR merged';
+      desk('tag', 'ready', true); unlock('[data-btn="tag"]', true);
+      $('[data-t="tagnote"]').textContent = 'Every PR it waits for is merged.';
+      log('system', 'poller', 'lumen', '#51 and #52 merged on GitHub');
+      setTimeout(() => { pr('51', 'gone'); pr('52', 'gone'); }, 1000);
     }],
     [1900, () => {
       press('[data-btn="tag"]');

@@ -88,6 +88,8 @@ async fn a_build_goes_from_agent_to_owner_and_feedback_comes_back() {
     let page =
         s.http.get(s.url("/p/imaginarium/B-1")).header(COOKIE, &cookie).send().await.unwrap().text().await.unwrap();
     assert!(!page.contains("How did it go?") && page.contains("flow run imaginarium 1"));
+    // Where flow is set up: Settings › Clients (there's no "Your devices").
+    assert!(page.contains(r#"<a href="/settings?s=clients">Settings › Clients</a> shows how to set it up"#), "{page}");
     let try_it = page.find("aria-labelledby=\"try-h\"").unwrap();
     let list = page.find("To test in this build").unwrap();
     assert!(try_it < list, "Try it comes first");

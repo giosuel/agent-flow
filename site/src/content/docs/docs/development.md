@@ -3,8 +3,10 @@ title: Development
 description: Building, testing and the layout of the repository.
 ---
 
-AgentFlow is one Rust crate (edition 2024, Rust 1.90 or newer) with three programs. The checks CI
-runs:
+AgentFlow is one Rust crate (edition 2024, Rust 1.90 or newer) with three programs. Building it
+also needs a C compiler (SQLite and zstd are compiled in), pkg-config and OpenSSL's headers
+(Debian, Ubuntu: `sudo apt install build-essential pkg-config libssl-dev`; Arch: `base-devel
+openssl`). The checks CI runs:
 
 ```sh
 cargo fmt --all --check
@@ -13,7 +15,7 @@ cargo test --locked
 ```
 
 The tests include end-to-end tests of the HTTP layer: a real server on a random local port, real
-requests (`src/web/tests.rs`).
+requests (`src/web/tests/`).
 
 ## Layout
 
@@ -47,7 +49,8 @@ Versions come from the git tags, like MinVer (`scripts/version.sh`, `version.rs`
 | no tag yet | `0.0.0-dev+gde73aff` |
 
 `cargo build --release --features vendored-openssl` builds programs with OpenSSL compiled in, so
-they need no particular OpenSSL on the machine they run on.
+they need no particular OpenSSL on the machine they run on. Building them needs `perl` and `make`
+instead of OpenSSL's headers.
 
 ## Packages
 
@@ -55,6 +58,8 @@ they need no particular OpenSSL on the machine they run on.
 `packaging/arch/PKGBUILD` builds the AUR split package from a release tag.
 
 ## This website
+
+It needs Node 22.23.4 or newer (`site/.nvmrc`).
 
 ```sh
 cd site
@@ -64,4 +69,5 @@ npm run build     # into site/dist
 ```
 
 `SITE_URL` and `SITE_BASE` say where it's served (default: `https://giosuel.github.io/agent-flow/`).
-The Pages workflow builds and deploys it on every push to `main`.
+CI builds it for every pull request, since it reads the app's icons and stylesheet; the Pages
+workflow builds and deploys it on every push to `main`.

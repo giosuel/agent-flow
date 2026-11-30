@@ -145,8 +145,8 @@ pub struct ProjectPatch {
     pub ports: Option<Vec<String>>,
     /// The viber-run product name for test builds.
     pub build_product: Option<String>,
-    /// How its PRs merge: merge (a merge commit, the default), squash or rebase. Every PR of the
-    /// project's repository gets a Merge button that merges this way and deletes the branch.
+    /// No longer used: the owner merges PRs on GitHub (D-294). Still accepted (merge, squash or
+    /// rebase) so older calls work.
     pub merge_method: Option<String>,
 }
 

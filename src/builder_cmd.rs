@@ -253,7 +253,7 @@ pub fn add(config_path: &Path, args: &ClientArgs, a: AddArgs) -> anyhow::Result<
                 if new_user { format!(", as {user}") } else { String::new() }
             );
             println!(
-                "Projects use it once you pick it in their Settings; agents set up their tools with flow remote --setup."
+                "Projects use it once you pick it in their Settings; agents set up their tools with flow remote --setup --name \"…\" -- …"
             );
             return Ok(());
         }

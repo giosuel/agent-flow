@@ -717,7 +717,7 @@ pub struct RemoteArgs {
     /// What the job is, in a few words, e.g. "Tests for PR #170": its title in AgentFlow.
     #[arg(long, required_unless_present = "cancel")]
     pub name: Option<String>,
-    /// Which build server (the first one if left out).
+    /// Which build server, if not the one picked in the project's Settings.
     #[arg(long)]
     pub server: Option<String>,
     /// A file or folder to bring back when it succeeds, e.g. target/release/app (repeat for more).

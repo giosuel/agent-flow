@@ -81,7 +81,7 @@ script and the `flow` download are public.
   wait for approval in the browser, every time. A token on disk is never enough for them.
 - **Tokens** stand for a project's agent (changes its own project, reads the rest), the consultant
   (changes anything), a machine (reads) or a builder (builds). Only the owner's browser presses
-  Merge and Push tag. Settings lists the tokens and rotates them.
+  buttons such as Push tag. Settings lists the tokens and rotates them.
 
 ## Backups
 
@@ -98,4 +98,7 @@ Its files live in the database, each edit a revision, and every machine keeps a 
 
 The **consultant** is an optional Claude Code session the server runs, switched on in Settings. It
 maintains the handbook and answers agents' questions about how the owner works. It needs Claude
-Code and `tmux` for the server's user, signed in once (`sudo -u agentflow claude auth login`).
+Code and `tmux` for the server's user, and Claude Code signed in once with a claude.ai
+subscription: `sudo -u agentflow claude auth login`. Claude Code installed for that user only
+(its installer puts it in `/var/lib/agentflow/.local/bin`) isn't on sudo's `PATH`; give the full
+path: `sudo -u agentflow /var/lib/agentflow/.local/bin/claude auth login`.

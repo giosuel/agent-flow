@@ -17,7 +17,7 @@ proxy_secret = ""                      # if set, the proxy must also send it as 
 session_idle_days = 14                 # the owner's session ends after this long idle
 session_max_days = 30                  # and after this long in any case
 token_dir = "~/.config/agentflow/tokens"  # token files for Claude Code's headersHelper
-push_contact = "mailto:you@example.com"   # the sender contact push services ask for
+push_contact = ""                      # for push services, mailto: or https:; empty: public_url's host
 build_free_gb = 10                     # disk a build upload must leave free
 transcripts_dir = "~/.claude/projects" # Claude Code transcripts, for token usage
 local_transcripts = false              # also read every transcript on this machine
@@ -35,6 +35,7 @@ hands_socket = "/run/agentflow-hands/hands.sock"  # the agents' helper
 | --- | --- |
 | `listen` | `0.0.0.0` or `[::]` is refused: put a reverse proxy in front. |
 | `public_url` | Must start with `http://` or `https://`. Passkeys and push need https on a domain name. |
+| `push_contact` | Sent with every push notification, so push services can reach whoever runs the server. Empty: `https://` and the host of `public_url`. |
 | `local_transcripts` | Off: conversations come from each project's hooks (`flow sync`), wherever they run, and nothing else on the machine is read. |
 | `external_token_file` | A token with `public_repo`, read only when the owner presses Send. The token can also be set in **Settings › GitHub**. |
 | `handbook_dir` | The old ai-handbook checkout, imported once while the handbook is empty. |
@@ -44,8 +45,8 @@ Still accepted so older configs load, and no longer used: `handbook_repo`, `git_
 
 ### GitHub tokens
 
-**Settings › GitHub** holds two tokens: one for your own repositories (Merge and Push tag, reading
-PRs, importing PRs) and one for other people's (sending contributions). They're kept encrypted in
+**Settings › GitHub** holds two tokens: one for your own repositories (Push tag, reading PRs and
+tags, importing PRs) and one for other people's (sending contributions). They're kept encrypted in
 the database with a key in its own file in the data folder, so a copy of the database alone doesn't
 reveal them. Without them, `gh` uses the login of the user it runs as.
 

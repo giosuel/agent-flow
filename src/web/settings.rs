@@ -130,7 +130,7 @@ struct SettingsPage {
     approvals: Vec<(String, String, String, String)>,
     passkeys_available: bool,
     public_url: String,
-    /// This server's glibc: the downloaded program needs one at least as new.
+    /// The newest glibc the `flow` handed out needs ("" if it can't be told).
     glibc: String,
     passkeys: Vec<PasskeyView>,
     push_key: String,
@@ -643,7 +643,7 @@ async fn render_page(
                 (
                     "own",
                     "Your repositories",
-                    "merging, tags, reading PRs",
+                    "Push tag, reading PRs and tags",
                     show(token(GitHub::Own), login("github.login.own").await),
                 ),
                 (
@@ -659,7 +659,10 @@ async fn render_page(
         build_servers: super::remote::servers_card(state, bs).await?,
         passkeys_available: state.passkeys.available(),
         public_url: state.config.public_url.clone(),
-        glibc: glibc_version(),
+        glibc: {
+            let flow = state.config.flow_bin();
+            tokio::task::spawn_blocking(move || super::approvals::flow_glibc(&flow)).await.unwrap_or_default()
+        },
         passkeys: passkeys
             .into_iter()
             .map(|p| PasskeyView { id: p.id, name: p.name, added: ago(p.created_at, now), used: when(p.last_used_at) })
@@ -1014,19 +1017,6 @@ async fn session_end(
     }
     log(&state, &actor, &ip, Action::Login, format!("browser session {id} signed out")).await;
     Ok(Redirect::to("/settings?done=session-ended"))
-}
-
-/// "2.43", from `ldd --version`; empty if it can't be told.
-pub(crate) fn glibc_version() -> String {
-    static V: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    V.get_or_init(|| {
-        let out = std::process::Command::new("ldd").arg("--version").output();
-        out.ok()
-            .and_then(|o| String::from_utf8_lossy(&o.stdout).lines().next().map(str::to_owned))
-            .and_then(|l| l.split_whitespace().last().map(str::to_owned))
-            .unwrap_or_default()
-    })
-    .clone()
 }
 
 #[cfg(test)]

@@ -42,7 +42,6 @@ const base = import.meta.env.BASE_URL;
         <div class="node-k"><span class="itile t-teal"><Icon name="person" /></span><span><b>You</b><span class="sub">a browser or the home-screen app</span></span></div>
         <ul>
           <li><Icon name="question" class="xs" /><span>Send answer</span></li>
-          <li><Icon name="merge" class="xs" /><span>Merge #a–#b</span></li>
           <li><Icon name="tag" class="xs" /><span>Push tag</span></li>
           <li><Icon name="play" class="xs" /><span>Works · Problem · Skip</span></li>
         </ul>
@@ -58,7 +57,7 @@ const base = import.meta.env.BASE_URL;
       <div class="node builders">
         <div class="node-k"><span class="itile t-orange"><Icon name="server" /></span><span><b>agentflow-builder</b><span class="sub">build servers</span></span></div>
         <ul>
-          <li><span class="mono">flow remote -- cargo build --release</span></li>
+          <li><span class="mono">flow remote --name "Release build" -- cargo build --release</span></li>
           <li><Icon name="check" class="xs" /><span>connects out over a WebSocket</span></li>
           <li><Icon name="check" class="xs" /><span>only changed files travel</span></li>
         </ul>
@@ -67,7 +66,8 @@ const base = import.meta.env.BASE_URL;
         <div class="node-k"><span class="itile"><Icon name="git" /></span><span><b>GitHub</b><span class="sub">through gh</span></span></div>
         <ul>
           <li><Icon name="refresh" class="xs" /><span>PRs read every 3 minutes</span></li>
-          <li><Icon name="merge" class="xs" /><span>your Merge and Push tag</span></li>
+          <li><Icon name="merge" class="xs" /><span>you merge there; AgentFlow sees it</span></li>
+          <li><Icon name="tag" class="xs" /><span>your Push tag</span></li>
         </ul>
       </div>
     </div>

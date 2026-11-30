@@ -13,7 +13,7 @@ project and read all the others. The agent is the only one who writes the projec
 subagents report back to it, apart from handing in files with `flow note`.
 
 Other tokens: a machine's token (from `flow connect`) only reads; the consultant's can change any
-project; a builder's is only for building. Merge and Push tag buttons can only be pressed from the
+project; a builder's is only for building. Buttons such as Push tag can only be pressed from the
 owner's signed-in browser.
 
 ## The project document
@@ -30,8 +30,7 @@ revision.
 ## Details
 
 `update_project` keeps the rest: description, GitHub repository, checkout, machine, default model
-and effort, ports, the product name for test builds, and the merge method (merge, squash or
-rebase) its Merge buttons use. A project is active, paused or archived.
+and effort, ports and the product name for test builds. A project is active, paused or archived.
 
 ## The pages
 

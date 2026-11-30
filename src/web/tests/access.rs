@@ -346,6 +346,22 @@ async fn devices_download_flow() {
     assert_eq!(sum.trim(), crate::builds::sha256_of(&b"\x7fELF flow"[..]).unwrap().0);
 }
 
+/// The install script and Settings › Clients ask for the glibc the `flow` handed out needs, not the
+/// server machine's own, which is often newer (R1 06-14).
+#[tokio::test]
+async fn the_install_script_asks_for_the_glibc_flow_needs() {
+    let dir = tempfile::tempdir().unwrap();
+    let flow = dir.path().join("flow");
+    std::fs::write(&flow, crate::web::approvals::elf_needing(&["GLIBC_2.2.5", "GLIBC_2.17"])).unwrap();
+    let f = flow.clone();
+    let s = TestServer::start_with(move |c, _| c.flow_bin = f.display().to_string()).await;
+    let script = s.http.get(s.url("/install.sh")).send().await.unwrap().text().await.unwrap();
+    assert!(script.contains("need='2.17'"), "{script}");
+    let cookie = s.owner_cookie().await;
+    let page = owner_page(&s, &cookie, "/settings?s=clients").await;
+    assert!(page.contains("Linux x86-64, glibc 2.17 or newer"), "{page}");
+}
+
 /// "Set up on another machine" (the owner, 2026-11-13): the page makes a setup code, `flow
 /// project setup` there trades it once for the project's token and says where the project lies.
 #[tokio::test]

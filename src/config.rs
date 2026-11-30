@@ -48,7 +48,8 @@ pub struct Config {
     pub git_author: String,
     /// No longer used (the handbook left git, 2026-11-18); kept so older configs still load.
     pub github_writes: bool,
-    /// The contact push services ask senders for (Apple requires one): mailto: or https:.
+    /// The contact push services ask senders for (Apple requires one): mailto: or https:. Empty:
+    /// this server's own address (`Config::push_contact()`).
     pub push_contact: String,
     /// Owner sessions end after this many days without a request…
     pub session_idle_days: i64,
@@ -118,7 +119,7 @@ impl Default for Config {
             public_url: "http://127.0.0.1:8790".into(),
             data_dir: "~/.local/state/agentflow".into(),
             token_dir: "~/.config/agentflow/tokens".into(),
-            push_contact: "mailto:me@giosuel.ch".into(),
+            push_contact: String::new(),
             handbook_dir: "~/ai-handbook".into(),
             handbook_repo: "giosuel/ai-handbook".into(),
             flow_bin: String::new(),
@@ -171,13 +172,16 @@ impl Config {
 
     fn check(&self) -> anyhow::Result<()> {
         if self.listen.ip().is_unspecified() {
-            bail!("listen = {} would be reachable from the internet; use 127.0.0.1 or 10.0.8.1", self.listen);
+            bail!(
+                "listen = {} would be reachable from the internet; use 127.0.0.1 behind a reverse proxy, or a private address",
+                self.listen
+            );
         }
         if !(self.public_url.starts_with("http://") || self.public_url.starts_with("https://")) {
             bail!("public_url must start with http:// or https://");
         }
         if !self.agents_home.is_empty() && !Path::new(&self.agents_home).is_absolute() {
-            bail!("agents_home must be an absolute path like /home/viber");
+            bail!("agents_home must be an absolute path like /home/agents");
         }
         Ok(())
     }
@@ -223,6 +227,16 @@ impl Config {
         rest.split('/').next().unwrap_or(rest)
     }
 
+    /// The contact every push carries: as configured, else this server's own address, never a
+    /// built-in one (every self-hosted server would send its pushes with the author's email).
+    /// https: even when the server is reached over http: push services take only mailto: or https:.
+    pub fn push_contact(&self) -> String {
+        match self.push_contact.trim() {
+            "" => format!("https://{}", self.public_host()),
+            set => set.to_owned(),
+        }
+    }
+
     /// The origin browsers send in the Origin header, e.g. `https://flow.giosuel.io`.
     pub fn public_origin(&self) -> String {
         let scheme = if self.is_https() { "https" } else { "http" };
@@ -242,6 +256,18 @@ mod tests {
         assert!(c.check().is_err());
         let c: Config = toml::from_str("listen = \"10.0.8.1:8790\"").unwrap();
         assert!(c.check().is_ok());
+    }
+
+    #[test]
+    fn push_contact_is_this_servers_own_unless_set() {
+        assert!(Config::default().push_contact.is_empty());
+        let c: Config = toml::from_str("public_url = \"https://flow.example/\"").unwrap();
+        assert_eq!(c.push_contact(), "https://flow.example");
+        let c: Config = toml::from_str("public_url = \"http://10.0.0.5:8790\"").unwrap();
+        assert_eq!(c.push_contact(), "https://10.0.0.5:8790");
+        let c: Config =
+            toml::from_str("public_url = \"https://flow.example\"\npush_contact = \"mailto:ops@example.com\"").unwrap();
+        assert_eq!(c.push_contact(), "mailto:ops@example.com");
     }
 
     #[test]

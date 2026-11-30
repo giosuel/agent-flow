@@ -131,8 +131,10 @@ pub async fn login_ok() -> anyhow::Result<()> {
     .context("Claude Code isn't installed for the server's user (claude)")?;
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
     if v["loggedIn"].as_bool() != Some(true) || v["authMethod"].as_str() != Some("claude.ai") {
+        // The full path: Claude Code installed for the server's user alone isn't on sudo's PATH.
         bail!(
-            "the server's user isn't signed in to claude.ai with a subscription (Remote Control needs that). Sign it in once: claude auth login (as the server's user, e.g. sudo -u agentflow claude auth login)"
+            "the server's user isn't signed in to claude.ai with a subscription (Remote Control needs that). Sign it in once, as the server's user: {0} auth login (e.g. sudo -u agentflow {0} auth login)",
+            claude_program().display()
         );
     }
     Ok(())

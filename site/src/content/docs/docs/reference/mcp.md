@@ -38,8 +38,8 @@ left out.
 
 ### `update_project`
 Change the project's details: description, repo, checkout, machine, default model and effort,
-ports, build product, `merge_method` (merge, squash or rebase). Everything else goes in the
-document.
+ports, build product. Everything else goes in the document. (`merge_method` is still accepted and
+no longer used: PRs are merged on GitHub.)
 
 ### `edit_project_doc`
 Change the project document: one `##` section at a time (replaced, added, or removed with empty
@@ -135,8 +135,8 @@ ADRs stay in the repository.
 ## Pull requests and releases
 
 ### `pull_requests`
-A project's open PRs in merge order, each with whether it can be merged and why not, and its
-buttons; plus releases waiting to be tagged.
+A project's open PRs in merge order, each with whether it can be merged and why not; plus
+releases waiting to be tagged. The owner merges PRs on GitHub.
 
 ### `update_pr`
 Say which tasks a PR carries out (`implements`), when its branch doesn't. Also adds a PR AgentFlow
@@ -152,8 +152,8 @@ Change a planned release's title or notes. The tag and its PRs stay as planned.
 
 ### `add_button`
 Only for something unusual: put a button on a PR or release with the exact commands the owner runs
-by pressing it. `kind` is `merge`, `tag` or `other`; `requires` names records that must be merged
-first. At most 40 lines and 2,000 characters.
+by pressing it. `kind` is `tag` or `other` (no `merge`: the owner merges PRs on GitHub);
+`requires` names records that must be merged first. At most 40 lines and 2,000 characters.
 
 ### `withdraw_button`
 Take back a button that hasn't run, or failed.

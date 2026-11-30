@@ -107,9 +107,10 @@ if [ "$1" = configure ]; then
     systemd-sysusers agentflow.conf
   fi
   echo "Next: sudo agentflow setup --public-url https://… --agents-user <user>"
-  echo "Then your first passkey: sudo flow server add-passkey (or the link in journalctl -u agentflow)"
+  echo "Then the admin account and its passkey: sudo flow server setup (or the link in journalctl -u agentflow)"
   echo "For the consultant: install Claude Code and tmux for the agentflow user and sign it in once:"
   echo "  sudo -u agentflow claude auth login"
+  echo "  (Claude Code installed for that user only: sudo -u agentflow /var/lib/agentflow/.local/bin/claude auth login)"
 fi
 POSTINST
 chmod 755 "$server/DEBIAN/postinst"
