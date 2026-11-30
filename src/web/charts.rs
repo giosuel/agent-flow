@@ -25,15 +25,15 @@ const MORE: &[&str] = &[
 ];
 pub const OTHER: &str = "#6E6E7A";
 
-/// Each project's colour, given (id, slug): its own, else the next of `MORE` that no known
-/// project of these holds, by when the project was made (its id), so a new project never repaints
-/// an older one, nor does the order they're listed in (the newest agent first). Past the end they
-/// start over: a project never gets "Other"'s grey.
+/// Each project's colour, given (id, slug): its own, else the next of `MORE` that isn't a known
+/// project's, by when the project was made (its id), so a new project never repaints an older one,
+/// nor does the order they're listed in (the newest agent first). The known projects' colours are
+/// left out whether or not those projects exist here, or one made later with a known slug would
+/// repaint the others (T-195). Past the end they start over: a project never gets "Other"'s grey.
 pub fn colors<'a>(projects: impl IntoIterator<Item = (i64, &'a str)>) -> Vec<&'static str> {
     let projects: Vec<(i64, &str)> = projects.into_iter().collect();
     let known = |slug: &str| KNOWN.iter().find(|(k, _)| *k == slug).map(|(_, c)| *c);
-    let held: Vec<&str> = projects.iter().filter_map(|(_, s)| known(s)).collect();
-    let free: Vec<&'static str> = MORE.iter().copied().filter(|c| !held.contains(c)).collect();
+    let free: Vec<&'static str> = MORE.iter().copied().filter(|c| KNOWN.iter().all(|(_, k)| k != c)).collect();
     let mut others: Vec<i64> = projects.iter().filter(|(_, s)| known(s).is_none()).map(|(id, _)| *id).collect();
     others.sort();
     projects
@@ -376,6 +376,15 @@ mod tests {
         let mut again = colors(by_recency);
         again.reverse();
         assert_eq!(again, c);
+        // A project made later with a known slug takes its own colour and repaints nobody.
+        let others: Vec<(i64, String)> = (0..12).map(|i| (10 + i, format!("other-{i}"))).collect();
+        let before: Vec<(i64, &str)> =
+            [(1, "imaginarium")].into_iter().chain(others.iter().map(|(id, s)| (*id, s.as_str()))).collect();
+        let mut after = before.clone();
+        after.push((30, "antimony"));
+        let (a, b) = (colors(before), colors(after));
+        assert_eq!(b[..a.len()], a[..], "{a:?} {b:?}");
+        assert_eq!(b[a.len()], "#9085e9");
         assert_eq!(nice_max(7.3), 10.0);
         assert_eq!(nice_max(23.0), 25.0);
         assert_eq!(nice_max(1_300_000.0), 2_000_000.0);
