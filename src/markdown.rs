@@ -114,12 +114,14 @@ fn ids_in(text: &str) -> Vec<(Range<usize>, RecordRef)> {
 fn ids_in_word(w: &str) -> Vec<(Range<usize>, RecordRef)> {
     let b = w.as_bytes();
     // What an id may not follow: it would be the end of a longer word or a path ("ABC-12",
-    // "x/T-1", "a.T-1", "#T-1"). Any non-ASCII letter counts as a word's.
-    let joins = |c: u8| c.is_ascii_alphanumeric() || c >= 0x80 || b"_-/.:#@=\\".contains(&c);
+    // "x/T-1", "a.T-1", "#T-1", "ÄT-1"). Other punctuation doesn't, ASCII or not: “D-3”, T-1–T-5.
+    let joins = |c: char| c.is_alphanumeric() || "_-/.:#@=\\".contains(c);
     let mut out = Vec::new();
     let mut i = 0;
     while i < b.len() {
-        if (i == 0 || !joins(b[i - 1]))
+        // An id starts with an ASCII byte, so `i` is then a char boundary.
+        if b[i].is_ascii()
+            && !w[..i].chars().next_back().is_some_and(joins)
             && let Some((len, r)) = id_at(w, i)
         {
             out.push((i..i + len, r));
@@ -162,9 +164,10 @@ fn id_at(w: &str, i: usize) -> Option<(usize, RecordRef)> {
     }
     // A longer word that starts with an id ("T-12a", "T-12-3", "x/T-1/y"), or a file's name
     // ("N-1.md").
-    match b.get(k) {
-        Some(&c) if c.is_ascii_alphanumeric() || c >= 0x80 || b"_-/@".contains(&c) => return None,
-        Some(b'.' | b':') if b.get(k + 1).is_some_and(u8::is_ascii_alphanumeric) => return None,
+    // `k` follows an ASCII digit: a char boundary.
+    match w[k..].chars().next() {
+        Some(c) if c.is_alphanumeric() || "_-/@".contains(c) => return None,
+        Some('.' | ':') if b.get(k + 1).is_some_and(u8::is_ascii_alphanumeric) => return None,
         _ => {}
     }
     Some((k - i, RecordRef { project, kind, number: w[from..k].parse().ok()? }))
@@ -338,6 +341,16 @@ mod tests {
         assert!(!html.contains("<a"), "{html}");
         // HTML shown as text isn't linked into either.
         same("<div>T-1</div>");
+    }
+
+    /// Punctuation beside an id, ASCII or not, ends the word: curly quotes, an apostrophe, a dash
+    /// between two ids, an ellipsis, a no-break space (review of #187).
+    #[test]
+    fn ids_beside_non_ascii_punctuation_link() {
+        let html = linked_html("“D-3” and D-3’s, T-1–T-5, D-3… and\u{a0}T-5.", &["im/D-3", "im/T-1", "im/T-5"]);
+        assert_eq!(html.matches(r#"<a href="/p/im/D-3""#).count(), 3, "{html}");
+        assert_eq!(html.matches(r#"<a href="/p/im/T-1""#).count(), 1, "{html}");
+        assert_eq!(html.matches(r#"<a href="/p/im/T-5""#).count(), 2, "{html}");
     }
 
     #[test]
