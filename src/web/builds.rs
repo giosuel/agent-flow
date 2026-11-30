@@ -309,7 +309,8 @@ async fn upload(
     let (manifest, entry) = manifest;
     // From here the build is made: its files, then its record. That runs in a task of its own, so
     // a client that goes away now can't leave files without a record (A-8, R1 07-1).
-    let made = make_build(state, actor, q, project, features, built_at, tmp, manifest, entry, uploading);
+    let made =
+        make_build(state, actor, q, project, features, built_at, tmp, manifest, entry, platform, needs, uploading);
     crate::background::detached(made)
         .await
         .unwrap_or_else(|e| json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))
@@ -327,6 +328,8 @@ async fn make_build(
     tmp: Incoming,
     manifest: Manifest,
     entry: String,
+    platform: String,
+    needs: Vec<String>,
     _uploading: tokio::sync::OwnedMutexGuard<()>,
 ) -> Response {
     let dir = builds_dir(&state).join(&q.product);
