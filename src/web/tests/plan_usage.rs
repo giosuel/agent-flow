@@ -64,16 +64,18 @@ async fn the_usage_page_shows_the_plan_and_the_cost() {
     let (ok, v) = mcp_tool(&s, &token, &sess, "usage", json!({"all": true})).await;
     assert!(ok && v["plan"]["week"]["used"] == 81.0, "{v}");
     // The week was past 80% with its first sample: one push, in the bell.
-    let mut usage_pushes = 0;
+    let mut usage_pushes = Vec::new();
     for _ in 0..50 {
         let bell = s.db.call(|c| crate::notifications::list(c, 1, 10)).await.unwrap();
-        usage_pushes = bell.iter().filter(|n| n.kind == "usage").count();
-        if usage_pushes > 0 {
+        usage_pushes = bell.into_iter().filter(|n| n.kind == "usage").collect();
+        if !usage_pushes.is_empty() {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    assert_eq!(usage_pushes, 1);
+    assert_eq!(usage_pushes.len(), 1);
+    // In how long it resets: the server doesn't know the owner's time zone (04-5).
+    assert!(usage_pushes[0].body.ends_with("of the plan used; it resets in 1 day."), "{}", usage_pushes[0].body);
 }
 
 /// A window that has reset with no sample since says "reset at 19:16", not "resets reset at 19:16".

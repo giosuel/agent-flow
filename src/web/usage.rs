@@ -805,7 +805,7 @@ fn plan_data(c: &rusqlite::Connection, now: i64, from: i64, to: i64) -> anyhow::
 }
 
 /// "3 h 20 min", "4 days": how long until `t`.
-fn until(t: i64, now: i64) -> String {
+pub(super) fn until(t: i64, now: i64) -> String {
     let m = ((t - now).max(0) + 59_999) / 60_000;
     match m {
         0..=59 => format!("{m} min"),
