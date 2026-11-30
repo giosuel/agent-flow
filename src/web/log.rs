@@ -244,7 +244,8 @@ fn row(r: &LogRow, archived: bool, range: &str, tz: &Tz) -> Row {
         });
     if let Some((id, _)) = &job {
         actions.push(("Open job page".into(), super::remote::job_url(*id), "out"));
-        actions.push(("Full output".into(), url("/log", &format!("target:job-{id}"), "all", None, None, None), "list"));
+        // Its lines are in its file, not each an entry here (T-180).
+        actions.push(("Full output".into(), format!("{}/output.txt", super::remote::job_url(*id)), "list"));
     }
     if let Some(u) = r.target.as_deref().and_then(record_url) {
         actions.push(("Open the record".into(), u, "out"));

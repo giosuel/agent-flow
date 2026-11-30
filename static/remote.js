@@ -1,6 +1,7 @@
 // A build job's page follows its output while it runs: new lines every second, numbered as in a
 // note's log (the library's code view, D-275), the state and the time with them. Stops when the
-// job is over (and while the tab is hidden).
+// job is over (and while the tab is hidden). It keeps the last MAX_LINES: a chatty job left open
+// would otherwise grow the page without end (02-7).
 "use strict";
 (() => {
   const log = document.getElementById("job-log");
@@ -9,6 +10,7 @@
   let next = Number(log.dataset.next || 0);
   let n = Number(log.dataset.n || 0);
   let busy = false;
+  const MAX_LINES = 20000;
   // As remote::line_severity on the server, in the code view's tones.
   const cls = (line) => {
     if (line.startsWith("· ")) return "cv-dim";
@@ -37,6 +39,7 @@
         log.append(num, text);
         document.getElementById("job-empty")?.remove();
       }
+      trim();
       const count = document.getElementById("job-lines");
       if (count) count.textContent = `${j.finished ? "" : "live · "}${j.lines} lines`;
       next = j.next;
@@ -53,6 +56,27 @@
       // Try again on the next tick.
     } finally {
       busy = false;
+    }
+  }
+  // Drops the oldest lines past MAX_LINES, behind a note as the server's (a number span left empty).
+  function trim() {
+    let over = log.childElementCount / 2 - MAX_LINES;
+    if (over <= 0) return;
+    let note = log.firstElementChild;
+    if (note.textContent !== "") {
+      const num = document.createElement("span");
+      num.className = "cv-n";
+      const text = document.createElement("span");
+      text.className = "cv-t cv-dim";
+      text.textContent = "· … the start is in the whole output";
+      log.prepend(num, text);
+      note = num;
+      over += 1;
+    }
+    const after = note.nextElementSibling;
+    for (; over > 0; over--) {
+      after.nextElementSibling.remove();
+      after.nextElementSibling.remove();
     }
   }
   log.scrollTop = log.scrollHeight;

@@ -49,7 +49,8 @@ agent is.
   user isn't using, run several at once when there's room, and pause when memory runs short.
 - A job keeps running when the network drops; its output and end are sent when the builder is
   back. `flow remote --cancel 338`, or Ctrl-C, stops it with all its processes.
-- Output streams to the agent, the job's page and the Log.
+- Output streams to the agent and the job's page; the Log gets the job's start and end, with its
+  warnings and errors. A job's output is kept for 30 days after it ends, 32 MB of it at most.
 
 | Option | What it does |
 | --- | --- |

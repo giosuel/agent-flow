@@ -25,6 +25,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/remote/jobs/{id}/cancel", post(cancel_api))
         .route("/machines/jobs/{id}", get(job_page))
         .route("/machines/jobs/{id}/output", get(output))
+        .route("/machines/jobs/{id}/output.txt", get(output_text))
         .route("/machines/jobs/{id}/cancel", post(cancel_page))
         .route("/machines/{name}/pause", post(pause))
         .route("/machines/{name}/resume", post(resume))
@@ -184,31 +185,66 @@ struct After {
     after: u64,
 }
 
-/// The output from `after` (bytes) on, and how the job stands.
 /// `flow remote` following its job: it's still wanted (see remote::ORPHANED_AFTER_MS).
 async fn output_api(
     State(state): State<AppState>,
     Extension(actor): Extension<Actor>,
     Path(id): Path<i64>,
-    q: Query<After>,
+    Query(a): Query<After>,
 ) -> Response {
     state.remote.lock().unwrap_or_else(|e| e.into_inner()).followed.insert(id, now_ms());
-    output(State(state), Extension(actor), Path(id), q).await
+    let job = match readable_job(&state, &actor, id).await {
+        Ok(job) => job,
+        Err(res) => return *res,
+    };
+    output_of(&state, &job, a.after)
 }
 
+/// The output from `after` (bytes) on, and how the job stands.
 async fn output(
     State(state): State<AppState>,
     Extension(actor): Extension<Actor>,
     Path(id): Path<i64>,
     Query(a): Query<After>,
 ) -> Response {
-    let Ok(Some(job)) = state.db.call(move |c| remote::get(c, id)).await else {
-        return json_error(StatusCode::NOT_FOUND, "no such job");
-    };
-    if !may_read(&actor, &job) {
-        return json_error(StatusCode::FORBIDDEN, "not your job");
+    match readable_job(&state, &actor, id).await {
+        Ok(job) => output_of(&state, &job, a.after),
+        Err(res) => *res,
     }
-    let (text, next) = remote::read_output(&state.config.data_dir(), id, a.after, 256 * 1024);
+}
+
+async fn readable_job(state: &AppState, actor: &Actor, id: i64) -> Result<Job, Box<Response>> {
+    let Ok(Some(job)) = state.db.call(move |c| remote::get(c, id)).await else {
+        return Err(Box::new(json_error(StatusCode::NOT_FOUND, "no such job")));
+    };
+    if !may_read(actor, &job) {
+        return Err(Box::new(json_error(StatusCode::FORBIDDEN, "not your job")));
+    }
+    Ok(job)
+}
+
+/// The whole output as text: the start a long job's page leaves out, and the Log's "Full output".
+async fn output_text(
+    State(state): State<AppState>,
+    Extension(actor): Extension<Actor>,
+    Path(id): Path<i64>,
+) -> Response {
+    let job = match readable_job(&state, &actor, id).await {
+        Ok(job) => job,
+        Err(res) => return *res,
+    };
+    match tokio::fs::File::open(remote::log_path(&state.config.data_dir(), job.id)).await {
+        Ok(f) => (
+            [(axum::http::header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            axum::body::Body::from_stream(tokio_util::io::ReaderStream::new(f)),
+        )
+            .into_response(),
+        Err(_) => (StatusCode::NOT_FOUND, "Its output isn't kept any more.\n").into_response(),
+    }
+}
+
+fn output_of(state: &AppState, job: &Job, after: u64) -> Response {
+    let (text, next) = remote::read_output(&state.config.data_dir(), job.id, after, 256 * 1024);
     Json(json!({
         "text": text,
         "next": next,
@@ -219,11 +255,11 @@ async fn output(
         "warnings": job.warnings,
         "errors": job.errors,
         "finished": job.is_finished(),
-        "time": took(&job),
+        "time": took(job),
         // The state chip as the page draws it: its tone and words, so a finished job's chip changes
         // colour too (it kept "running"'s, N-19 #6).
-        "chip": job_row(&job).chip,
-        "label": job_row(&job).label,
+        "chip": job_row(job).chip,
+        "label": job_row(job).label,
         // What a builder sent back, for flow to fetch (GET …/results/<name>).
         "results": job.artifacts,
     }))
@@ -476,8 +512,13 @@ struct JobPage {
     facts: Vec<(String, String)>,
     /// Its server's page, while the server is there.
     server_page: Option<String>,
-    /// (number, the line's class in the code view, the line)
-    lines: Vec<(usize, &'static str, String)>,
+    /// (its number in the whole output, the line's class in the code view, the line); a note of
+    /// the page's own has no number.
+    lines: Vec<(Option<usize>, &'static str, String)>,
+    /// The last line's number, where the page's script goes on from.
+    last: usize,
+    /// Its output was removed with the cleanup (OUTPUT_KEPT_DAYS after it ended).
+    removed: bool,
     next: u64,
     is_owner: bool,
 }
@@ -513,15 +554,26 @@ async fn job_page(
 ) -> AppResult<Response> {
     actor.require_owner()?;
     let job = state.db.call(move |c| remote::get(c, id)).await?.ok_or(AppError::NotFound)?;
-    // The last part of the output; the page follows from there.
-    let path = remote::log_path(&state.config.data_dir(), id);
-    let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-    let from = len.saturating_sub(512 * 1024);
-    let (mut output, next) = remote::read_output(&state.config.data_dir(), id, from, 512 * 1024);
+    // The last part of the output; the page follows from there. Its lines keep their numbers in
+    // the whole (02-7); the first, which began before, gives way to a note.
+    let data_dir = state.config.data_dir();
+    let path = remote::log_path(&data_dir, id);
+    let meta = std::fs::metadata(&path);
+    let removed = meta.is_err() && job.is_finished() && job.lines > 0;
+    let from = meta.map(|m| m.len()).unwrap_or(0).saturating_sub(512 * 1024);
+    let (mut output, next) = remote::read_output(&data_dir, id, from, 512 * 1024);
+    let mut lines: Vec<(Option<usize>, &'static str, String)> = Vec::new();
+    let mut number = 1;
     if from > 0
-        && let Some(i) = output.find('\n')
+        && let Some(i) = output.find('\n').filter(|i| i + 1 < output.len())
     {
-        output = format!("· … the start is in the Log\n{}", &output[i + 1..]);
+        number = remote::lines_before(&data_dir, id, from + i as u64 + 1) + 1;
+        output.drain(..=i);
+        lines.push((None, "cv-dim", "· … the start is in the whole output".to_owned()));
+    }
+    for l in output.lines() {
+        lines.push((Some(number), cv_class(l), l.to_owned()));
+        number += 1;
     }
     let mut facts = vec![("Server".into(), job.server.clone()), ("Checkout".into(), job.dir.clone())];
     if !job.name.is_empty() {
@@ -592,7 +644,9 @@ async fn job_page(
         started: tz.short(job.created_at),
         facts,
         server_page,
-        lines: output.lines().enumerate().map(|(i, l)| (i + 1, cv_class(l), l.to_owned())).collect(),
+        lines,
+        last: number - 1,
+        removed,
         next,
         is_owner: actor.is_owner(),
         job,

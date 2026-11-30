@@ -220,7 +220,8 @@ async fn jobs_run_on_a_builder_and_bring_back_what_was_asked() {
     assert_eq!(std::fs::read_to_string(work.join("target/release/app")).unwrap(), "built\n", "brought back");
     assert_eq!(last["warnings"], 1);
 
-    // The Log has every line, the warning marked, and the job's own entry.
+    // The Log has the job's own entry with its lines worth seeing, the warning among them; the
+    // lines themselves are in the job's file only (T-180).
     let rows: Vec<(String, String, String)> =
         s.db.call(|c| {
             let mut st = c.prepare("SELECT action, severity, summary FROM log WHERE via = 'build' ORDER BY seq")?;
@@ -229,7 +230,7 @@ async fn jobs_run_on_a_builder_and_bring_back_what_was_asked() {
         })
         .await
         .unwrap();
-    assert!(rows.iter().any(|(a, sev, t)| a == "output" && sev == "warn" && t == "warning: careful"), "{rows:?}");
+    assert!(rows.iter().all(|(a, _, _)| a != "output"), "{rows:?}");
     assert!(rows.iter().any(|(a, _, t)| a == "run" && t.contains(" · ok · ")), "{rows:?}");
     let detail: String =
         s.db.call(|c| {
@@ -566,6 +567,118 @@ async fn builders_are_taken_over_and_picked_per_project() {
             .await
             .unwrap();
     assert_eq!(pick, None);
+}
+
+/// T-180, 02-7: a job's output is one file, kept a month after the job ended. Its page shows a long
+/// output's tail numbered as in the whole, the whole is a link away, and the cleanup removes old
+/// jobs' output (and the Log's single lines from before), never a running job's.
+#[tokio::test]
+async fn job_output_is_one_file_kept_a_month() {
+    let s = TestServer::start().await;
+    let cookie = s.owner_cookie().await;
+    let agent = s.token(TokenKind::Project, Some("vinculum")).await;
+    let other = s.token(TokenKind::Project, Some("imaginarium")).await;
+    let (now, day) = (crate::util::now_ms(), 86_400_000);
+    // A job that ended 40 days ago, one that ended yesterday, one that has run for 40 days.
+    let ids: Vec<i64> =
+        s.db.call(move |c| {
+            crate::remote::add_daemon(c, &crate::config::BuildServer { name: "hq-out".into(), ..Default::default() })?;
+            let pid = crate::projects::get(c, "vinculum")?.unwrap().id;
+            let mut ids = Vec::new();
+            for (state, ended) in [("done", Some(now - 40 * day)), ("failed", Some(now - day)), ("running", None)] {
+                c.execute(
+                    "INSERT INTO remote_jobs (server, project_id, actor, dir, command, state, reason, created_at, started_at, finished_at, name, lines)
+                     VALUES ('hq-out', ?1, 'vinculum', '/w', '[\"cargo\",\"test\"]', ?2, '', ?3, ?3, ?4, 'Tests', 60000)",
+                    rusqlite::params![pid, state, now - 41 * day, ended],
+                )?;
+                ids.push(c.last_insert_rowid());
+            }
+            // Single lines in the Log, as jobs wrote them before: one old, one recent.
+            for at in [now - 40 * day, now - day] {
+                let e = crate::activity::Entry::new(
+                    &crate::auth::Actor::System("vinculum"),
+                    crate::activity::Via::Build,
+                    crate::activity::Action::Output,
+                    format!("a line at {at}"),
+                );
+                let seq = crate::activity::write_conn(c, &e)?;
+                c.execute("UPDATE log SET at = ?1 WHERE seq = ?2", [at, seq])?;
+            }
+            Ok(ids)
+        })
+        .await
+        .unwrap();
+    let data = s.state.config.data_dir();
+    let whole: String = (1..=60000).map(|i| format!("line {i}\n")).collect();
+    for id in &ids {
+        let p = crate::remote::log_path(&data, *id);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, &whole).unwrap();
+    }
+    let get = |path: String, auth: (&'static str, String)| {
+        let (http, url) = (s.http.clone(), s.url(&path));
+        async move {
+            let req = http.get(url);
+            let req = if auth.0 == "cookie" { req.header(COOKIE, auth.1) } else { req.bearer_auth(auth.1) };
+            req.send().await.unwrap()
+        }
+    };
+
+    // Its page: the last 512 KB, numbered as in the whole; the line it starts in gives way to a note.
+    let page = owner_page(&s, &cookie, &format!("/machines/jobs/{}", ids[1])).await;
+    assert!(page.contains(r#"<span class="cv-n">60000</span><span class="cv-t">line 60000</span>"#), "{page}");
+    let first = page.split(r#"<span class="cv-t">line "#).nth(1).unwrap().split('<').next().unwrap();
+    assert!(first.parse::<usize>().unwrap() > 1, "{first}");
+    assert!(
+        page.contains(&format!(
+            r#"<span class="cv-n"></span><span class="cv-t cv-dim">· … the start is in the whole output</span><span class="cv-n">{first}</span><span class="cv-t">line {first}</span>"#
+        )),
+        "{page}"
+    );
+    assert!(page.contains(r#"data-n="60000""#), "the page's script numbers on from there: {page}");
+    assert!(
+        page.contains(&format!(
+            r#"<a class="act hide-phone" href="/machines/jobs/{}/output.txt" title="The whole output as text">Whole output</a>"#,
+            ids[1]
+        )),
+        "{page}"
+    );
+    // The whole, as text: for those who may read the job.
+    let res = get(format!("/machines/jobs/{}/output.txt", ids[1]), ("cookie", cookie.clone())).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()[CONTENT_TYPE], "text/plain; charset=utf-8");
+    assert_eq!(res.text().await.unwrap(), whole);
+    let res = get(format!("/machines/jobs/{}/output.txt", ids[1]), ("bearer", agent.clone())).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let res = get(format!("/machines/jobs/{}/output.txt", ids[1]), ("bearer", other.clone())).await;
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+    // The cleanup: the job that ended 40 days ago loses its output; the others keep theirs.
+    let d2 = data.clone();
+    let removed = s.db.call(move |c| crate::remote::remove_old_output(c, &d2, now)).await.unwrap();
+    assert_eq!(removed, 1);
+    let kept: Vec<bool> = ids.iter().map(|id| crate::remote::log_path(&data, *id).exists()).collect();
+    assert_eq!(kept, [false, true, true], "a running job's file stays whatever its age");
+    let lines: Vec<String> =
+        s.db.call(|c| {
+            let mut st = c.prepare("SELECT summary FROM log WHERE action = 'output'")?;
+            let r = st.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+            Ok(r)
+        })
+        .await
+        .unwrap();
+    assert_eq!(lines, [format!("a line at {}", now - day)]);
+    let page = owner_page(&s, &cookie, &format!("/machines/jobs/{}", ids[0])).await;
+    assert!(page.contains("Its output was removed 30 days after it ended."), "{page}");
+    let res = get(format!("/machines/jobs/{}/output.txt", ids[0]), ("cookie", cookie.clone())).await;
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    // flow remote reads on from where it was, whatever the age.
+    let o: Value = get(format!("/api/remote/jobs/{}/output?after=0", ids[2]), ("bearer", agent.clone()))
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert!(o["text"].as_str().unwrap().starts_with("line 1\nline 2\n"), "{o}");
 }
 
 /// T-178: snapshot uploads and the results builders send keep the free-space floor, as builds,
