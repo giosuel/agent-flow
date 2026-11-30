@@ -338,6 +338,45 @@ async fn the_dashboard_has_an_overview_of_the_plan_today_the_machine_and_builds(
     );
 }
 
+/// R1 04-13: "N of M agents online" counts the same agents twice: an archived project's isn't.
+#[tokio::test]
+async fn the_dashboard_counts_online_only_the_agents_it_counts() {
+    let s = TestServer::start().await;
+    let cookie = s.owner_cookie().await;
+    s.token(TokenKind::Project, Some("imaginarium")).await;
+    s.token(TokenKind::Project, Some("vinculum")).await;
+    let now = crate::util::now_ms();
+    s.db.call(move |c| {
+        c.execute("UPDATE projects SET agent_seen_at = ?1", [now])?;
+        c.execute("UPDATE projects SET status = 'archived' WHERE slug = 'vinculum'", [])?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let html = owner_page(&s, &cookie, "/").await;
+    assert!(html.contains("<span>1 of 1 agents online</span>"), "{html}");
+}
+
+/// R1 04-14: a burst of events that aren't news (an import's PRs) doesn't empty the activity.
+#[tokio::test]
+async fn the_dashboards_activity_outlasts_a_burst_of_other_events() {
+    let s = TestServer::start().await;
+    let cookie = s.owner_cookie().await;
+    s.token(TokenKind::Project, Some("vinculum")).await;
+    s.db.call(|c| {
+        let p: i64 = c.query_row("SELECT id FROM projects WHERE slug = 'vinculum'", [], |r| r.get(0))?;
+        crate::records::event(c, Some(p), None, "task.done", "probe task finished", "vinculum")?;
+        for i in 0..80 {
+            crate::records::event(c, Some(p), None, "pr.created", &format!("PR {i} found on GitHub"), "vinculum")?;
+        }
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let html = owner_page(&s, &cookie, "/").await;
+    assert!(html.contains("probe task finished") && !html.contains("found on GitHub"), "{html}");
+}
+
 #[tokio::test]
 async fn only_the_owner_starts_a_project_and_slugs_stay_unique() {
     let s = TestServer::start().await;
