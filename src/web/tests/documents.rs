@@ -263,6 +263,29 @@ async fn refused_saves_come_back_in_the_editor_marked_unsaved() {
     assert_eq!(res.headers()[LOCATION], "/handbook?f=MACHINE.md&saved=2");
     let page = hb(1, "# MACHINE\n\nThe server.\n\n## Ports\n\nUse wg0.\n".into()).await.text().await.unwrap();
     assert!(page.contains("Use its version") && page.contains(" data-unsaved>"), "{page}");
+    // A save that fails after its first write (here the file's row refuses the update): given back
+    // the same way, and rolled back, so no revision is kept without its file.
+    s.db.call(|c| {
+        c.execute_batch(
+            "CREATE TRIGGER hb_fail BEFORE UPDATE ON handbook_files BEGIN SELECT RAISE(ABORT, 'disk trouble'); END;",
+        )?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let res = hb(2, "# MACHINE\n\nThe server.\n\n## Ports\n\nUse wg1.\n".into()).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let page = res.text().await.unwrap();
+    assert!(
+        page.contains("nothing was saved") && page.contains("Use wg1.") && page.contains(" data-unsaved>"),
+        "{page}"
+    );
+    let revs: i64 = s
+        .db
+        .call(|c| Ok(c.query_row("SELECT MAX(rev) FROM handbook_revs WHERE path = 'MACHINE.md'", [], |r| r.get(0))?))
+        .await
+        .unwrap();
+    assert_eq!(revs, 2, "no revision without its file");
 }
 
 /// "Saved, with the newer version of …" names sections from the address: only the document's own

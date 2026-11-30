@@ -379,10 +379,22 @@ enum Saved {
     Done(i64, String, String),
     Same,
     Conflicts(handbook::File, crate::projectdoc::Merged),
-    /// Not saved (too big, or the save failed): the file as it is, the text that was to be saved,
-    /// and why.
+    /// Not saved (too big): the file as it is, the text that was to be saved, and why.
     Refused(handbook::File, String, String),
 }
+
+/// A save that failed partway: an error, so `db.write` rolls back what it had written (a revision
+/// without its file), carrying the file as it is and the text that was to be saved, for the editor.
+#[derive(Debug)]
+struct NotSaved(handbook::File, String);
+
+impl std::fmt::Display for NotSaved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} wasn't saved", self.0.name)
+    }
+}
+
+impl std::error::Error for NotSaved {}
 
 /// Saves the whole file. Over a newer revision (the consultant's), it merges by section like the
 /// project document: the owner's edits stay, the other sections take the newer text; where both
@@ -433,7 +445,7 @@ async fn save(
                 Err(handbook::SaveError::Unchanged) => Ok(Saved::Same),
                 Err(e) => {
                     tracing::warn!("saving {}: {e:#}", form.f);
-                    Ok(Saved::Refused(cur, text, "That didn't work; nothing was saved. See the log.".to_owned()))
+                    Err(NotSaved(cur, text).into())
                 }
             }
         })
@@ -455,10 +467,16 @@ async fn save(
         Ok(Saved::Conflicts(cur, m)) => editor_again(&state, &actor, cur, m.text, m.conflicts, None).await,
         // The page was posted, so a redirect would lose the text (NEW-1): the editor again, with it.
         Ok(Saved::Refused(cur, text, why)) => editor_again(&state, &actor, cur, text, Vec::new(), Some(why)).await,
-        Err(e) => {
-            tracing::warn!("saving {f}: {e:#}");
-            Ok(Redirect::to(&format!("/handbook?f={}&error=failed", enc(&f))).into_response())
-        }
+        Err(e) => match e.downcast::<NotSaved>() {
+            Ok(NotSaved(cur, text)) => {
+                let why = "That didn't work; nothing was saved. See the log.".to_owned();
+                editor_again(&state, &actor, cur, text, Vec::new(), Some(why)).await
+            }
+            Err(e) => {
+                tracing::warn!("saving {f}: {e:#}");
+                Ok(Redirect::to(&format!("/handbook?f={}&error=failed", enc(&f))).into_response())
+            }
+        },
     }
 }
 
