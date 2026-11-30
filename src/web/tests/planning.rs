@@ -1287,3 +1287,32 @@ async fn an_archived_milestones_decisions_can_be_reached() {
     let picked = owner_page(&s, &cookie, "/p/vinculum?tab=questions&dscope=M1&dstate=all").await;
     assert!(picked.contains("Vim keys by default"), "{picked}");
 }
+
+/// Milestone and step names may hold any character but `/`: Plan's links carry them encoded, so a
+/// `#`, `?`, `%` or space in one still opens its own board (03-7).
+#[tokio::test]
+async fn plan_links_carry_any_name() {
+    let s = TestServer::start().await;
+    let token = s.token(TokenKind::Project, Some("vinculum")).await;
+    let sess = mcp_session(&s, &token).await;
+    for (name, args) in [
+        ("add_milestone", json!({"name": "M#2 a?", "title": "Keybinds"})),
+        ("add_milestone", json!({"name": "50%", "title": "Read binds", "step_of": "M#2 a?"})),
+        ("add_task", json!({"milestone": "50%", "title": "Parse binds", "estimate": "1 h"})),
+    ] {
+        let (ok, r) = mcp_tool(&s, &token, &sess, name, args).await;
+        assert!(ok, "{name}: {r}");
+    }
+    let cookie = s.owner_cookie().await;
+    let plan = owner_page(&s, &cookie, "/p/vinculum/plan").await;
+    assert!(plan.contains(r#"href="/p/vinculum/plan/M%232%20a%3F""#), "{plan}");
+    let board = owner_page(&s, &cookie, "/p/vinculum/plan/M%232%20a%3F").await;
+    assert!(board.contains(r#"href="/p/vinculum/plan/M%232%20a%3F?step=50%25""#), "{board}");
+    let step = owner_page(&s, &cookie, "/p/vinculum/plan/M%232%20a%3F?step=50%25").await;
+    assert!(step.contains("Parse binds"), "{step}");
+    // A task's page opens Plan at its step; the old ?ms= links come to the same board.
+    let task = owner_page(&s, &cookie, "/p/vinculum/T-1").await;
+    assert!(task.contains(r#"href="/p/vinculum/plan/M%232%20a%3F?step=50%25""#), "{task}");
+    let res = s.http.get(s.url("/p/vinculum?ms=M%232+a%3F&step=50%25")).header(COOKIE, &cookie).send().await.unwrap();
+    assert_eq!(res.headers()[LOCATION], "/p/vinculum/plan/M%232%20a%3F?step=50%25");
+}

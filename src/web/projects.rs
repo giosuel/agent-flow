@@ -962,6 +962,23 @@ fn press_notice(q: &TabQuery) -> (Option<String>, bool) {
 /// `?ms=none`: the board of the tasks without a milestone.
 const LOOSE: &str = "none";
 
+/// A milestone's board in Plan, and a step on it. The names go in encoded: they may hold any
+/// character but `/`, and a `#`, `?`, `%` or space taken as is opened the wrong board or none (03-7).
+pub(super) fn plan_href(slug: &str, ms: &str, step: Option<&str>) -> String {
+    let enc = |s: &str| -> String {
+        s.bytes()
+            .map(|b| match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+                _ => format!("%{b:02X}"),
+            })
+            .collect()
+    };
+    match step {
+        Some(step) => format!("/p/{slug}/plan/{}?step={}", enc(ms), enc(step)),
+        None => format!("/p/{slug}/plan/{}", enc(ms)),
+    }
+}
+
 pub(super) const TABS: &[(&str, &str)] = &[
     ("overview", "Overview"),
     ("plan", "Plan"),
@@ -1000,9 +1017,9 @@ async fn project(
     }
     // The overview's board moved to Plan (D-219): old milestone links open it there.
     if q.tab.is_none() && q.ms.is_some() {
-        let step = q.step.as_deref().map(|s| format!("?step={}", super::log::enc(s))).unwrap_or_default();
-        let ms = super::log::enc(q.ms.as_deref().unwrap_or_default());
-        return Ok(Redirect::to(&format!("/p/{slug}/plan/{ms}{step}")).into_response());
+        return Ok(
+            Redirect::to(&plan_href(&slug, q.ms.as_deref().unwrap_or_default(), q.step.as_deref())).into_response()
+        );
     }
     let tab = q.tab.filter(|t| TABS.iter().any(|(k, _)| k == t)).unwrap_or_else(|| "overview".into());
     let now = now_ms();
@@ -1235,7 +1252,7 @@ fn build_project_page(
     // and on Plan: the done ones first, then those under way, then the planned ones. On the
     // overview the ones under way are open; on Plan the picked one is, lit in its place.
     let plan = tab == "plan";
-    let ms_href = |name: &str| format!("/p/{}/plan/{name}", p.slug);
+    let ms_href = |name: &str| plan_href(&p.slug, name, None);
     let top: Vec<&Milestone> = ms.iter().filter(|m| m.parent_id.is_none() && m.archived_at.is_none()).collect();
     let item = |m: &Milestone| -> anyhow::Result<MsItem> {
         let ids = projects::with_steps(&ms, m.id);
@@ -1452,7 +1469,7 @@ fn build_project_page(
                     title: s.title.clone(),
                     class: class(s),
                     count: if t.is_empty() { "no tasks".into() } else { format!("{done} of {counted}") },
-                    href: format!("/p/{}/plan/{}?step={}", p.slug, ms_name, s.name),
+                    href: plan_href(&p.slug, ms_name, Some(&s.name)),
                     on: step.is_some_and(|x| x.id == s.id),
                 }
             })
@@ -1471,7 +1488,7 @@ fn build_project_page(
                     "next"
                 },
                 count: format!("{done} of {counted}"),
-                href: format!("/p/{}/plan/{}?step={LOOSE}", p.slug, ms_name),
+                href: plan_href(&p.slug, ms_name, Some(LOOSE)),
                 on: own_picked,
             });
         }
@@ -1875,8 +1892,8 @@ fn byline(r: &Record, project: &Project, names: &crate::people::Names) -> (bool,
 fn plan_place(c: &Connection, slug: &str, id: i64) -> anyhow::Result<(String, String, String)> {
     let m = projects::get_milestone(c, id)?;
     let href = match m.parent_id.map(|p| projects::get_milestone(c, p)).transpose()? {
-        Some(parent) => format!("/p/{slug}/plan/{}?step={}", parent.name, m.name),
-        None => format!("/p/{slug}/plan/{}", m.name),
+        Some(parent) => plan_href(slug, &parent.name, Some(&m.name)),
+        None => plan_href(slug, &m.name, None),
     };
     Ok((m.name, m.title, href))
 }
@@ -1978,11 +1995,11 @@ fn record_path(c: &Connection, r: &Record, project: &Project) -> anyhow::Result<
     if r.kind == Kind::Task {
         let href = match r.milestone_id.map(|id| projects::get_milestone(c, id)).transpose()? {
             Some(m) => match m.parent_id.map(|id| projects::get_milestone(c, id)).transpose()? {
-                Some(parent) => format!("/p/{slug}/plan/{}?step={}", parent.name, m.name),
+                Some(parent) => plan_href(slug, &parent.name, Some(&m.name)),
                 // Under "Not in a step" when the milestone has steps; without, its board has them all.
-                None => format!("/p/{slug}/plan/{}?step={LOOSE}", m.name),
+                None => plan_href(slug, &m.name, Some(LOOSE)),
             },
-            None => format!("/p/{slug}/plan/{LOOSE}"),
+            None => plan_href(slug, LOOSE, None),
         };
         path.push(PathPart::link("Plan", href));
     }
