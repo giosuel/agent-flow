@@ -77,5 +77,6 @@ These wait for your approval in the browser, every time. Agents' tokens can't as
 | `agentflow serve` | Run the server. |
 | `agentflow setup --public-url U [--agents-user U] [--listen A] [--import DIR] [--dry-run]` | Make it a system service running as its own user. |
 | `agentflow backup [--name pre-install]` | Back up the database now; opens it read-only, so the server may keep running. |
+| `agentflow restore <backup>` | Put a backup back, with its notes, screenshots and push key, while the server is stopped. |
 | `agentflow managed-settings` | Print the root command that installs Claude Code managed settings keeping agents' file tools away from AgentFlow's files. |
 | `agentflow hands` | The helper that works as the agents' user (its service runs it). |
