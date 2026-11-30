@@ -1236,74 +1236,98 @@ document.addEventListener("click", (e) => {
   document.fonts?.ready.then(fold);
 })();
 
+// A pager's ‹ or › that turns off under the focus (the first or last page) hands it to the other
+// one, or it would drop to <body> (07-2).
+const afPagerFocus = (had) => {
+  if (had && had.disabled) had.parentElement.querySelector("button:not([disabled])")?.focus();
+};
+
 // The overview's questions, a page at a time (the owner, 2026-11-23, D-234): on the desktop one
 // row (as many as the grid has columns), on the phone the first question whole and five rows a
 // page. The page is kept in ?q=, and an answer comes back to it. On the Decisions tab
-// (data-qpage="cards") every question is a whole card, one a page on the phone.
+// (data-qpage="cards") every question is a whole card, one a page on the phone. Like the tables'
+// pager below, it wires itself on load and again for a project tab switched in place on the phone
+// (af:content), which brings in a new list (06-3).
 (() => {
-  const sec = document.querySelector('[data-qpage]');
-  if (!sec) return;
-  const grid = sec.querySelector('.qgrid');
-  const top = sec.querySelector('.pager'), bottom = sec.querySelector('.qpager-p');
   const phone = matchMedia('(max-width: 700px)');
-  const cardsOnly = sec.dataset.qpage === 'cards';
-  let page = Math.max(1, parseInt(new URLSearchParams(location.search).get('q'), 10) || 1);
-  const withPage = (href) => {
-    const u = new URL(href, location.href);
-    if (page > 1) u.searchParams.set('q', page); else u.searchParams.delete('q');
-    return u.pathname + u.search + u.hash;
-  };
-  function render() {
-    const cards = [...grid.querySelectorAll('article.qc')], rows = [...grid.querySelectorAll('.qmini')];
-    const mini = phone.matches && !cardsOnly;
-    const items = mini ? rows : cards;
-    (mini ? cards : rows).forEach((e) => { e.hidden = false; });
-    grid.style.gridTemplateColumns = '';
-    const per = phone.matches ? (cardsOnly ? 1 : 5) : Math.max(1, getComputedStyle(grid).gridTemplateColumns.split(' ').filter(Boolean).length);
-    if (items.length <= per) {
-      items.forEach((e) => { e.hidden = false; });
-      top.hidden = bottom.hidden = true;
-      delete sec.dataset.paged;
-      page = 1;
-    } else {
-      const pages = Math.ceil(items.length / per);
-      page = Math.min(Math.max(page, 1), pages);
-      items.forEach((e, i) => { e.hidden = Math.floor(i / per) + 1 !== page; });
-      // A last page with fewer questions keeps the columns' width.
-      if (!phone.matches) grid.style.gridTemplateColumns = `repeat(${per}, minmax(0, 1fr))`;
-      sec.dataset.paged = '';
-      const first = (page - 1) * per + 1, last = Math.min(page * per, items.length);
-      top.querySelector('.pg-range').textContent = `${first}–${last} of ${items.length} · page ${page} of ${pages}`;
-      bottom.querySelector('.qp-pos').textContent = `${page} / ${pages}`;
-      sec.querySelectorAll('.qp-prev, .pg-prev').forEach((b) => { b.disabled = page === 1; });
-      sec.querySelectorAll('.qp-next, .pg-next').forEach((b) => { b.disabled = page === pages; });
-      top.hidden = phone.matches;
-      bottom.hidden = !phone.matches;
+  const wire = (sec) => {
+    if (sec.dataset.qpageWired !== undefined) return;
+    sec.dataset.qpageWired = '';
+    const grid = sec.querySelector('.qgrid');
+    const top = sec.querySelector('.pager'), bottom = sec.querySelector('.qpager-p');
+    const cardsOnly = sec.dataset.qpage === 'cards';
+    let page = Math.max(1, parseInt(new URLSearchParams(location.search).get('q'), 10) || 1);
+    const withPage = (href) => {
+      const u = new URL(href, location.href);
+      if (page > 1) u.searchParams.set('q', page); else u.searchParams.delete('q');
+      return u.pathname + u.search + u.hash;
+    };
+    function render() {
+      const had = document.activeElement;
+      const cards = [...grid.querySelectorAll('article.qc')], rows = [...grid.querySelectorAll('.qmini')];
+      const mini = phone.matches && !cardsOnly;
+      const items = mini ? rows : cards;
+      (mini ? cards : rows).forEach((e) => { e.hidden = false; });
+      grid.style.gridTemplateColumns = '';
+      const per = phone.matches ? (cardsOnly ? 1 : 5) : Math.max(1, getComputedStyle(grid).gridTemplateColumns.split(' ').filter(Boolean).length);
+      if (items.length <= per) {
+        items.forEach((e) => { e.hidden = false; });
+        top.hidden = bottom.hidden = true;
+        delete sec.dataset.paged;
+        page = 1;
+      } else {
+        const pages = Math.ceil(items.length / per);
+        page = Math.min(Math.max(page, 1), pages);
+        items.forEach((e, i) => { e.hidden = Math.floor(i / per) + 1 !== page; });
+        // A last page with fewer questions keeps the columns' width.
+        if (!phone.matches) grid.style.gridTemplateColumns = `repeat(${per}, minmax(0, 1fr))`;
+        sec.dataset.paged = '';
+        const first = (page - 1) * per + 1, last = Math.min(page * per, items.length);
+        top.querySelector('.pg-range').textContent = `${first}–${last} of ${items.length} · page ${page} of ${pages}`;
+        bottom.querySelector('.qp-pos').textContent = `${page} / ${pages}`;
+        sec.querySelectorAll('.qp-prev, .pg-prev').forEach((b) => { b.disabled = page === 1; });
+        sec.querySelectorAll('.qp-next, .pg-next').forEach((b) => { b.disabled = page === pages; });
+        top.hidden = phone.matches;
+        bottom.hidden = !phone.matches;
+        if (sec.contains(had)) afPagerFocus(had);
+      }
+      sec.querySelectorAll('input[name="next"]').forEach((i) => { i.value = withPage(i.value); });
+      history.replaceState(history.state, '', withPage(location.href));
     }
-    sec.querySelectorAll('input[name="next"]').forEach((i) => { i.value = withPage(i.value); });
-    history.replaceState(history.state, '', withPage(location.href));
-  }
-  sec.addEventListener('click', (e) => {
-    const b = e.target.closest('.qp-prev, .qp-next, .pg-prev, .pg-next');
-    if (!b || b.disabled) return;
-    page += b.matches('.qp-next, .pg-next') ? 1 : -1;
+    sec.addEventListener('click', (e) => {
+      const b = e.target.closest('.qp-prev, .qp-next, .pg-prev, .pg-next');
+      if (!b || b.disabled) return;
+      page += b.matches('.qp-next, .pg-next') ? 1 : -1;
+      render();
+    });
+    let raf = 0;
+    const resized = () => {
+      // Gone with a tab switched in place: it lets go, and leaves the new tab's address alone.
+      if (!sec.isConnected) { removeEventListener('resize', resized); return; }
+      cancelAnimationFrame(raf);
+      raf = requestAnimationFrame(render);
+    };
+    addEventListener('resize', resized);
     render();
-  });
-  let raf = 0;
-  addEventListener('resize', () => { cancelAnimationFrame(raf); raf = requestAnimationFrame(render); });
-  render();
+  };
+  const all = (root) => root && root.querySelectorAll && root.querySelectorAll('[data-qpage]').forEach(wire);
+  all(document);
+  document.addEventListener('af:content', (e) => all(e.detail));
 })();
 
 // A long table a page at a time (data-pager="10" on its card; the pager component, ui.html pager):
 // Earlier builds, Notes. Sorting starts again at page 1 of the new order.
 (() => {
-  document.querySelectorAll('[data-pager]').forEach((box) => {
+  const wire = (box) => {
+    if (box.dataset.pagerWired !== undefined) return;
     const per = Math.max(1, parseInt(box.dataset.pager, 10) || 10);
     const body = box.querySelector('tbody, [role=rowgroup]');
     const pager = box.querySelector('.pager');
     if (!body || !pager) return;
+    box.dataset.pagerWired = '';
     let page = 1;
     const render = () => {
+      const had = document.activeElement;
       const rows = [...body.children];
       const pages = Math.max(1, Math.ceil(rows.length / per));
       page = Math.min(Math.max(page, 1), pages);
@@ -1313,6 +1337,7 @@ document.addEventListener("click", (e) => {
       pager.querySelector('.pg-range').textContent = `${first}–${last} of ${rows.length} · page ${page} of ${pages}`;
       pager.querySelector('.pg-prev').disabled = page === 1;
       pager.querySelector('.pg-next').disabled = page === pages;
+      if (pager.contains(had)) afPagerFocus(had);
     };
     box.addEventListener('click', (e) => {
       const b = e.target.closest('.pg-prev, .pg-next');
@@ -1322,7 +1347,10 @@ document.addEventListener("click", (e) => {
     });
     box.addEventListener('af:sorted', () => { page = 1; render(); });
     render();
-  });
+  };
+  const all = (root) => root && root.querySelectorAll && root.querySelectorAll('[data-pager]').forEach(wire);
+  all(document);
+  document.addEventListener('af:content', (e) => all(e.detail));
 })();
 
 // Number fields' own steppers (.numf): one step up or down, within min and max, as the browser's
