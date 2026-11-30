@@ -193,8 +193,9 @@ pub struct Live {
     /// The build servers, from the database (the Settings page changes them).
     pub list: Vec<BuildServer>,
     pub servers: HashMap<String, ServerLive>,
-    /// Running jobs, to stop them.
-    running: HashMap<i64, tokio::sync::oneshot::Sender<()>>,
+    /// Jobs whose task is alive here (copying, running, winding up), and how to stop each; None
+    /// once it was told. A cancelled job keeps its slot while it's in here.
+    running: HashMap<i64, Option<tokio::sync::oneshot::Sender<()>>>,
     /// When a page last asked: probes run every few seconds while someone looks or jobs run.
     pub watched_at: i64,
     /// When each job's `flow remote` last asked for its output: a job nobody follows any more is
@@ -442,8 +443,37 @@ pub fn history(conn: &Connection, server: &str, show: Show, limit: i64, offset: 
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
-fn set_state(conn: &Connection, id: i64, state: &str, reason: &str) -> anyhow::Result<()> {
-    conn.execute("UPDATE remote_jobs SET state = ?2, reason = ?3 WHERE id = ?1", params![id, state, reason])?;
+/// Moves a job from one state to another; false when it isn't in `from` any more (the scheduler
+/// decides on what it read before it asked the builder: a cancel since then must stand).
+fn move_state(conn: &Connection, id: i64, from: &str, to: &str, reason: &str) -> anyhow::Result<bool> {
+    let n = conn.execute(
+        "UPDATE remote_jobs SET state = ?3, reason = ?4 WHERE id = ?1 AND state = ?2",
+        params![id, from, to, reason],
+    )?;
+    Ok(n > 0)
+}
+
+/// Jobs that are over here but still hold their slot on a builder: their unit there has yet to be
+/// stopped (`stop_pending`), or their task here (`alive`) is still at it, e.g. copying files.
+fn held(conn: &Connection, server: &str, alive: &[i64]) -> anyhow::Result<Vec<Job>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {JOB_COLUMNS} FROM remote_jobs j JOIN projects p ON p.id = j.project_id
+         WHERE j.server = ?1 AND j.state IN ('done', 'failed', 'cancelled')
+           AND (j.stop_pending = 1 OR j.id IN (SELECT value FROM json_each(?2))) ORDER BY j.id"
+    ))?;
+    let rows = stmt.query_map(params![server, serde_json::to_string(alive)?], job_from_row)?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// The jobs of a builder whose unit there has yet to be stopped.
+fn to_stop(conn: &Connection, server: &str) -> anyhow::Result<Vec<i64>> {
+    let mut stmt = conn.prepare("SELECT id FROM remote_jobs WHERE server = ?1 AND stop_pending = 1 ORDER BY id")?;
+    let rows = stmt.query_map([server], |r| r.get(0))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+fn set_stop_pending(conn: &Connection, id: i64, on: bool) -> anyhow::Result<()> {
+    conn.execute("UPDATE remote_jobs SET stop_pending = ?2 WHERE id = ?1", params![id, on])?;
     Ok(())
 }
 
@@ -586,6 +616,53 @@ pub async fn reload(state: &crate::web::AppState) {
         Err(e) => tracing::warn!("build servers: {e:#}"),
     }
 }
+
+/// Pauses or resumes builds on a builder. Kept in the database: a restart of AgentFlow (an
+/// install) must not start builds on a machine the owner paused to use it themselves.
+pub async fn set_paused(state: &crate::web::AppState, name: &str, paused: bool) -> anyhow::Result<()> {
+    let n = name.to_owned();
+    state
+        .db
+        .call(move |c| {
+            c.execute("UPDATE build_servers SET paused = ?2 WHERE name = ?1", params![n, paused])?;
+            if !paused {
+                // What's still frozen now waits for memory, not for the owner.
+                c.execute(
+                    "UPDATE remote_jobs SET reason = ?2 WHERE server = ?1 AND state = 'paused' AND reason = ?3",
+                    params![n, FROZEN_FOR_MEMORY, FROZEN_BY_OWNER],
+                )?;
+            }
+            Ok(())
+        })
+        .await?;
+    state.remote.lock().unwrap_or_else(|e| e.into_inner()).servers.entry(name.to_owned()).or_default().paused = paused;
+    Ok(())
+}
+
+/// The builders the owner paused, into the live state (when AgentFlow starts).
+pub async fn load_paused(state: &crate::web::AppState) {
+    let names = state
+        .db
+        .call(|c| {
+            let mut stmt = c.prepare("SELECT name FROM build_servers WHERE paused = 1")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        })
+        .await;
+    match names {
+        Ok(names) => {
+            let mut live = state.remote.lock().unwrap_or_else(|e| e.into_inner());
+            for n in names {
+                live.servers.entry(n).or_default().paused = true;
+            }
+        }
+        Err(e) => tracing::warn!("build servers: {e:#}"),
+    }
+}
+
+/// Why a job is frozen.
+const FROZEN_BY_OWNER: &str = "builds are paused";
+const FROZEN_FOR_MEMORY: &str = "memory is short: you're using it";
 
 pub fn load_servers(conn: &Connection) -> anyhow::Result<Vec<BuildServer>> {
     let mut stmt = conn.prepare(
@@ -800,13 +877,17 @@ pub fn spawn(state: crate::web::AppState) {
                 for (job, rid) in keep {
                     if let Some(server) = servers.iter().find(|s| s.name == job.server).cloned() {
                         tracing::info!("following job #{} on {} again after the restart", job.id, server.name);
-                        tokio::spawn(resume_job(state.clone(), server, job, rid));
+                        // Adopted before anything else waits: what the builder sends for a request
+                        // nobody waits for is dropped, the job's end included.
+                        let events = crate::builders::hub().adopt(&server.name, rid);
+                        tokio::spawn(resume_job(state.clone(), server, job, rid, events));
                     }
                 }
             }
             Err(e) => tracing::warn!("build servers: {e:#}"),
         }
         reload(&state).await;
+        load_paused(&state).await;
         // The rounds start afresh after a panic; what came before them runs once.
         let every = Duration::from_secs(3);
         crate::background::supervise(state, "build scheduler", Some(every), move |state, beat| async move {
@@ -856,9 +937,12 @@ async fn round(
         }
     }
     active.retain(|j| !gone.contains(&j.id));
+    let name = server.name.clone();
+    let stopping = state.db.call(move |c| to_stop(c, &name)).await?;
     let watched = now - state.remote.lock().unwrap_or_else(|e| e.into_inner()).watched_at < 60_000;
-    // Every 5 seconds while jobs wait or run or someone looks; once a minute otherwise.
-    let every = if !active.is_empty() || watched { 5_000 } else { 60_000 };
+    // Every 5 seconds while jobs wait or run, one is still to be stopped there or someone looks;
+    // once a minute otherwise.
+    let every = if !active.is_empty() || !stopping.is_empty() || watched { 5_000 } else { 60_000 };
     if now - last_probe.get(&server.name).copied().unwrap_or(0) < every {
         return Ok(());
     }
@@ -913,6 +997,14 @@ async fn round(
             }
         });
     }
+    // It answers: stop what was cancelled or given up on while it couldn't be reached.
+    if probe.is_ok() {
+        for id in stopping {
+            if try_stop(state, server, id).await {
+                tracing::info!("job #{id}: stopped on {} now that it's back", server.name);
+            }
+        }
+    }
     // The first probe can't know CPU use yet; decide on the next one.
     if probe.is_err() || active.is_empty() || !had_prev {
         return Ok(());
@@ -928,10 +1020,10 @@ async fn round(
     if !running.is_empty() && (paused || live_probe.mem_free_gb < server.reserve_memory_gb) {
         let victims: Vec<&Job> = if paused { running.iter().collect() } else { running.iter().rev().take(1).collect() };
         for j in victims {
-            let why = if paused { "builds are paused" } else { "memory is short: you're using it" };
+            let why = if paused { FROZEN_BY_OWNER } else { FROZEN_FOR_MEMORY };
             if freeze(&data_dir, server, j.id, true).await.is_ok() {
-                let (id, why) = (j.id, why.to_owned());
-                state.db.call(move |c| set_state(c, id, "paused", &why)).await?;
+                let id = j.id;
+                state.db.call(move |c| move_state(c, id, "running", "paused", why)).await?;
             }
         }
         return Ok(());
@@ -942,35 +1034,43 @@ async fn round(
     {
         if freeze(&data_dir, server, j.id, false).await.is_ok() {
             let id = j.id;
-            state.db.call(move |c| set_state(c, id, "running", "")).await?;
+            state.db.call(move |c| move_state(c, id, "paused", "running", "")).await?;
         }
         return Ok(());
     }
-    // One start per round, so the next probe sees what it takes.
-    let busy: Vec<Job> = active.iter().filter(|j| j.state != "queued").cloned().collect();
+    // One start per round, so the next probe sees what it takes. Jobs that are over here but not
+    // yet on the builder count too: their work folder is still in use there.
+    let mut busy: Vec<Job> = active.iter().filter(|j| j.state != "queued").cloned().collect();
+    let alive: Vec<i64> = state.remote.lock().unwrap_or_else(|e| e.into_inner()).running.keys().copied().collect();
+    let name = server.name.clone();
+    busy.extend(state.db.call(move |c| held(c, &name, &alive)).await?);
     let live_guard = ServerLive { probe: live_probe.clone(), paused, ..Default::default() };
     for job in active.iter().filter(|j| j.state == "queued") {
         match wait_reason(server, &live_guard, job, &busy) {
             Some(reason) => {
                 if reason != job.reason {
                     let id = job.id;
-                    state.db.call(move |c| set_state(c, id, "queued", &reason)).await?;
+                    state.db.call(move |c| move_state(c, id, "queued", "queued", &reason)).await?;
                 }
             }
             None => {
                 let threads = live_probe.free_threads().floor().max(2.0) as i64;
                 let id = job.id;
                 let slot = free_slot(&busy, job, server.slots);
-                state
+                // Only a job that still waits: one cancelled while the builder was asked stays so.
+                let started = state
                     .db
                     .call(move |c| {
-                        c.execute(
-                            "UPDATE remote_jobs SET state = 'running', reason = 'copying the changes', started_at = ?2, threads = ?3, slot = ?4 WHERE id = ?1",
+                        Ok(c.execute(
+                            "UPDATE remote_jobs SET state = 'running', reason = 'copying the changes', started_at = ?2, threads = ?3, slot = ?4
+                             WHERE id = ?1 AND state = 'queued'",
                             params![id, now_ms(), threads, slot],
-                        )?;
-                        Ok(())
+                        )?)
                     })
                     .await?;
+                if started == 0 {
+                    continue;
+                }
                 let mut job = job.clone();
                 job.slot = slot;
                 let (st, srv, probe) = (state.clone(), server.clone(), live_probe.clone());
@@ -989,36 +1089,50 @@ async fn freeze(data_dir: &Path, server: &BuildServer, id: i64, on: bool) -> any
     Ok(())
 }
 
+/// Stops a job's unit on its builder. True once it's known not to run there; until then the job
+/// stays marked (`stop_pending`), keeps its slot, and the scheduler tries again when the builder
+/// answers.
+async fn try_stop(state: &crate::web::AppState, server: &BuildServer, id: i64) -> bool {
+    let unit = format!("af-job-{id}.service");
+    let script = format!(
+        "systemctl --user thaw {unit} 2>/dev/null
+systemctl --user stop {unit} 2>/dev/null
+! systemctl --user is-active --quiet {unit}
+"
+    );
+    if run_script(&state.config.data_dir(), server, &script, Duration::from_secs(30)).await.is_err() {
+        return false;
+    }
+    let _ = state.db.call(move |c| set_stop_pending(c, id, false)).await;
+    true
+}
+
 /// Stops a job: the unit there, and the stream of its output.
 pub async fn cancel(state: &crate::web::AppState, id: i64, by: &str) -> anyhow::Result<()> {
-    let job = state.db.call(move |c| get(c, id)).await?.context("no such job")?;
-    if job.is_finished() {
-        return Ok(());
-    }
-    let server = servers(state).into_iter().find(|s| s.name == job.server).context("unknown server")?;
     let why = format!("cancelled by {by}");
-    let w = why.clone();
-    state
+    // What it was and that it's over, in one step: the scheduler may be starting it right now. A
+    // job that had started may run on its builder until `try_stop` says otherwise.
+    let was = state
         .db
         .call(move |c| {
+            let job = get(c, id)?.context("no such job")?;
+            if job.is_finished() {
+                return Ok(None);
+            }
             c.execute(
-                "UPDATE remote_jobs SET state = 'cancelled', reason = ?2, finished_at = ?3 WHERE id = ?1",
-                params![id, w, now_ms()],
+                "UPDATE remote_jobs SET state = 'cancelled', reason = ?2, finished_at = ?3, stop_pending = ?4 WHERE id = ?1",
+                params![id, why, now_ms(), job.state != "queued"],
             )?;
-            Ok(())
+            Ok(Some(job))
         })
         .await?;
+    let Some(job) = was else { return Ok(()) };
     if job.state != "queued" {
-        let _ = run_script(
-            &state.config.data_dir(),
-            &server,
-            &format!(
-                "systemctl --user thaw af-job-{id}.service 2>/dev/null; systemctl --user stop af-job-{id}.service\n"
-            ),
-            Duration::from_secs(30),
-        )
-        .await;
-        if let Some(tx) = state.remote.lock().unwrap_or_else(|e| e.into_inner()).running.remove(&id) {
+        let server = servers(state).into_iter().find(|s| s.name == job.server).context("unknown server")?;
+        try_stop(state, &server, id).await;
+        // Its task ends the stream (or, while it copies, never starts the command).
+        let tx = state.remote.lock().unwrap_or_else(|e| e.into_inner()).running.get_mut(&id).and_then(Option::take);
+        if let Some(tx) = tx {
             let _ = tx.send(());
         }
     }
@@ -1194,6 +1308,71 @@ struct Synced {
 }
 
 async fn run_job(state: crate::web::AppState, server: BuildServer, job: Job, threads: i64, probe: Probe) {
+    // Known as alive, and stoppable, from here on: while its files are copied too.
+    let (tx, stop) = tokio::sync::oneshot::channel();
+    state.remote.lock().unwrap_or_else(|e| e.into_inner()).running.insert(job.id, Some(tx));
+    let id = job.id;
+    run_started(state.clone(), server, job, threads, probe, stop).await;
+    state.remote.lock().unwrap_or_else(|e| e.into_inner()).running.remove(&id);
+}
+
+/// The script a builder runs for a job: the command in a unit of its own, at low priority, with a
+/// memory limit that leaves the owner room.
+///
+/// The unit doesn't see the builder's token (T-168): jobs run as the builder's own user, and with
+/// the token any of them could act as the builder towards AgentFlow, from anywhere, for good. So
+/// the token and its folder are hidden from the unit, and so is the user's service manager, which
+/// would start it a unit that sees everything. That takes a mount namespace, which a user's units
+/// get only where unprivileged user namespaces are allowed (systemd then gives the unit a user
+/// namespace too, which also keeps it out of the builder's memory). A first unit finds out; where
+/// it can't be done the job runs as before and says so.
+///
+/// The script itself runs outside that unit, so it takes none of its programs from the folders
+/// in the home that jobs write to: those are on the job's PATH only.
+fn job_script(server: &BuildServer, job: &Job, threads: i64, mem_high: f64, mem_max: f64) -> String {
+    let base = work_dir(server, &job.project, job.slot);
+    let workdir = if job.setup {
+        // `flow remote --setup`: tools go into the builder's home (the owner, 2026-11-13).
+        ".".to_owned()
+    } else if job.subdir.is_empty() {
+        format!("{base}/work")
+    } else {
+        format!("{base}/work/{}", job.subdir)
+    };
+    format!(
+        r#"J="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
+cd "$HOME"/{workdir} || exit 97
+W=$(PATH="$J" command -v sccache 2>/dev/null || true)
+C="$HOME/.config/agentflow"
+T=${{AGENTFLOW_BUILDER_TOKEN_FILE:-$C/builder.token}}
+R=${{XDG_RUNTIME_DIR:-/run/user/$(id -u)}}
+set -- -p InaccessiblePaths=-"$C" -p InaccessiblePaths=-"$T" -p InaccessiblePaths=-"$R/systemd" -p InaccessiblePaths=-"$R/bus"
+if ! systemd-run --user --quiet --wait --collect "$@" -- sh -c '! cat "$1" 2>/dev/null | grep -q .' sh "$T" 2>/dev/null; then
+  echo "warning: jobs on this builder can read its AgentFlow token: hiding it needs unprivileged user namespaces"
+  set --
+fi
+exec systemd-run --user --quiet --wait --pipe --collect --unit=af-job-{id} --working-directory="$PWD" \
+  -p CPUWeight=10 -p IOWeight=10 -p Nice=10 -p MemoryHigh={mem_high}G -p MemoryMax={mem_max}G "$@" \
+  -E PATH="$J" -E CARGO_TARGET_DIR="$HOME"/{base}/target -E CARGO_BUILD_JOBS={threads} -E CARGO_TERM_COLOR=never -E NO_COLOR=1 \
+  ${{W:+-E RUSTC_WRAPPER="$W" -E SCCACHE_DIR="$HOME"/{root}/.sccache -E SCCACHE_CACHE_SIZE=60G}} \
+  -- sh -c {cmd}
+"#,
+        workdir = sh_quote(&workdir),
+        id = job.id,
+        base = sh_quote(&base),
+        root = sh_quote(&server.root),
+        cmd = sh_quote(&format!("exec 2>&1; {}", job.command_line())),
+    )
+}
+
+async fn run_started(
+    state: crate::web::AppState,
+    server: BuildServer,
+    job: Job,
+    threads: i64,
+    probe: Probe,
+    stop: tokio::sync::oneshot::Receiver<()>,
+) {
     let data_dir = state.config.data_dir();
     let path = log_path(&data_dir, job.id);
     if let Some(p) = path.parent() {
@@ -1260,49 +1439,33 @@ async fn run_job(state: crate::web::AppState, server: BuildServer, job: Job, thr
         .db
         .call(move |c| {
             c.execute(
-                "UPDATE remote_jobs SET commit_sha = ?2, dirty = ?3, sent_bytes = ?4, reason = '' WHERE id = ?1",
+                // (A job cancelled meanwhile keeps its reason.)
+                "UPDATE remote_jobs SET commit_sha = ?2, dirty = ?3, sent_bytes = ?4,
+                        reason = CASE WHEN state = 'running' THEN '' ELSE reason END WHERE id = ?1",
                 params![id, sha, changed, sent],
             )?;
             Ok(())
         })
         .await;
 
-    // The command, in a unit of its own: low priority, a memory limit that leaves the owner room.
-    let base = work_dir(&server, &job.project, job.slot);
-    let workdir = if job.setup {
-        // `flow remote --setup`: tools go into the builder's home (the owner, 2026-11-13).
-        ".".to_owned()
-    } else if job.subdir.is_empty() {
-        format!("{base}/work")
-    } else {
-        format!("{base}/work/{}", job.subdir)
-    };
+    // Cancelled while its files were copied (T-165): its command never starts. The copy itself
+    // was left to end, so the work folder is whole for the project's next job.
+    if state.db.call(move |c| get(c, id)).await.ok().flatten().is_some_and(|j| j.state == "cancelled") {
+        finish_run(state, server, job, None, out).await;
+        return;
+    }
+
     let mem_high = (probe.mem_free_gb - server.reserve_memory_gb).max(8.0).floor();
     let mem_max = (probe.mem_total_gb - server.reserve_memory_gb).max(mem_high + 2.0).floor();
     let command = job.command_line();
-    let script = format!(
-        r#"export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
-cd "$HOME"/{workdir} || exit 97
-W=$(command -v sccache 2>/dev/null || true)
-exec systemd-run --user --quiet --wait --pipe --collect --unit=af-job-{id} --working-directory="$PWD" \
-  -p CPUWeight=10 -p IOWeight=10 -p Nice=10 -p MemoryHigh={mem_high}G -p MemoryMax={mem_max}G \
-  -E PATH="$PATH" -E CARGO_TARGET_DIR="$HOME"/{base}/target -E CARGO_BUILD_JOBS={threads} -E CARGO_TERM_COLOR=never -E NO_COLOR=1 \
-  ${{W:+-E RUSTC_WRAPPER="$W" -E SCCACHE_DIR="$HOME"/{root}/.sccache -E SCCACHE_CACHE_SIZE=60G}} \
-  -- sh -c {cmd}
-"#,
-        workdir = sh_quote(&workdir),
-        id = job.id,
-        base = sh_quote(&base),
-        root = sh_quote(&server.root),
-        cmd = sh_quote(&format!("exec 2>&1; {command}")),
-    );
+    let script = job_script(&server, &job, threads, mem_high, mem_max);
     out.line(&note(&format!(
         "{command}   ({threads} threads to start with; low priority; memory up to {mem_high} GB)"
     )))
     .await;
     flush(&state, &job, &mut out).await;
 
-    let code = stream_daemon(&state, &server, &job, script, &mut out).await;
+    let code = stream_daemon(&state, &server, &job, script, stop, &mut out).await;
     finish_run(state, server, job, code, out).await;
 }
 
@@ -1332,6 +1495,7 @@ async fn stream_daemon(
     server: &BuildServer,
     job: &Job,
     script: String,
+    stop: tokio::sync::oneshot::Receiver<()>,
     out: &mut Out,
 ) -> Option<i64> {
     let (rid, events) = match crate::builders::hub().stream(&server.name, script) {
@@ -1350,12 +1514,22 @@ async fn stream_daemon(
             Ok(())
         })
         .await;
-    follow(state, server, job, rid, events, out).await
+    // The connection it starts on: a later one is asked whether it still has the job.
+    let conn = crate::builders::hub().since(&server.name);
+    follow(state, server, job, Stream { rid, events, conn, stop }, out).await
 }
 
 /// A job that ran on while AgentFlow restarted: its output goes on into the same file, and it
 /// finishes as any other (the builder kept what it said meanwhile and sends it now).
-async fn resume_job(state: crate::web::AppState, server: BuildServer, job: Job, rid: u64) {
+async fn resume_job(
+    state: crate::web::AppState,
+    server: BuildServer,
+    job: Job,
+    rid: u64,
+    events: tokio::sync::mpsc::UnboundedReceiver<crate::builders::Event>,
+) {
+    let (tx, stop) = tokio::sync::oneshot::channel();
+    state.remote.lock().unwrap_or_else(|e| e.into_inner()).running.insert(job.id, Some(tx));
     let path = log_path(&state.config.data_dir(), job.id);
     // Where it was: the file's bytes (MAX_OUTPUT keeps it small) and lines, or the row's count when
     // the file was cut.
@@ -1366,6 +1540,8 @@ async fn resume_job(state: crate::web::AppState, server: BuildServer, job: Job, 
     let file = match tokio::fs::OpenOptions::new().append(true).create(true).open(&path).await {
         Ok(f) => f,
         Err(e) => {
+            state.remote.lock().unwrap_or_else(|e| e.into_inner()).running.remove(&job.id);
+            crate::builders::hub().forget(rid);
             finish(&state, &job, "failed", &format!("can't write the output: {e}"), None, None).await;
             return;
         }
@@ -1374,14 +1550,15 @@ async fn resume_job(state: crate::web::AppState, server: BuildServer, job: Job, 
     // Its counts go on from the row's, not from 0.
     (out.warnings, out.errors) = (job.warnings, job.errors);
     out.line(&note("AgentFlow restarted; following the job again")).await;
-    let events = crate::builders::hub().adopt(&server.name, rid);
-    let code = follow(&state, &server, &job, rid, events, &mut out).await;
+    // No connection is known to be the job's (02-8): a builder that was back before the job was
+    // adopted may have sent its end to nobody, so whichever connection is there gets asked once.
+    let code = follow(&state, &server, &job, Stream { rid, events, conn: None, stop }, &mut out).await;
     finish_run(state, server, job, code, out).await;
 }
 
 /// How long a builder that connected anew gets to send what it kept (the same process does: the
 /// job's lines, its end) before it's asked whether it still has the job.
-const RECONNECT_GRACE: Duration = Duration::from_secs(30);
+const RECONNECT_GRACE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 30 });
 
 /// A job's unit on a builder that connected anew.
 #[derive(Debug, PartialEq, Eq)]
@@ -1395,23 +1572,41 @@ enum Reconnected {
 }
 
 impl Reconnected {
-    /// What the builder runs to tell: the unit's state, and whether the `systemd-run` that streams
-    /// it (`run_job`'s script) is still there.
+    /// What the builder runs to tell: the unit's state, and whether this builder process still
+    /// has the `systemd-run` that streams it (`job_script` ends in it, so it's the builder's own
+    /// child, as this script's shell is: `$PPID`). One left behind by a builder process that's gone
+    /// streams to nobody, and its job's end would never come.
     fn script(id: i64) -> String {
         format!(
             "if systemctl --user is-active --quiet af-job-{id}.service; then\n\
-             \x20 if pgrep -f -- '--unit=af-job-{id} ' >/dev/null; then echo streaming; else echo orphaned; fi\n\
+             \x20 if pgrep -P \"$PPID\" -f -- '--unit=af-job-{id} ' >/dev/null; then echo streaming; else echo orphaned; fi\n\
              else echo gone; fi\n"
         )
     }
 
-    fn from_answer(text: &str) -> Self {
+    /// None: an answer it doesn't know, so ask again (a wrong give-up loses a running job, and
+    /// taking it for "streaming" would leave a lost one running for good).
+    fn from_answer(text: &str) -> Option<Self> {
         match text.trim() {
-            "orphaned" => Reconnected::Orphaned,
-            "gone" => Reconnected::Gone,
-            _ => Reconnected::Streaming,
+            "streaming" => Some(Reconnected::Streaming),
+            "orphaned" => Some(Reconnected::Orphaned),
+            "gone" => Some(Reconnected::Gone),
+            _ => None,
         }
     }
+}
+
+/// A job's script on its builder, as `follow` needs it.
+struct Stream {
+    /// The request it runs as there.
+    rid: u64,
+    /// Its lines and its end.
+    events: tokio::sync::mpsc::UnboundedReceiver<crate::builders::Event>,
+    /// The builder's connection it runs on, when that's known: another one is asked whether it
+    /// still has the job (see RECONNECT_GRACE).
+    conn: Option<i64>,
+    /// Fires when the job is cancelled.
+    stop: tokio::sync::oneshot::Receiver<()>,
 }
 
 /// The job's lines into its output until it ends.
@@ -1419,18 +1614,15 @@ async fn follow(
     state: &crate::web::AppState,
     server: &BuildServer,
     job: &Job,
-    rid: u64,
-    mut events: tokio::sync::mpsc::UnboundedReceiver<crate::builders::Event>,
+    stream: Stream,
     out: &mut Out,
 ) -> Option<i64> {
-    let (tx, mut stop) = tokio::sync::oneshot::channel();
-    state.remote.lock().unwrap_or_else(|e| e.into_inner()).running.insert(job.id, tx);
+    let Stream { rid, mut events, mut conn, mut stop } = stream;
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     // A builder gone for good (restarted, removed) never reports: give up after 10 minutes offline.
     let mut offline_since: Option<std::time::Instant> = None;
-    // A builder back after a restart never reports either: which connection the job runs on, and
-    // when a new one was seen (see RECONNECT_GRACE).
-    let mut conn = crate::builders::hub().since(&server.name);
+    // A builder back after a restart never reports either: when a connection other than the
+    // job's was first seen.
     let mut back_at: Option<std::time::Instant> = None;
     let code = loop {
         tokio::select! {
@@ -1454,17 +1646,36 @@ async fn follow(
                     {
                         back_at = None;
                         let check = run_script(&state.config.data_dir(), server, &Reconnected::script(job.id), Duration::from_secs(15)).await;
-                        // Not answered: ask again after another grace.
-                        if let Ok(text) = check {
+                        // Not answered, or not with an answer it knows: ask again after another grace.
+                        if let Some(answer) = check.ok().and_then(|text| Reconnected::from_answer(&text)) {
                             conn = now_conn;
-                            let lost = match Reconnected::from_answer(&text) {
+                            let lost = match answer {
                                 Reconnected::Streaming => None,
                                 Reconnected::Orphaned => {
-                                    let stop = format!("systemctl --user stop af-job-{}.service\n", job.id);
-                                    let _ = run_script(&state.config.data_dir(), server, &stop, Duration::from_secs(30)).await;
+                                    let id = job.id;
+                                    let _ = state.db.call(move |c| set_stop_pending(c, id, true)).await;
+                                    try_stop(state, server, id).await;
                                     Some("its builder restarted and lost the job's output; stopped it there")
                                 }
-                                Reconnected::Gone => Some("its builder restarted, and the job ended while it was away"),
+                                Reconnected::Gone => {
+                                    // The same builder process, back: the job's end isn't lost, it's
+                                    // on its way here or here already (02-1). Take it.
+                                    let mut end = None;
+                                    while let Ok(ev) = events.try_recv() {
+                                        match ev {
+                                            crate::builders::Event::Line(l) => out.line(&l).await,
+                                            crate::builders::Event::Exit(c) => end = Some(Some(i64::from(c))),
+                                            crate::builders::Event::Error(e) => {
+                                                out.line(&note(&e)).await;
+                                                end = Some(None);
+                                            }
+                                        }
+                                    }
+                                    if let Some(code) = end {
+                                        break code;
+                                    }
+                                    Some("its builder restarted, and the job ended while it was away")
+                                }
                             };
                             if let Some(why) = lost {
                                 tracing::info!("job #{}: {} came back without it: {why}", job.id, server.name);
@@ -1473,13 +1684,26 @@ async fn follow(
                             }
                         }
                     }
-                } else if offline_since.get_or_insert_with(std::time::Instant::now).elapsed() > Duration::from_secs(600) {
-                    out.line(&note(&format!("{} has been offline for 10 minutes; giving up on this job", server.name))).await;
-                    break None;
+                } else {
+                    // The grace is the new connection's: one that dropped again gave none.
+                    back_at = None;
+                    if offline_since.get_or_insert_with(std::time::Instant::now).elapsed() > Duration::from_secs(600) {
+                        out.line(&note(&format!("{} has been offline for 10 minutes; giving up on this job", server.name))).await;
+                        // It may still run there: stopped when the builder is back, and its slot is
+                        // kept until then (T-166).
+                        let id = job.id;
+                        let _ = state.db.call(move |c| set_stop_pending(c, id, true)).await;
+                        break None;
+                    }
                 }
             }
             _ = &mut stop => {
+                // Cancelled. The builder ends the stream; the unit itself is `cancel`'s to stop, and
+                // once more from here, for one that started after `cancel` looked.
                 crate::builders::hub().kill(&server.name, rid);
+                let id = job.id;
+                let _ = state.db.call(move |c| set_stop_pending(c, id, true)).await;
+                try_stop(state, server, id).await;
                 break None;
             }
         }
@@ -1682,13 +1906,23 @@ async fn log_finish(state: &crate::web::AppState, job: &Job, st: &str, code: Opt
     crate::activity::write(&state.db, e).await;
 }
 
-/// Deletes work folders unused for `keep_days`.
-async fn cleanup(state: &crate::web::AppState, server: &BuildServer) -> anyhow::Result<()> {
-    let script = format!(
-        "cd \"$HOME\"/{root} 2>/dev/null || exit 0\nfor d in */; do d=${{d%/}}; [ -f \"$d/.used\" ] || continue; if [ -n \"$(find \"$d/.used\" -mtime +{days})\" ]; then rm -rf -- \"$d\"; echo \"$d\"; fi; done\n",
+/// What a builder runs to delete work folders unused for `keep_days` (it prints each), and with a
+/// project's last one the git objects its folders shared (`shared_git`): a hidden folder with the
+/// project's whole history, which `*/` doesn't list.
+fn cleanup_script(server: &BuildServer) -> String {
+    format!(
+        "cd \"$HOME\"/{root} 2>/dev/null || exit 0\n\
+         for d in */; do d=${{d%/}}; [ -f \"$d/.used\" ] || continue; if [ -n \"$(find \"$d/.used\" -mtime +{days})\" ]; then rm -rf -- \"$d\"; echo \"$d\"; fi; done\n\
+         for g in .git-*/; do g=${{g%/}}; p=${{g#.git-}}; [ -d \"$g\" ] || continue; [ -e \"$p\" ] && continue; \
+         ls -d -- \"$p\".[0-9]* >/dev/null 2>&1 && continue; rm -rf -- \"$g\"; done\n",
         root = sh_quote(&server.root),
         days = server.keep_days
-    );
+    )
+}
+
+/// Deletes work folders unused for `keep_days`.
+async fn cleanup(state: &crate::web::AppState, server: &BuildServer) -> anyhow::Result<()> {
+    let script = cleanup_script(server);
     let removed = run_script(&state.config.data_dir(), server, &script, Duration::from_secs(600)).await?;
     for d in removed.lines().filter(|l| !l.is_empty()) {
         let e = crate::activity::Entry::new(
@@ -1896,13 +2130,141 @@ mod tests {
 
     #[test]
     fn a_builder_back_without_the_job_gives_up() {
-        assert_eq!(Reconnected::from_answer("streaming\n"), Reconnected::Streaming);
-        assert_eq!(Reconnected::from_answer("orphaned\n"), Reconnected::Orphaned);
-        assert_eq!(Reconnected::from_answer("gone\n"), Reconnected::Gone);
-        // An answer it doesn't know: keep following (a wrong give-up loses a running job).
-        assert_eq!(Reconnected::from_answer("odd"), Reconnected::Streaming);
+        assert_eq!(Reconnected::from_answer("streaming\n"), Some(Reconnected::Streaming));
+        assert_eq!(Reconnected::from_answer("orphaned\n"), Some(Reconnected::Orphaned));
+        assert_eq!(Reconnected::from_answer("gone\n"), Some(Reconnected::Gone));
+        // An answer it doesn't know (none at all, too): neither given up on nor taken for
+        // streaming, which would be the last time it's asked. It's asked again.
+        assert_eq!(Reconnected::from_answer("odd"), None);
+        assert_eq!(Reconnected::from_answer(""), None);
         let script = Reconnected::script(42);
         assert!(script.contains("af-job-42.service") && script.contains("'--unit=af-job-42 '"), "{script}");
+        // Only a systemd-run this builder process started streams to it.
+        assert!(script.contains("pgrep -P \"$PPID\" -f"), "{script}");
+    }
+
+    /// T-168: a job's unit is started without a view of the builder's token and of the service
+    /// manager that would start it a unit with one; and what runs outside the unit takes no
+    /// program from the folders jobs write to.
+    #[test]
+    fn a_jobs_unit_doesnt_see_the_builders_token() {
+        let server = BuildServer { name: "hq".into(), root: "agentflow".into(), ..Default::default() };
+        let mut job = test_job(7, 1);
+        job.command = vec!["cargo".into(), "test".into()];
+        let script = job_script(&server, &job, 8, 30.0, 60.0);
+        for hidden in [
+            r#"-p InaccessiblePaths=-"$C""#,
+            r#"-p InaccessiblePaths=-"$T""#,
+            r#"-p InaccessiblePaths=-"$R/systemd""#,
+            r#"-p InaccessiblePaths=-"$R/bus""#,
+        ] {
+            assert!(script.contains(hidden), "{hidden} is missing:\n{script}");
+        }
+        assert!(script.contains(r#"C="$HOME/.config/agentflow""#), "{script}");
+        assert!(script.contains("T=${AGENTFLOW_BUILDER_TOKEN_FILE:-$C/builder.token}"), "{script}");
+        // The job's own unit gets them (after a first unit showed they work here).
+        let unit = script.split("exec systemd-run").nth(1).expect("the job's unit");
+        assert!(unit.contains("--unit=af-job-7 ") && unit.contains(r#"-p MemoryMax=60G "$@""#), "{unit}");
+        assert!(unit.trim_end().ends_with("-- sh -c 'exec 2>&1; cargo test'"), "{unit}");
+        assert!(unit.contains(r#"-E PATH="$J""#), "{unit}");
+        assert!(script.starts_with(r#"J="$HOME/.local/bin:$HOME/.cargo/bin:$PATH""#), "{script}");
+        assert!(!script.contains("export PATH"), "the home's folders are on the job's PATH only:\n{script}");
+    }
+
+    /// 02-4: what the scheduler decided before it asked the builder doesn't undo a cancel since.
+    /// T-166: a job that's over here but not yet stopped on its builder keeps its slot.
+    #[test]
+    fn a_cancel_stands_and_a_job_to_stop_keeps_its_slot() {
+        let db = crate::db::Db::open_memory();
+        db.call_blocking(|c| {
+            let p = crate::projects::create(c, "p", "P", "t")?;
+            let server = BuildServer {
+                name: "hq".into(),
+                root: "agentflow".into(),
+                keep_days: 14,
+                slots: 1,
+                ..Default::default()
+            };
+            add_daemon(c, &server)?;
+            let new = || NewJob {
+                name: "Tests".into(),
+                server: "hq".into(),
+                project_id: p.id,
+                actor: "p".into(),
+                command: vec!["true".into()],
+                setup: true,
+                ..Default::default()
+            };
+            let first = create(c, &new())?;
+            // Cancelled while the scheduler asked the builder: neither its new wait reason nor
+            // "frozen" or "thawed" brings it back.
+            c.execute("UPDATE remote_jobs SET state = 'cancelled', reason = 'cancelled by p' WHERE id = ?1", [first])?;
+            assert!(!move_state(c, first, "queued", "queued", "waiting for 4 free threads")?);
+            assert!(!move_state(c, first, "running", "paused", FROZEN_FOR_MEMORY)?);
+            assert!(!move_state(c, first, "paused", "running", "")?);
+            let j = get(c, first)?.unwrap();
+            assert_eq!((j.state.as_str(), j.reason.as_str()), ("cancelled", "cancelled by p"));
+            let second = create(c, &new())?;
+            assert!(move_state(c, second, "queued", "queued", "waiting for 4 free threads")?);
+
+            // Its unit couldn't be stopped: it holds the slot, so the project's next job waits.
+            assert!(held(c, "hq", &[])?.is_empty());
+            set_stop_pending(c, first, true)?;
+            assert_eq!(to_stop(c, "hq")?, [first]);
+            let busy = held(c, "hq", &[])?;
+            assert_eq!(busy.iter().map(|j| j.id).collect::<Vec<_>>(), [first]);
+            let live = ServerLive {
+                probe: Probe {
+                    online: true,
+                    threads: 32.0,
+                    mem_total_gb: 94.0,
+                    mem_free_gb: 50.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let next = get(c, second)?.unwrap();
+            assert!(wait_reason(&server, &live, &next, &busy).unwrap().contains("this project"));
+            // Stopped there: the slot is free.
+            set_stop_pending(c, first, false)?;
+            assert_eq!(wait_reason(&server, &live, &next, &held(c, "hq", &[])?), None);
+            // So does one whose task here is still at it (copying its files).
+            assert_eq!(held(c, "hq", &[first])?.len(), 1);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// 05-10: with a project's last work folder go the git objects its folders shared.
+    #[test]
+    fn cleanup_takes_a_projects_shared_git_folder_with_its_last_work_folder() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("agentflow");
+        let used = |dir: &str, days_ago: u64| {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+            let f = std::fs::File::create(root.join(dir).join(".used")).unwrap();
+            f.set_modified(std::time::SystemTime::now() - Duration::from_secs(days_ago * 86400)).unwrap();
+        };
+        // "old" wasn't used for a month; "busy" was today; "wide" has only its second slot left;
+        // "left" lost its folders in an earlier cleanup.
+        used("old", 30);
+        used("busy", 0);
+        used("wide.1", 0);
+        for g in [".git-old", ".git-busy", ".git-wide", ".git-left"] {
+            std::fs::create_dir_all(root.join(g).join("objects")).unwrap();
+        }
+        let server = BuildServer { name: "hq".into(), root: "agentflow".into(), keep_days: 14, ..Default::default() };
+        let out = std::process::Command::new("sh")
+            .args(["-c", &cleanup_script(&server)])
+            .env("HOME", home.path())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "old\n", "what it reports as deleted");
+        let left = |d: &str| root.join(d).exists();
+        assert!(!left("old") && !left(".git-old"), "the unused project's folders are gone");
+        assert!(!left(".git-left"), "one left behind earlier goes too");
+        assert!(left("busy") && left(".git-busy") && left("wide.1") && left(".git-wide"), "the others stay");
     }
 
     #[test]
@@ -1941,10 +2303,8 @@ mod tests {
         assert_eq!(line_severity("   Compiling foo v0.1.0"), "info");
     }
 
-    #[test]
-    fn a_job_waits_for_room_and_its_project() {
-        let server = BuildServer { name: "hq".into(), ..Default::default() };
-        let job = |id, project_id| Job {
+    fn test_job(id: i64, project_id: i64) -> Job {
+        Job {
             name: String::new(),
             id,
             server: "hq".into(),
@@ -1974,7 +2334,13 @@ mod tests {
             setup: false,
             artifacts: Vec::new(),
             slot: 0,
-        };
+        }
+    }
+
+    #[test]
+    fn a_job_waits_for_room_and_its_project() {
+        let server = BuildServer { name: "hq".into(), ..Default::default() };
+        let job = test_job;
         let mut live = ServerLive::default();
         assert!(wait_reason(&server, &live, &job(1, 1), &[]).unwrap().contains("offline"));
         live.probe = Probe {

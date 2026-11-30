@@ -212,33 +212,67 @@ impl Job {
     }
 }
 
+/// How long a command's output is still read once the command itself has ended: for what its
+/// pipes still hold, not for a background process it left that keeps them open.
+const OUTPUT_GRACE: Duration = Duration::from_secs(2);
+
+/// Kills a command's whole process group: the command and everything it started.
+pub fn kill_group(pid: u32) {
+    if let Some(pid) = i32::try_from(pid).ok().and_then(rustix::process::Pid::from_raw) {
+        let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+    }
+}
+
+/// What a command wrote so far.
+type Captured = std::sync::Arc<std::sync::Mutex<Vec<u8>>>;
+
+/// Reads up to 1 MB of a pipe into a buffer others can look at, and drops the rest. Says when the
+/// pipe is closed: every process that held it is gone.
+fn read_capped<R: std::io::Read + Send + 'static>(mut from: R) -> (Captured, std::sync::mpsc::Receiver<()>) {
+    let buf = Captured::default();
+    let (done, closed) = std::sync::mpsc::channel();
+    let b = buf.clone();
+    std::thread::spawn(move || {
+        let mut chunk = [0u8; 8192];
+        loop {
+            match from.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let mut b = b.lock().unwrap_or_else(|e| e.into_inner());
+                    let room = (1usize << 20).saturating_sub(b.len());
+                    b.extend_from_slice(&chunk[..n.min(room)]);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+        let _ = done.send(());
+    });
+    (buf, closed)
+}
+
 /// A command with a time limit; its output is cut at 1 MB each. It gets no environment from the
 /// server: what runs here is the agents' to watch, so the server's GitHub token never comes here.
+///
+/// It runs in a process group of its own, so the limit ends everything it started and not only
+/// the shell. And it's over when the command is: a background process that still holds its output
+/// (`server &`) is killed after a moment instead of being waited for (it kept a button "running"
+/// until that process ended; one that doesn't hold the output lives on).
 fn exec(argv: &[String], cwd: Option<&Path>, timeout_s: u64) -> anyhow::Result<ExecOut> {
-    use std::io::Read;
+    use std::os::unix::process::CommandExt;
     let (program, args) = argv.split_first().context("an empty command")?;
     let mut cmd = std::process::Command::new(program);
     cmd.args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
+        .stderr(std::process::Stdio::piped())
+        .process_group(0);
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
     let mut child = cmd.spawn().with_context(|| format!("couldn't start {program}"))?;
-    let (mut out, mut err) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
-    let read_out = std::thread::spawn(move || {
-        let mut b = Vec::new();
-        let _ = (&mut out).take(1 << 20).read_to_end(&mut b);
-        let _ = std::io::copy(&mut out, &mut std::io::sink());
-        b
-    });
-    let read_err = std::thread::spawn(move || {
-        let mut b = Vec::new();
-        let _ = (&mut err).take(1 << 20).read_to_end(&mut b);
-        let _ = std::io::copy(&mut err, &mut std::io::sink());
-        b
-    });
+    let (out, out_closed) = read_capped(child.stdout.take().unwrap());
+    let (err, err_closed) = read_capped(child.stderr.take().unwrap());
     let deadline = std::time::Instant::now() + Duration::from_secs(timeout_s);
     let mut timed_out = false;
     let status = loop {
@@ -246,16 +280,26 @@ fn exec(argv: &[String], cwd: Option<&Path>, timeout_s: u64) -> anyhow::Result<E
             break Some(s);
         }
         if std::time::Instant::now() >= deadline {
-            let _ = child.kill();
+            kill_group(child.id());
             let _ = child.wait();
             timed_out = true;
             break None;
         }
         std::thread::sleep(Duration::from_millis(20));
     };
-    let stdout = String::from_utf8_lossy(&read_out.join().unwrap_or_default()).into_owned();
-    let stderr = String::from_utf8_lossy(&read_err.join().unwrap_or_default()).into_owned();
-    Ok(ExecOut { code: status.and_then(|s| s.code()), stdout, stderr, timed_out })
+    // The rest of its output. Whoever still holds a pipe after the grace is killed; one that left
+    // the group can't be, and isn't waited for either.
+    let until = std::time::Instant::now() + OUTPUT_GRACE;
+    let closed = |rx: &std::sync::mpsc::Receiver<()>, until: std::time::Instant| {
+        rx.recv_timeout(until.saturating_duration_since(std::time::Instant::now())).is_ok()
+    };
+    if !(closed(&out_closed, until) && closed(&err_closed, until)) {
+        kill_group(child.id());
+        let until = std::time::Instant::now() + OUTPUT_GRACE;
+        let _ = closed(&out_closed, until) && closed(&err_closed, until);
+    }
+    let text = |b: &Captured| String::from_utf8_lossy(&b.lock().unwrap_or_else(|e| e.into_inner())).into_owned();
+    Ok(ExecOut { code: status.and_then(|s| s.code()), stdout: text(&out), stderr: text(&err), timed_out })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -338,6 +382,50 @@ mod tests {
         )
         .unwrap();
         assert!(slow.timed_out && slow.code.is_none());
+    }
+
+    /// T-164: a command is over when it is, whatever it left in the background holding its output,
+    /// and the time limit ends everything it started.
+    #[test]
+    fn exec_ends_with_its_command_and_its_limit_ends_the_whole_tree() {
+        let sh = |script: &str| vec!["sh".to_owned(), "-c".to_owned(), script.to_owned()];
+        let dir = tempfile::tempdir().unwrap();
+        let alive = |file: &str| {
+            let pid = std::fs::read_to_string(dir.path().join(file)).unwrap();
+            // Gone, or a zombie nobody reaped yet.
+            std::fs::read_to_string(format!("/proc/{}/stat", pid.trim()))
+                .is_ok_and(|stat| !stat.rsplit(')').next().unwrap_or("").trim_start().starts_with('Z'))
+        };
+        // A killed process is gone a moment after its pipes close.
+        let gone = |file: &str| {
+            (0..100).any(|_| {
+                !alive(file) || {
+                    std::thread::sleep(Duration::from_millis(20));
+                    false
+                }
+            })
+        };
+        let t = std::time::Instant::now();
+        let out = exec(&sh("sleep 30 & echo $! > bg; echo started"), Some(dir.path()), 30).unwrap();
+        assert_eq!((out.code, out.stdout.as_str(), out.timed_out), (Some(0), "started\n", false));
+        assert!(t.elapsed() < Duration::from_secs(10), "waited {:?} for the background sleep", t.elapsed());
+        assert!(gone("bg"), "what held its output is gone");
+        // One that doesn't hold the output isn't waited for, and lives on.
+        let out = exec(&sh("sleep 30 >/dev/null 2>&1 & echo $! > quiet; echo started"), Some(dir.path()), 30).unwrap();
+        assert_eq!(out.stdout, "started\n");
+        assert!(alive("quiet"), "a background process that let go of the output stays");
+        let quiet: i32 = std::fs::read_to_string(dir.path().join("quiet")).unwrap().trim().parse().unwrap();
+        let _ = rustix::process::kill_process(
+            rustix::process::Pid::from_raw(quiet).unwrap(),
+            rustix::process::Signal::KILL,
+        );
+
+        let t = std::time::Instant::now();
+        let out = exec(&sh("sleep 30 & echo $! > child; echo before; wait"), Some(dir.path()), 1).unwrap();
+        assert!(out.timed_out && out.code.is_none());
+        assert_eq!(out.stdout, "before\n", "what it said before the limit");
+        assert!(t.elapsed() < Duration::from_secs(10), "the limit killed sh only: waited {:?}", t.elapsed());
+        assert!(gone("child"), "the limit ended what the command started");
     }
 
     #[test]

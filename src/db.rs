@@ -48,6 +48,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/035_repo_tags.sql"),
     include_str!("../migrations/036_people.sql"),
     include_str!("../migrations/037_prs.sql"),
+    include_str!("../migrations/038_jobs.sql"),
 ];
 
 const POOL_SIZE: usize = 6;

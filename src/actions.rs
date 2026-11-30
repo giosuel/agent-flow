@@ -413,18 +413,36 @@ fn hands_job(a: &ActionRow) -> crate::hands::Job {
 /// AgentFlow's own command, run by the server itself and as its user, with its GitHub token. The
 /// command needs no project folder (GitHub's API does the work).
 async fn run_here(command: &str, token: Vec<(String, String)>) -> anyhow::Result<crate::hands::ExecOut> {
-    let run = tokio::process::Command::new("bash")
+    run_here_within(command, token, TIMEOUT).await
+}
+
+async fn run_here_within(
+    command: &str,
+    token: Vec<(String, String)>,
+    limit: Duration,
+) -> anyhow::Result<crate::hands::ExecOut> {
+    // In a process group of its own: the limit ends everything bash started (a `gh` that hangs),
+    // not only bash.
+    let child = tokio::process::Command::new("bash")
         .args(["-c", command])
         .current_dir(std::env::temp_dir())
         .envs(token)
         .env("GH_PROMPT_DISABLED", "1")
         .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .process_group(0)
         .kill_on_drop(true)
-        .output();
-    let Ok(out) = tokio::time::timeout(TIMEOUT, run).await else {
+        .spawn()
+        .context("couldn't start bash")?;
+    let pid = child.id();
+    let Ok(out) = tokio::time::timeout(limit, child.wait_with_output()).await else {
+        if let Some(pid) = pid {
+            crate::hands::kill_group(pid);
+        }
         return Ok(crate::hands::ExecOut { timed_out: true, ..Default::default() });
     };
-    let out = out.context("couldn't start bash")?;
+    let out = out.context("couldn't run bash")?;
     Ok(crate::hands::ExecOut {
         code: out.status.code(),
         stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -547,6 +565,31 @@ mod tests {
     use super::*;
     use crate::db::Db;
     use crate::github::fake::pr;
+
+    /// T-164: the time limit of AgentFlow's own command ends what bash started too.
+    #[tokio::test]
+    async fn the_limit_ends_everything_the_servers_own_command_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("child");
+        let command = format!("sleep 30 & echo $! > {}; wait", pid_file.display());
+        let t = std::time::Instant::now();
+        let out = run_here_within(&command, Vec::new(), Duration::from_secs(1)).await.unwrap();
+        assert!(out.timed_out);
+        assert!(t.elapsed() < Duration::from_secs(10));
+        let pid = std::fs::read_to_string(&pid_file).unwrap();
+        // Gone, or a zombie nobody reaped yet.
+        let alive = || {
+            std::fs::read_to_string(format!("/proc/{}/stat", pid.trim()))
+                .is_ok_and(|stat| !stat.rsplit(')').next().unwrap_or("").trim_start().starts_with('Z'))
+        };
+        for _ in 0..100 {
+            if !alive() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!alive(), "the sleep bash started outlived the limit");
+    }
 
     #[test]
     fn a_pushed_tag_closes_its_milestone() {
