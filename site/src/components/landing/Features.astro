@@ -74,19 +74,19 @@ const cpu = [22, 30, 26, 41, 38, 35, 52, 48, 44, 61, 57, 50, 46, 58, 66, 71, 63,
 
       <article class="fx s5 rv">
         <div class="fx-k"><span class="itile accent"><Icon name="merge" /></span>Pull requests, in order</div>
-        <h3>A stack merges from the bottom, with one press.</h3>
+        <h3>In merge order, merged on GitHub.</h3>
         <p class="t">
-          AgentFlow reads the project's PRs from GitHub and puts them in merge order. Every PR gets its Merge
-          button; a stack gets one <strong>Merge #a–#b</strong>. The command is shown before you press it.
+          AgentFlow reads the project's PRs from GitHub and lists them in the order to merge them, each ready
+          or saying why not. You merge on GitHub, from the top; the next release and its Push tag wait
+          beside the list.
         </p>
         <div class="fx-v">
           <div class="mini stk">
             <div class="stack-row"><span class="o">1</span><span class="n">#51</span><span class="ttl"><span>feat: album list</span><span class="sub">based on main</span></span><span class="chip ok">ready</span></div>
-            <div class="stack-row"><span class="o">2</span><span class="n">#52</span><span class="ttl"><span>feat: drag photos onto an album</span><span class="sub">based on #51, merges after it</span></span><span class="chip ok">ready</span></div>
-            <div class="stack-row"><span class="o">3</span><span class="n">#53</span><span class="ttl"><span>feat: album covers</span><span class="sub">based on #52</span></span><span class="chip info">draft</span></div>
+            <div class="stack-row"><span class="o">2</span><span class="n">#52</span><span class="ttl"><span>feat: drag photos onto an album</span><span class="sub">after #51</span></span><span class="chip ok">ready</span></div>
+            <div class="stack-row"><span class="o">3</span><span class="n">#53</span><span class="ttl"><span>feat: album covers</span><span class="sub">after #52</span></span><span class="chip info">draft</span></div>
             <div class="stack-foot">
-              <span class="btn sm glow">Merge #51–#52</span><span class="sub">stops at the first that fails</span>
-              <code class="cmd">{'gh pr merge 51 -R you/lumen --merge --delete-branch\ngh pr merge 52 -R you/lumen --merge --delete-branch'}</code>
+              <span class="btn sm secondary"><Icon name="out" />Merge on GitHub</span><span class="sub">the agent hears when it's merged</span>
             </div>
           </div>
         </div>
@@ -149,7 +149,7 @@ const cpu = [22, 30, 26, 41, 38, 35, 52, 48, 44, 61, 57, 50, 46, 58, 66, 71, 63,
             <div class="mini-h"><Icon name="search" class="sm" /><span class="mono sub" style="font-size: 12px">project:lumen -action:read</span></div>
             <ol class="tk mini-log" style="padding: 0 16px">
               <li><time>14:02:31</time><span class="lcat c-you"><Icon name="person" /><span>You</span></span><span class="what">Push tag v0.4.0-m3</span></li>
-              <li><time>14:02:24</time><span class="lcat c-you"><Icon name="person" /><span>You</span></span><span class="what">Merge #51–#52: 2 of 2 merged</span></li>
+              <li><time>14:02:24</time><span class="lcat c-system"><Icon name="gear" /><span>System</span></span><span class="what">#51 and #52 merged on GitHub</span></li>
               <li><time>14:02:11</time><span class="lcat c-system"><Icon name="gear" /><span>System</span></span><span class="what">#52 CI passing</span></li>
               <li><time>14:02:09</time><span class="lcat c-agents"><Icon name="robot" /><span>Agents</span></span><span class="what">ask_question Q-8</span></li>
             </ol>
@@ -158,11 +158,11 @@ const cpu = [22, 30, 26, 41, 38, 35, 52, 48, 44, 61, 57, 50, 46, 58, 66, 71, 63,
       </article>
 
       <article class="fx s4 rv">
-        <div class="fx-k"><span class="itile t-orange"><Icon name="chart" /></span>Usage and the machine</div>
-        <h3>What the tokens cost, and who uses the CPU.</h3>
+        <div class="fx-k"><span class="itile t-orange"><Icon name="chart" /></span>Usage and the machines</div>
+        <h3>What the tokens cost, and how the machines are doing.</h3>
         <p class="t">
           Tokens per agent, project and task at API prices, and the plan's 5-hour and weekly windows. The
-          Machine page puts every process under the agent that started it.
+          Machines page shows the server's load, memory and disks, and each build machine with its jobs.
         </p>
         <div class="fx-v">
           <div class="mini mini-b meters2">
@@ -192,8 +192,8 @@ const cpu = [22, 30, 26, 41, 38, 35, 52, 48, 44, 61, 57, 50, 46, 58, 66, 71, 63,
           <div class="fx-v" style="margin-top: 0">
             <div class="term">
               <div class="term-h"><i></i><i></i><i></i><span>~/lumen</span></div>
-              <pre><span class="c">$</span> flow remote --fetch target/release/lumen -- cargo build --release
-<span class="n">Job #339</span> on <span class="b">forge</span>  <span class="c">https://flow.example/machine/jobs/339</span>
+              <pre><span class="c">$</span> flow remote --name "Release build" --fetch target/release/lumen -- cargo build --release
+<span class="n">Job #339</span> on <span class="b">forge</span>  <span class="c">https://flow.example/machines/jobs/339</span>
 <span class="g">   Compiling</span> lumen v0.4.0
 <span class="g">    Finished</span> `release` profile [optimized] target(s) in 41.27s
 <span class="c">$</span> <span class="cur"></span></pre>

@@ -44,8 +44,8 @@ Still accepted so older configs load, and no longer used: `handbook_repo`, `git_
 
 ### GitHub tokens
 
-**Settings › GitHub** holds two tokens: one for your own repositories (Merge and Push tag, reading
-PRs, importing PRs) and one for other people's (sending contributions). They're kept encrypted in
+**Settings › GitHub** holds two tokens: one for your own repositories (Push tag, reading PRs and
+tags, importing PRs) and one for other people's (sending contributions). They're kept encrypted in
 the database with a key in its own file in the data folder, so a copy of the database alone doesn't
 reveal them. Without them, `gh` uses the login of the user it runs as.
 

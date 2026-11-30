@@ -81,7 +81,7 @@ script and the `flow` download are public.
   wait for approval in the browser, every time. A token on disk is never enough for them.
 - **Tokens** stand for a project's agent (changes its own project, reads the rest), the consultant
   (changes anything), a machine (reads) or a builder (builds). Only the owner's browser presses
-  Merge and Push tag. Settings lists the tokens and rotates them.
+  buttons such as Push tag. Settings lists the tokens and rotates them.
 
 ## Backups
 

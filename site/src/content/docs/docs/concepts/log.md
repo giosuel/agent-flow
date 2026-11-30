@@ -45,7 +45,7 @@ database.
 - **Usage**: token counts per day (per hour when a day is opened), one line per agent, a table per
   project, the costliest tasks, and the plan's 5-hour and weekly windows. Agents read the same with
   the `usage` tool or `flow usage`.
-- **Machine**: the server's load, memory and disks, CPU and memory per project over time (each
-  agent with everything it started), the ports projects claim, and the build servers.
+- **Machines**: the server's load, memory and disks, and every build machine; each build machine
+  has a page with its jobs, and each job a page with its output.
 - **Notifications**: the bell keeps every notification for 30 days, whether or not a device got it
   as a push.

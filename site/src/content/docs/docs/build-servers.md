@@ -84,5 +84,5 @@ systemctl set-property user-<uid>.slice CPUWeight=10 IOWeight=10
 
 `flow builder status [name]` follows a builder live in the terminal: its CPU (yours and the
 builds'), memory, GPU and disk, its jobs, and the output of the one you pick. `↑↓` picks a job, `⏎`
-follows it, `p` pauses the builds there, `q` quits. The web app's **Machine** page shows the same,
-with a page per job. `flow builder list` and `flow builder remove` do the rest.
+follows it, `p` pauses the builds there, `q` quits. The web app's **Machines** page shows the same,
+with a page per build machine and per job. `flow builder list` and `flow builder remove` do the rest.

@@ -643,7 +643,7 @@ async fn render_page(
                 (
                     "own",
                     "Your repositories",
-                    "merging, tags, reading PRs",
+                    "Push tag, reading PRs and tags",
                     show(token(GitHub::Own), login("github.login.own").await),
                 ),
                 (

@@ -10,9 +10,9 @@
 
 Each project has one agent. It records its milestones, steps, tasks, questions, decisions, pull
 requests, releases, test builds and notes in AgentFlow over MCP, instead of in Markdown files in the
-repository. The owner answers questions, presses Merge and Push tag, tries builds and sends
-contributions from a web app that also works as a home-screen app on the phone. Everything that
-happens is logged.
+repository. The owner answers questions, presses Push tag, tries builds and sends contributions
+from a web app that also works as a home-screen app on the phone, and merges PRs on GitHub.
+Everything that happens is logged.
 
 ## Features
 
@@ -21,16 +21,17 @@ happens is logged.
   that waited.
 - **The plan.** Milestones that end with a tag, steps that start and conclude as the work does,
   tasks with estimates, and time counted from the tasks' states.
-- **Pull requests in merge order.** PRs are read from GitHub every three minutes. Each gets a Merge
-  button; a stack merges from the bottom with one **Merge #a–#b**. A release's **Push tag** unlocks
-  once its PRs are merged and closes the milestone.
+- **Pull requests in merge order.** PRs are read from GitHub every three minutes and listed in the
+  order to merge them, with the next release and the repository's tags beside them. The owner
+  merges on GitHub. A release's **Push tag** unlocks once its PRs are merged and closes the
+  milestone.
 - **Test builds.** Agents publish with `flow publish`; the owner runs them on any machine with
   `flow run` and marks what to try Works, Problem or Skip.
 - **Contributions.** Agents draft PRs, issues and comments for other people's repositories; only the
   owner sends them, as themselves.
 - **The log.** One row for every MCP call, API call, page view and button press, kept for good.
-- **Usage and the machine.** Token use per agent, project and task at API prices, the plan's 5-hour
-  and weekly windows, and the server's CPU and memory per agent.
+- **Usage and the machines.** Token use per agent, project and task at API prices, the plan's
+  5-hour and weekly windows, the server's load, memory and disks, and each build machine's jobs.
 - **Build servers.** Machines that connect themselves and run agents' builds with `flow remote`.
 
 ## Install
@@ -125,8 +126,8 @@ a config:
 It also writes `.claude/settings.local.json`: hooks that run `flow hello` at every session start,
 `flow news` before each prompt and `flow sync` after each reply, the status line, and
 `AGENTFLOW_TOKEN_FILE` for the agent's `flow` commands. Both files stay out of git through
-`.git/info/exclude`. A project's token changes only its own project and reads all others; merges and
-tags are pressed only from the owner's signed-in browser.
+`.git/info/exclude`. A project's token changes only its own project and reads all others; buttons
+such as Push tag are pressed only from the owner's signed-in browser.
 
 ## Architecture
 
