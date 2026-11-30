@@ -20,11 +20,23 @@ pub struct Entry {
     pub size: u64,
 }
 
-/// A working tree at one moment: its files, and the commit it's on.
+/// A symbolic link of a working tree, which git tracks as the link itself: builds use them
+/// (`crates/x/README.md -> ../../README.md` for `include_str!`, a shared assets folder).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Link {
+    pub path: String,
+    pub target: String,
+}
+
+/// A working tree at one moment: its files and links, and the commit it's on.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Manifest {
     pub commit: String,
     pub files: Vec<Entry>,
+    /// Left out when there are none, so a manifest without links is as before; a builder from
+    /// before links ignores them (and leaves them out, as all builders did: T-184).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<Link>,
 }
 
 /// The largest blob taken (a build's working tree holds sources, not builds).
@@ -42,6 +54,33 @@ pub fn check_sha(sha: &str) -> anyhow::Result<()> {
 /// A path inside a working tree: relative, plain, without `..`.
 pub fn check_path(p: &str) -> anyhow::Result<()> {
     crate::builds::safe_relative(Path::new(p)).map(|_| ())
+}
+
+/// Where a link in a working tree points, as a path inside the tree: its target taken from the
+/// link's folder. A target that is absolute or climbs out of the tree is refused, so a link the
+/// builder makes never leads out of its work folder.
+pub fn link_inside(path: &str, target: &str) -> anyhow::Result<PathBuf> {
+    use std::path::Component;
+    check_path(path)?;
+    let mut at: Vec<&std::ffi::OsStr> = Path::new(path).parent().map(|p| p.iter().collect()).unwrap_or_default();
+    if target.is_empty() {
+        bail!("{path} is a link to nothing");
+    }
+    for c in Path::new(target).components() {
+        let inside = match c {
+            Component::Normal(n) => {
+                at.push(n);
+                true
+            }
+            Component::CurDir => true,
+            Component::ParentDir => at.pop().is_some(),
+            Component::RootDir | Component::Prefix(_) => false,
+        };
+        if !inside {
+            bail!("{path} -> {target} points out of the checkout");
+        }
+    }
+    Ok(at.into_iter().collect())
 }
 
 pub struct Store {
@@ -233,5 +272,17 @@ mod tests {
         pack_bytes(&[(sha_of(b"x"), b"y".to_vec())], &mut bad).unwrap();
         assert!(sb.unpack(bad.as_slice()).is_err());
         assert!(check_sha("../../etc/passwd").is_err());
+    }
+
+    #[test]
+    fn links_stay_inside_the_tree() {
+        assert_eq!(link_inside("sub/README.md", "../README.md").unwrap(), Path::new("README.md"));
+        assert_eq!(link_inside("a/b/assets", "../../shared/./assets").unwrap(), Path::new("shared/assets"));
+        assert_eq!(link_inside("sub/top", "..").unwrap(), Path::new(""));
+        for (path, target) in
+            [("README.md", "../x"), ("sub/x", "../../x"), ("x", "/etc/passwd"), ("../x", "y"), ("x", "")]
+        {
+            assert!(link_inside(path, target).is_err(), "{path} -> {target}");
+        }
     }
 }

@@ -365,9 +365,9 @@ fn fetch_blobs(me: &Builder, shas: &[String]) -> anyhow::Result<u64> {
     Ok(n)
 }
 
-/// Brings a work folder to a snapshot: writes only files whose content changed, deletes files the
-/// snapshot no longer has (only files an earlier snapshot put there; builds stay), and moves
-/// git's index to the commit, so `git describe` sees what the agent sees.
+/// Brings a work folder to a snapshot: writes only files whose content changed, makes its links,
+/// deletes files and links the snapshot no longer has (only those an earlier snapshot put there;
+/// builds stay), and moves git's index to the commit, so `git describe` sees what the agent sees.
 fn sync(
     me: &Builder,
     work: &str,
@@ -382,6 +382,17 @@ fn sync(
     for e in &m.files {
         crate::blobs::check_path(&e.path)?;
         crate::blobs::check_sha(&e.sha)?;
+    }
+    // A link leads somewhere inside the work folder, and nothing of the snapshot lies beyond one
+    // (git tracks nothing inside a linked folder), so no file is written through a link.
+    let linked: std::collections::HashSet<&Path> = m.links.iter().map(|l| Path::new(&l.path)).collect();
+    for l in &m.links {
+        crate::blobs::link_inside(&l.path, &l.target)?;
+    }
+    for p in m.files.iter().map(|e| &e.path).chain(m.links.iter().map(|l| &l.path)) {
+        if let Some(a) = Path::new(p).ancestors().skip(1).find(|a| linked.contains(a)) {
+            bail!("the snapshot has {p} inside the link {}", a.display());
+        }
     }
     let mut wanted: Vec<String> = m.files.iter().map(|e| e.sha.clone()).collect();
     if !bundle.is_empty() {
@@ -401,6 +412,21 @@ fn sync(
     let st = me.cfg.store();
     let mut changed = 0;
     let mut now = HashMap::new();
+    // Links are kept in the state as "-> target" (never a SHA-256). One an earlier snapshot made
+    // that this one doesn't have goes first, so nothing below is written through it.
+    let link_mark = |target: &str| format!("-> {target}");
+    for l in &m.links {
+        now.insert(l.path.clone(), link_mark(&l.target));
+    }
+    for (path, was) in &before {
+        let p = dir.join(path);
+        if was.starts_with("-> ")
+            && now.get(path) != Some(was)
+            && p.symlink_metadata().is_ok_and(|md| md.file_type().is_symlink())
+        {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
     for e in &m.files {
         let target = dir.join(&e.path);
         now.insert(e.path.clone(), e.sha.clone());
@@ -435,6 +461,24 @@ fn sync(
                 up = d.parent();
             }
         }
+    }
+    for l in &m.links {
+        let target = dir.join(&l.path);
+        if std::fs::read_link(&target).is_ok_and(|t| t == Path::new(&l.target)) {
+            continue;
+        }
+        if let Some(p) = target.parent() {
+            std::fs::create_dir_all(p)?;
+        }
+        match target.symlink_metadata() {
+            // A folder of the same name: only an empty one gives way (builds stay).
+            Ok(md) if md.is_dir() => std::fs::remove_dir(&target)
+                .with_context(|| format!("{} is a folder here, and a link in the snapshot", l.path))?,
+            Ok(_) => std::fs::remove_file(&target)?,
+            Err(_) => {}
+        }
+        std::os::unix::fs::symlink(&l.target, &target).with_context(|| format!("making the link {}", l.path))?;
+        changed += 1;
     }
     std::fs::write(&state_file, serde_json::to_vec(&now)?)?;
     // Git: new commits and tags from the bundle, then the index to the commit (files stay).
@@ -536,4 +580,62 @@ fn upload(me: &Builder, job: i64, from: &str, name: &str) -> anyhow::Result<()> 
         bail!("{}: the server didn't take it", res.status());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// T-184: the work folder gets the snapshot's links, and loses them with the snapshot.
+    #[test]
+    fn a_snapshot_brings_its_links() {
+        let home = tempfile::tempdir().unwrap();
+        let me = Builder {
+            cfg: Config {
+                url: "http://127.0.0.1:9".into(),
+                name: "test".into(),
+                token_file: String::new(),
+                home: Some(home.path().to_owned()),
+            },
+            token: String::new(),
+            out: Outbox::default(),
+            kills: Mutex::new(HashMap::new()),
+        };
+        // Everything is in the store already, so nothing is fetched.
+        let st = me.cfg.store();
+        let put = |data: &[u8]| {
+            let sha = crate::blobs::sha_of(data);
+            st.put(&sha, &mut &data[..]).unwrap();
+            sha
+        };
+        let readme = put(b"hi");
+        let entry =
+            |path: &str, sha: &str| crate::blobs::Entry { path: path.into(), sha: sha.into(), exec: false, size: 2 };
+        let link = |path: &str, target: &str| crate::blobs::Link { path: path.into(), target: target.into() };
+        let snapshot = |files: Vec<crate::blobs::Entry>, links: Vec<crate::blobs::Link>| {
+            put(&serde_json::to_vec(&Manifest { commit: String::new(), files, links }).unwrap())
+        };
+        let work = home.path().join("work");
+
+        let m = snapshot(vec![entry("README.md", &readme)], vec![link("crates/x/README.md", "../../README.md")]);
+        sync(&me, "work", &m, "", "", "").unwrap();
+        assert_eq!(std::fs::read_to_string(work.join("crates/x/README.md")).unwrap(), "hi");
+        assert!(work.join("crates/x/README.md").symlink_metadata().unwrap().file_type().is_symlink());
+
+        // The link becomes a file, then goes.
+        let m = snapshot(vec![entry("README.md", &readme), entry("crates/x/README.md", &readme)], vec![]);
+        sync(&me, "work", &m, "", "", "").unwrap();
+        assert!(work.join("crates/x/README.md").symlink_metadata().unwrap().file_type().is_file());
+        let m = snapshot(vec![entry("README.md", &readme)], vec![link("assets", "crates")]);
+        sync(&me, "work", &m, "", "", "").unwrap();
+        assert!(!work.join("crates/x/README.md").exists());
+        assert_eq!(std::fs::read_link(work.join("assets")).unwrap(), Path::new("crates"));
+
+        // Nothing leads out of the work folder, or is written through a link.
+        let m = snapshot(vec![], vec![link("out", "../../etc")]);
+        assert!(sync(&me, "work", &m, "", "", "").is_err());
+        let m = snapshot(vec![entry("assets/x", &readme)], vec![link("assets", "crates")]);
+        assert!(sync(&me, "work", &m, "", "", "").is_err());
+        assert!(!work.join("crates/x").exists());
+    }
 }
