@@ -294,16 +294,11 @@ async fn make_link(
     state: &AppState,
     kind: &'static str,
     person: Option<i64>,
-    made_by: i64,
+    by: &Actor,
     minutes: i64,
 ) -> anyhow::Result<(String, i64, i64)> {
-    let (secret, id) = state
-        .db
-        .call(move |c| {
-            let s = auth::create_login_link(c, kind, person, Some(made_by), minutes)?;
-            Ok((s, c.last_insert_rowid()))
-        })
-        .await?;
+    let by = by.clone();
+    let (secret, id) = state.db.call(move |c| auth::create_login_link_as(c, kind, person, &by, minutes)).await?;
     let url = format!("{}/{kind}/{secret}", state.config.public_url.trim_end_matches('/'));
     Ok((url, id, now_ms() + minutes * 60_000))
 }
@@ -327,7 +322,7 @@ async fn device_link(
 ) -> AppResult<Response> {
     actor.require_owner()?;
     let me = actor.person().unwrap_or(0);
-    let link = make_link(&state, auth::purpose::DEVICE, Some(me), me, auth::LINK_MINUTES).await?;
+    let link = make_link(&state, auth::purpose::DEVICE, Some(me), &actor, auth::LINK_MINUTES).await?;
     log(&state, &actor, &ip, Action::Write, "a link for another device made".into()).await;
     render_page(&state, &actor, None, None, Some("passkeys"), Some(made("device", me, link))).await
 }
@@ -339,8 +334,7 @@ async fn invite(
     Extension(ip): Extension<ClientIp>,
 ) -> AppResult<Response> {
     actor.require_admin()?;
-    let me = actor.person().unwrap_or(0);
-    let link = make_link(&state, auth::purpose::INVITE, None, me, auth::INVITE_MINUTES).await?;
+    let link = make_link(&state, auth::purpose::INVITE, None, &actor, auth::INVITE_MINUTES).await?;
     log(&state, &actor, &ip, Action::Write, "an invite made".into()).await;
     render_page(&state, &actor, None, None, Some("people"), Some(made("invite", 0, link))).await
 }
@@ -353,9 +347,8 @@ async fn person_link(
     Path(id): Path<i64>,
 ) -> AppResult<Response> {
     actor.require_admin()?;
-    let me = actor.person().unwrap_or(0);
     let person = state.db.call(move |c| crate::people::get(c, id)).await?.ok_or(AppError::NotFound)?;
-    let link = make_link(&state, auth::purpose::DEVICE, Some(person.id), me, auth::LINK_MINUTES).await?;
+    let link = make_link(&state, auth::purpose::DEVICE, Some(person.id), &actor, auth::LINK_MINUTES).await?;
     log(&state, &actor, &ip, Action::Write, format!("a sign-in link made for {}", person.name())).await;
     render_page(&state, &actor, None, None, Some("people"), Some(made("person", person.id, link))).await
 }
@@ -977,11 +970,11 @@ async fn token_rotate(
 ) -> AppResult<Redirect> {
     actor.require_owner()?;
     let dir = state.config.token_dir();
-    let by = actor.person();
+    let by = actor.clone();
     // Refused for tokens that live on other machines: say why instead of a server error.
     let (new_id, path) = state
         .db
-        .call(move |c| tokens::rotate(c, id, &dir, by))
+        .call(move |c| tokens::rotate(c, id, &dir, &by))
         .await
         .map_err(|e| AppError::BadRequest(format!("{e:#}")))?;
     log(&state, &actor, &ip, Action::Write, format!("token {id} rotated to {new_id}, written to {}", path.display()))

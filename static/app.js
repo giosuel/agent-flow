@@ -110,7 +110,19 @@ window.afDlg = (() => {
   // page" in Settings, a filter beside a typed answer. Links a script shows in place (dialogs,
   // records, the phone's tabs) took the click before it gets here; the browser's own question is
   // left for a reload, Back to another page or closing the tab.
+  // `leaving`: the owner said "Drop it" and the page is on its way, so the browser's own question
+  // doesn't follow. It lasts until the browser's beforeunload has seen it, not just the click:
+  // Chromium fires that inside the click, Firefox only in a later task, and asked again when the
+  // flag was gone by then. Used up there, a leave that then doesn't happen (Stop, an answer with
+  // no page) leaves the input guarded again; the timer ends one that never reached beforeunload.
   let leaving = false;
+  let held = 0;
+  const away = (go) => {
+    leaving = true;
+    clearTimeout(held);
+    held = setTimeout(() => { leaving = false; }, 3000);
+    go();
+  };
   window.addEventListener("click", (e) => {
     const a = e.target.closest && e.target.closest("a[href]");
     if (!a || leaving || e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
@@ -121,15 +133,15 @@ window.afDlg = (() => {
     if (ok === true) return;
     e.preventDefault();
     // "Drop it": the same click again, which the browser follows without its own question.
-    ok.then((yes) => {
-      if (!yes) return;
-      leaving = true;
-      a.click();
-      leaving = false;
-    });
+    ok.then((yes) => { if (yes) away(() => a.click()); });
   });
   window.addEventListener("beforeunload", (e) => {
-    if (!leaving && changed(document.body)) { e.preventDefault(); e.returnValue = ""; }
+    if (leaving) {
+      leaving = false;
+      clearTimeout(held);
+      return;
+    }
+    if (changed(document.body)) { e.preventDefault(); e.returnValue = ""; }
   });
   // A form posted as a page (no script took it) is on its way: leaving for its answer doesn't ask.
   window.addEventListener("submit", (e) => {
@@ -234,8 +246,9 @@ window.afDlg = (() => {
     if (!pop) d.el.querySelector(".dlg-x").focus({ preventScroll: true });
     return d;
   };
-  // changed: would leaving ask (Back in a record, T-192); ask: leave for any part of the page.
-  return { open, top, leave: async (d) => leave(d), ask: async (root) => ask(root), changed, closePop: () => { const d = top(); if (d && d.pop) d.close(); } };
+  // changed: would leaving ask (Back in a record, T-192); ask: leave for any part of the page;
+  // away(go): leave the page by go() after the owner said "Drop it", without the browser asking.
+  return { open, top, leave: async (d) => leave(d), ask: async (root) => ask(root), changed, away, closePop: () => { const d = top(); if (d && d.pop) d.close(); } };
 })();
 
 // Confirms and messages in that dialog, never the browser's (the owner, 2026-11-17: "remove all
@@ -701,7 +714,9 @@ document.addEventListener("af:content", (e) => foldRail(e.detail));
     if (!a || !phone.matches || e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
     e.preventDefault();
     // The tab's content goes: an answer typed in it and not sent is asked about first (07-1).
-    if (!(await window.afDlg.ask(document.getElementById("main") || document.body))) return;
+    const here = document.getElementById("main") || document.body;
+    const dropped = window.afDlg.changed(here);
+    if (!(await window.afDlg.ask(here))) return;
     const url = a.href;
     const bar = a.parentElement;
     for (const t of bar.querySelectorAll("a")) {
@@ -730,7 +745,11 @@ document.addEventListener("af:content", (e) => foldRail(e.detail));
       document.dispatchEvent(new CustomEvent("af:content", { detail: main }));
       document.dispatchEvent(new CustomEvent("af:charts"));
     } catch (err) {
-      if (err.name !== "AbortError") location.replace(url);
+      // Loaded as a page: what the owner said to drop isn't asked about again by the browser.
+      if (err.name !== "AbortError") {
+        if (dropped) window.afDlg.away(() => location.replace(url));
+        else location.replace(url);
+      }
     }
   });
 })();
@@ -749,6 +768,7 @@ document.addEventListener("change", (e) => {
 (() => {
   let panel = null;
   let away = null;
+  const TABBABLE = "a[href], button:not([disabled]), input:not([disabled]):not([type=hidden]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex='-1'])";
   // One panel at a time: a second click while the first is loading waits for it (04-12).
   let loading = false;
   const open = async (bell, keyboard) => {
@@ -783,12 +803,26 @@ document.addEventListener("change", (e) => {
     fetch("/notifications/read" + q, { method: "POST", credentials: "same-origin", headers: { Accept: "application/json" } }).catch(() => {});
     // Opened from the keyboard, focus goes into it (it sits at the end of the page, 27 Tabs away
     // otherwise), and it closes once the focus is somewhere else on the page (09-11).
+    const box = panel;
     if (keyboard) {
-      const box = panel;
       (box.body.querySelector("a[href], button") || box.el.querySelector(".dlg-x")).focus({ preventScroll: true });
       away = (e) => { if (!box.el.contains(e.target) && !bell.contains(e.target)) box.close(); };
       document.addEventListener("focusin", away);
     }
+    // Its place in the page is the end of <body>, not beside the bell: Tab past its last item goes
+    // on to what follows the bell (the gear), Shift+Tab before its first back to the bell, and it
+    // closes. The browser's own order took the focus to the page's last link and scrolled there.
+    box.el.addEventListener("keydown", (e) => {
+      if (e.key !== "Tab" || e.altKey || e.ctrlKey || e.metaKey) return;
+      const shown = (x) => x.getClientRects().length > 0;
+      const f = [...box.el.querySelectorAll(TABBABLE)].filter(shown);
+      if (document.activeElement !== (e.shiftKey ? f[0] : f[f.length - 1])) return;
+      e.preventDefault();
+      const page = [...document.querySelectorAll(TABBABLE)].filter((x) => shown(x) && !box.el.contains(x));
+      const to = e.shiftKey ? bell : page[page.indexOf(bell) + 1] || bell;
+      box.close();
+      to.focus();
+    });
   };
   // A direct link to /notifications: the server sent the dashboard; the panel opens over it.
   const o = document.body.dataset;
@@ -839,11 +873,15 @@ document.addEventListener("change", (e) => {
       const shell = doc.querySelector(".set-shell");
       if (shell) {
         if (d === box) show(shell);
-        // Who you are in the bar follows a saved Profile: icon, name and email (06-8).
+        // Who you are in the bar follows a saved Profile: icon, name and email (06-8). In place:
+        // the icon opened Settings from the "you" menu, and focus goes back to it when Settings
+        // closes (07-3); a new element there would leave it on the page's <body>.
         if (post) {
           for (const sel of ["header .me-btn", "header .me-who"]) {
             const was = document.querySelector(sel), now = doc.querySelector(sel);
-            if (was && now && was.outerHTML !== now.outerHTML) was.replaceWith(document.importNode(now, true));
+            if (!was || !now || was.outerHTML === now.outerHTML) continue;
+            for (const at of now.getAttributeNames()) was.setAttribute(at, now.getAttribute(at));
+            was.replaceChildren(...Array.from(now.childNodes, (n) => document.importNode(n, true)));
           }
         }
         return true;
@@ -941,6 +979,18 @@ document.addEventListener("change", (e) => {
     }
     const doc = new DOMParser().parseFromString(html, "text/html");
     const content = doc.querySelector("[data-dlg-content]");
+    // The dialog it was sent from was closed meanwhile (Esc doesn't ask once it's sent, T-193): its
+    // answer opens nothing again and never takes the place of another dialog's content, with what
+    // was typed there. Saved, that's all; refused, it says so, since the dialog is gone.
+    if (post && box && d !== box) {
+      const back = content && content.querySelector("form[data-unsaved]");
+      if (res.ok && !back) return true;
+      const why = back && content.querySelector(".notice:not(.ok) span");
+      if (why) window.afDialog({ title: "Couldn't save", text: why.textContent.trim() });
+      else if (back) window.afDialog({ title: "Couldn't save", text: "It was changed meanwhile. Nothing was saved." });
+      else window.afRefused(html, res.status, false);
+      return false;
+    }
     if (!content) {
       if (post && !res.ok) { window.afRefused(html, res.status, !box || d === box); return false; }
       if (post) saved(d);
@@ -1307,6 +1357,9 @@ document.addEventListener("click", (e) => {
 
 // The desktop bar (the owner, 2026-11-19, D-232). Its menus close like every menu (above). The
 // project's tabs that don't fit fold into More, from the last one; the current tab folded marks More.
+// All of them when even the first doesn't fit: one left half shown was cut mid-word, and while the
+// tabs still shrank the project's name gave a little too (flex-shrink is a ratio, not an order), so
+// it ended in "…" beside them (06-9). Folded away, they take no room, and only then does the name.
 (() => {
   const fold = () => {
     const bar = document.querySelector(".btabs");
@@ -1323,7 +1376,7 @@ document.addEventListener("click", (e) => {
     }
     more.hidden = false;
     let n = tabs.length;
-    while (n > 1 && bar.scrollWidth > bar.clientWidth) tabs[--n].hidden = true;
+    while (n > 0 && bar.scrollWidth > bar.clientWidth) tabs[--n].hidden = true;
     items.forEach((i, k) => (i.hidden = k < n));
     more.classList.toggle("on", tabs.slice(n).some((t) => t.classList.contains("on")));
   };

@@ -119,26 +119,69 @@ fn without_heading(text: &str) -> &str {
 
 /// The file's sections; ids that name their project (agentflow/D-294) link to the record (D-271).
 fn section_views(f: &handbook::File, mentions: &markdown::Mentions) -> Vec<SectionView> {
-    let mut seen = std::collections::HashMap::<String, usize>::new();
+    let mut seen = Seen::new();
     f.sections
         .iter()
         .enumerate()
-        .map(|(i, s)| SectionView {
-            index: i,
-            title: s.title.clone(),
-            anchor: if s.level < 2 {
-                String::new()
-            } else {
-                // A second heading with the same title gets "-1", as on GitHub.
-                let a = anchor(&s.title);
-                let n = seen.entry(a.clone()).or_default();
-                *n += 1;
-                if *n == 1 { a } else { format!("{a}-{}", *n - 1) }
-            },
-            intro: s.level < 2,
-            html: local_links(&mentions.html(if s.level < 2 { &s.text } else { without_heading(&s.text) })),
+        .map(|(i, s)| {
+            // In the page's order, so the numbers of repeated titles come out as on GitHub: the
+            // section's own heading, then the smaller ones inside it.
+            let anchor = if s.level < 2 { String::new() } else { unique(&mut seen, anchor(&s.title)) };
+            let html = mentions.html(if s.level < 2 { &s.text } else { without_heading(&s.text) });
+            SectionView {
+                index: i,
+                title: s.title.clone(),
+                anchor,
+                intro: s.level < 2,
+                html: local_links(&heading_ids(&html, &mut seen)),
+            }
         })
         .collect()
+}
+
+/// How often each anchor was given out on this page.
+type Seen = std::collections::HashMap<String, usize>;
+
+/// A second heading with the same title gets "-1", as on GitHub.
+fn unique(seen: &mut Seen, anchor: String) -> String {
+    let n = seen.entry(anchor.clone()).or_default();
+    *n += 1;
+    if *n == 1 { anchor } else { format!("{anchor}-{}", *n - 1) }
+}
+
+/// Gives the headings inside a section's HTML (`###` and smaller) GitHub's anchors too: the
+/// handbook links to them like to any section ("#contributions-sent-before-agentflow").
+fn heading_ids(html: &str, seen: &mut Seen) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
+    // The renderer writes headings as a bare "<h3>"; one written in the text is escaped.
+    while let Some(i) = ["<h3>", "<h4>", "<h5>", "<h6>"].iter().filter_map(|t| rest.find(t)).min() {
+        let tag = &rest[i + 1..i + 3];
+        let body = &rest[i + 4..];
+        let Some(len) = body.find(&format!("</{tag}>")) else { break };
+        // The heading's text: without its tags (code, links) and escaped characters, none of
+        // which an anchor keeps.
+        let mut text = String::new();
+        let mut in_tag = false;
+        for c in body[..len].chars() {
+            match c {
+                '<' => in_tag = true,
+                '>' => in_tag = false,
+                c if !in_tag => text.push(c),
+                _ => {}
+            }
+        }
+        for entity in ["&amp;", "&lt;", "&gt;", "&quot;", "&#39;"] {
+            text = text.replace(entity, "");
+        }
+        let id = unique(seen, anchor(&text));
+        out.push_str(&rest[..i]);
+        // Only letters, digits, "-" and "_": nothing to escape.
+        out.push_str(&format!("<{tag} id=\"{id}\">"));
+        rest = body;
+    }
+    out.push_str(rest);
+    out
 }
 
 /// GitHub's anchor for a heading ("How they like work done" → "how-they-like-work-done"): the
@@ -336,10 +379,22 @@ enum Saved {
     Done(i64, String, String),
     Same,
     Conflicts(handbook::File, crate::projectdoc::Merged),
-    /// Not saved (too big, or the save failed): the file as it is, the text that was to be saved,
-    /// and why.
+    /// Not saved (too big): the file as it is, the text that was to be saved, and why.
     Refused(handbook::File, String, String),
 }
+
+/// A save that failed partway: an error, so `db.write` rolls back what it had written (a revision
+/// without its file), carrying the file as it is and the text that was to be saved, for the editor.
+#[derive(Debug)]
+struct NotSaved(handbook::File, String);
+
+impl std::fmt::Display for NotSaved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} wasn't saved", self.0.name)
+    }
+}
+
+impl std::error::Error for NotSaved {}
 
 /// Saves the whole file. Over a newer revision (the consultant's), it merges by section like the
 /// project document: the owner's edits stay, the other sections take the newer text; where both
@@ -390,7 +445,7 @@ async fn save(
                 Err(handbook::SaveError::Unchanged) => Ok(Saved::Same),
                 Err(e) => {
                     tracing::warn!("saving {}: {e:#}", form.f);
-                    Ok(Saved::Refused(cur, text, "That didn't work; nothing was saved. See the log.".to_owned()))
+                    Err(NotSaved(cur, text).into())
                 }
             }
         })
@@ -412,10 +467,16 @@ async fn save(
         Ok(Saved::Conflicts(cur, m)) => editor_again(&state, &actor, cur, m.text, m.conflicts, None).await,
         // The page was posted, so a redirect would lose the text (NEW-1): the editor again, with it.
         Ok(Saved::Refused(cur, text, why)) => editor_again(&state, &actor, cur, text, Vec::new(), Some(why)).await,
-        Err(e) => {
-            tracing::warn!("saving {f}: {e:#}");
-            Ok(Redirect::to(&format!("/handbook?f={}&error=failed", enc(&f))).into_response())
-        }
+        Err(e) => match e.downcast::<NotSaved>() {
+            Ok(NotSaved(cur, text)) => {
+                let why = "That didn't work; nothing was saved. See the log.".to_owned();
+                editor_again(&state, &actor, cur, text, Vec::new(), Some(why)).await
+            }
+            Err(e) => {
+                tracing::warn!("saving {f}: {e:#}");
+                Ok(Redirect::to(&format!("/handbook?f={}&error=failed", enc(&f))).into_response())
+            }
+        },
     }
 }
 
@@ -562,5 +623,29 @@ mod tests {
         let mentions = db.call_blocking(|c| crate::markdown::Mentions::load(c, None, &[])).unwrap();
         let anchors: Vec<String> = super::section_views(&f, &mentions).into_iter().map(|s| s.anchor).collect();
         assert_eq!(anchors, ["", "notes", "notes-1"]);
+    }
+
+    /// Review of #189, item 1: a link to a `###` (CONSULTANT.md has one) finds its heading.
+    #[test]
+    fn headings_inside_a_section_get_anchors_too() {
+        let text = "# C\n\n## External\n\na\n\n### Contributions sent before AgentFlow\n\nb\n\n\
+                    ### `flow` & [a link](OWNER.md)\n\nc\n\n## Notes\n\n#### Notes\n\nd\n";
+        let f = crate::handbook::File {
+            name: "CONSULTANT.md".into(),
+            text: String::new(),
+            sections: crate::handbook::split(text),
+            rev: 1,
+            updated_at: 0,
+            author: String::new(),
+        };
+        let db = crate::db::Db::open_memory();
+        let mentions = db.call_blocking(|c| crate::markdown::Mentions::load(c, None, &[])).unwrap();
+        let views = super::section_views(&f, &mentions);
+        let html = &views[1].html;
+        assert!(html.contains(r#"<h3 id="contributions-sent-before-agentflow">Contributions sent"#), "{html}");
+        assert!(html.contains(r#"<h3 id="flow--a-link">"#), "{html}");
+        // Counted with the sections' own anchors.
+        assert_eq!(views[2].anchor, "notes");
+        assert!(views[2].html.contains(r#"<h4 id="notes-1">Notes</h4>"#), "{}", views[2].html);
     }
 }

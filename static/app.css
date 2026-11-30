@@ -1449,7 +1449,7 @@ ol.lrows { padding: 0; margin: 0; list-style: none; gap: 0; }
   .top-in > * { align-self: center; }
   .top .brand span { display: none; }
   /* Before the bar would stick out of the window, a long project name gives way (its end as "…"),
-     once the project's tabs have given theirs: .btabs shrinks first (06-9). */
+     once the project's tabs have given theirs: they all fold into More first (app.js, 06-9). */
   .pswitch { display: block; position: relative; flex: 0 1 auto; min-width: 0; }
   .pswitch-btn { list-style: none; display: inline-flex; align-items: center; gap: 8px; height: 40px; max-width: min(280px, 100%); box-sizing: border-box; padding: 0 10px 0 12px; border-radius: var(--r-md); color: var(--ink); font-weight: 600; font-size: var(--fs-body); white-space: nowrap; cursor: pointer; }
   .pswitch-btn::-webkit-details-marker, .btabs-more > summary::-webkit-details-marker { display: none; }

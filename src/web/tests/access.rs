@@ -813,10 +813,12 @@ const ROUTES: &[(&str, &str, Rule, Rule, Rule)] = &[
     ("POST", "/api/remote/blobs/missing", No, No, Any),
     ("POST", "/api/remote/blobs", No, No, Any),
     ("GET", "/api/remote/base", No, No, Any),
-    ("GET", "/api/remote/jobs/{id}/results/{name}", No, No, Any),
+    // The job is one of "mine" (made in the test): its output, its results and stopping it are
+    // its own project's.
+    ("GET", "/api/remote/jobs/{id}/results/{name}", No, No, No),
     ("POST", "/api/remote/jobs", No, No, Any),
-    ("GET", "/api/remote/jobs/{id}/output", No, No, Any),
-    ("POST", "/api/remote/jobs/{id}/cancel", No, No, Any),
+    ("GET", "/api/remote/jobs/{id}/output", No, No, No),
+    ("POST", "/api/remote/jobs/{id}/cancel", No, No, No),
     ("GET", "/api/builds", No, No, Any),
     ("POST", "/api/builds", No, No, Any),
     // Naming another project in a write is refused.
@@ -826,6 +828,8 @@ const ROUTES: &[(&str, &str, Rule, Rule, Rule)] = &[
     ("GET", "/api/builds/{product}/{number}/archive", No, No, Any),
     ("POST", "/api/notes", No, No, Any),
     ("POST", "/api/screenshots", No, No, Any),
+    // A screenshot for another project, as a build above.
+    ("POST", "/api/screenshots?project=mine&name=x&category=bug", No, No, No),
     ("POST", "/api/contributions", No, No, Any),
     ("GET", "/api/contributions/{slug}/{id}", No, No, Any),
     ("GET", "/api/handbook", No, No, Any),
@@ -969,8 +973,11 @@ fn route_input(method: &str, route: &str) -> (&'static str, &'static str) {
 /// the extractor stands in for a refusal. The handler's own check is `settings::not_owner`.
 const BODY_UNMADE: &[&str] = &["/settings/passkeys/finish"];
 
-/// The route with the project "mine" and dummy ids in its placeholders.
-fn route_path(route: &str) -> String {
+/// The route with the project "mine" and dummy ids in its placeholders; a build job's routes get
+/// `job`, a job of "mine" that exists (on an id nobody has, every caller gets the same 404 and
+/// the row says nothing).
+fn route_path(route: &str, job: i64) -> String {
+    let route = &route.replace("/api/remote/jobs/{id}", &format!("/api/remote/jobs/{job}"));
     let record = if route.ends_with("/file") {
         "N-999"
     } else if route.ends_with("/image") || route.ends_with("/mockup-state") {
@@ -994,9 +1001,9 @@ fn route_path(route: &str) -> String {
         .replace("{ms}", "m999")
 }
 
-/// Every `.route("…")` in src/web, read from the source. (The one-time links' routes are built
-/// with format!, so their rows are written by hand.)
-fn routes_in_source() -> Vec<String> {
+/// Every `.route("…", …)` in src/web with each of its methods, read from the source: ("GET",
+/// "/x"). (The one-time links' routes are built with format!, so their rows are written by hand.)
+fn routes_in_source() -> Vec<(String, String)> {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/web");
     let mut found = Vec::new();
     for entry in std::fs::read_dir(dir).unwrap() {
@@ -1006,14 +1013,51 @@ fn routes_in_source() -> Vec<String> {
         }
         let src = std::fs::read_to_string(&path).unwrap();
         for part in src.split(".route(").skip(1) {
-            if let Some(rest) = part.trim_start().strip_prefix('"')
-                && let Some(end) = rest.find('"')
-            {
-                found.push(rest[..end].to_owned());
-            }
+            let Some(rest) = part.trim_start().strip_prefix('"') else { continue };
+            let Some(end) = rest.find('"') else { continue };
+            let methods = route_methods(&rest[end + 1..]);
+            assert!(!methods.is_empty(), "{}: no method read for the route {}", path.display(), &rest[..end]);
+            found.extend(methods.into_iter().map(|m| (m, rest[..end].to_owned())));
         }
     }
     found
+}
+
+/// The methods a `.route(` call names after its path: `get(a).post(b)` → GET, POST. `rest` goes
+/// on past the call, so it's read up to the call's closing bracket.
+fn route_methods(rest: &str) -> Vec<String> {
+    let mut depth = 1;
+    let mut end = rest.len();
+    for (i, c) in rest.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 {
+            end = i;
+            break;
+        }
+    }
+    let call = &rest[..end];
+    let mut methods = Vec::new();
+    for m in ["get", "post", "put", "patch", "delete"] {
+        let named = call.match_indices(&format!("{m}(")).any(|(i, _)| {
+            // The routing function itself, not a handler whose name ends in it.
+            !call[..i].chars().next_back().is_some_and(|c| c.is_alphanumeric() || c == '_')
+        });
+        if named {
+            methods.push(m.to_uppercase());
+        }
+    }
+    methods
+}
+
+#[test]
+fn a_routes_methods_are_read_from_the_source() {
+    assert_eq!(route_methods(r#", get(page).post(save))"#), ["GET", "POST"]);
+    assert_eq!(route_methods(", axum::routing::delete(budget(1)))\n.route(\"/x\", get(y))"), ["DELETE"]);
+    assert_eq!(route_methods(",\n // A bundle.\n post(draft).layer(Limit::max(4 / 3)),\n)"), ["POST"]);
 }
 
 #[tokio::test]
@@ -1022,15 +1066,37 @@ async fn every_route_refuses_who_it_should() {
     s.token(TokenKind::Project, Some("mine")).await;
     s.token(TokenKind::Project, Some("other")).await;
 
-    let listed: std::collections::BTreeSet<&str> = ROUTES.iter().map(|r| r.1.split('?').next().unwrap()).collect();
-    let missing: Vec<String> = routes_in_source().into_iter().filter(|r| !listed.contains(r.as_str())).collect();
+    // By method and path: a new method on a path that has a row needs one of its own (review of
+    // #194, item 4).
+    let listed: std::collections::BTreeSet<(&str, &str)> =
+        ROUTES.iter().map(|r| (r.0, r.1.split('?').next().unwrap())).collect();
+    let missing: Vec<String> = routes_in_source()
+        .into_iter()
+        .filter(|(m, r)| !listed.contains(&(m.as_str(), r.as_str())))
+        .map(|(m, r)| format!("{m} {r}"))
+        .collect();
     assert!(missing.is_empty(), "routes without a row in ROUTES: {missing:?}");
+
+    // A job of "mine", for the rows of a job's routes (review of #194, item 3).
+    let job =
+        s.db.call(|c| {
+            let mine = crate::projects::require(c, "mine")?;
+            c.execute(
+                "INSERT INTO remote_jobs (server, project_id, actor, dir, subdir, command, fetch, gpu, state, reason,
+                                          created_at, manifest, bundle, setup, name, finished_at)
+                 VALUES ('hq', ?1, 'mine', '/x', '', '[\"true\"]', '[]', 0, 'done', '', 1, '', '', 0, 'Matrix', 2)",
+                [mine.id],
+            )?;
+            Ok(c.last_insert_rowid())
+        })
+        .await
+        .unwrap();
 
     let mut wrong = Vec::new();
     let mut seen = String::new();
     for &(method, route, anon, builder, other) in ROUTES {
         let (query, body) = route_input(method, route);
-        let path = format!("{}{query}", route_path(route));
+        let path = format!("{}{query}", route_path(route, job));
         let mut line = format!("{method:6} {route:42}");
         // A fresh token each time: some routes revoke the one they're called with.
         let creds = [
@@ -1105,6 +1171,18 @@ async fn every_route_refuses_who_it_should() {
     }
     println!("method route: nobody, builder, other project, own project, device, admin token\n{seen}");
     assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// Review of #195, item 1: the build scheduler is listed from the moment it's started, before
+/// its start-up has run: a panic or a hang there shows too.
+#[tokio::test]
+async fn the_build_scheduler_is_listed_before_its_start_up() {
+    let s = TestServer::start().await;
+    crate::remote::spawn(s.state.clone());
+    // No await in between: nothing of the start-up has run yet.
+    let loops = s.state.loops.status(crate::util::now_ms());
+    let scheduler = loops.iter().find(|l| l.name == "build scheduler").expect("the build scheduler is listed");
+    assert_eq!((scheduler.every_s, scheduler.stopped, scheduler.last_round), (Some(3), false, None));
 }
 
 /// `/api/status` says how the background loops are (A-15): when each last finished a round, and

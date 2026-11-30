@@ -83,6 +83,9 @@ pub struct AppState {
     two_places: Arc<std::sync::Mutex<std::collections::HashMap<i64, i64>>>,
     /// The background loops' health, for `/api/status`.
     pub loops: crate::background::Loops,
+    /// Per project (its slug), the repository's PRs the poller's last round couldn't follow
+    /// (T-157), for the Pull requests tab.
+    pub unfollowed: Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<String>>>>,
 }
 
 impl AppState {
@@ -103,6 +106,7 @@ impl AppState {
             uploads: Arc::default(),
             two_places: Arc::default(),
             loops: crate::background::Loops::default(),
+            unfollowed: Arc::default(),
         }
     }
 
@@ -775,8 +779,14 @@ async fn log_requests(State(state): State<AppState>, req: Request, next: Next) -
     let method = req.method().clone();
     let actor = req.extensions().get::<Actor>().cloned().unwrap_or(Actor::Anonymous);
     // A page asking for itself again to swap in its live parts (machine.js, every 5 seconds while
-    // a Machines page is open): a person's own refreshes aren't worth a row each (A-12).
-    if is_safe(&method) && matches!(actor, Actor::Owner { .. }) && req.headers().contains_key("x-agentflow-refresh") {
+    // a Machines page is open): a person's own refreshes aren't worth a row each (A-12). Only
+    // those pages: the header on any other request doesn't keep it out of the Log.
+    let machines = path == "/machines" || path.starts_with("/machines/");
+    if machines
+        && is_safe(&method)
+        && matches!(actor, Actor::Owner { .. })
+        && req.headers().contains_key("x-agentflow-refresh")
+    {
         return next.run(req).await;
     }
     let ip = req.extensions().get::<ClientIp>().map(|c| c.0.clone());

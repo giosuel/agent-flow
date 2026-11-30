@@ -213,15 +213,19 @@ async fn link(
 async fn announce(state: &AppState, what: &str) {
     let e = Entry::new(&Actor::System("admin-socket"), Via::Cli, Action::Write, format!("{what}, as root"));
     activity::write(&state.db, e).await;
-    state.push.spawn(
-        push::Kind::Urgent,
-        Notification {
-            title: what.to_owned(),
-            body: "As root. If it wasn't you, check who has root on the server.".into(),
-            url: "/settings".into(),
-            tag: Some("admin-link".into()),
-        },
-    );
+    let n = Notification {
+        title: what.to_owned(),
+        body: "As root. If it wasn't you, check who has root on the server.".into(),
+        url: "/settings".into(),
+        tag: Some("admin-link".into()),
+    };
+    // The tests wait for it: their in-memory database shares its cache, where the push's reads
+    // and the next request's write fail at once ("table is locked") when they meet, instead of
+    // waiting. A link used right after it was made was refused that way, once in many runs.
+    #[cfg(test)]
+    let _ = state.push.send(push::Kind::Urgent, &n).await;
+    #[cfg(not(test))]
+    state.push.spawn(push::Kind::Urgent, n);
 }
 
 /// On a server nobody is set up on yet, the way in: a setup link in the log.

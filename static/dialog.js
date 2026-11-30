@@ -90,9 +90,13 @@
     if (where) title.replaceChildren(document.importNode(where, true));
     else title.textContent = (doc.querySelector(".crumb-where") || {}).textContent || "";
     const nav = box.tools.querySelector(".rdlg-nav");
+    const had = document.activeElement;
     nav.hidden = list.length < 2;
     nav.querySelector("[data-step='-1']").disabled = at <= 0;
     nav.querySelector("[data-step='1']").disabled = at < 0 || at >= list.length - 1;
+    // ‹ or › that turns off under the focus (the first or last record) hands it to the other one,
+    // as the pagers do (afPagerFocus), or it would drop to <body> (07-2).
+    if (nav.contains(had) && had.disabled) nav.querySelector("button:not([disabled])")?.focus();
     // An answer sent from here goes back to the page under the dialog when it's the record's
     // project's (its tab), as the form's own `next` does for the project's page (09-9). Over
     // the Dashboard it goes back there, to its "Sent to…" notice and the next question.

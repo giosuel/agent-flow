@@ -383,21 +383,22 @@ pub fn poll(c: &Connection, secret: &str) -> anyhow::Result<Option<Value>> {
 /// Does an approved request that needs only the database: everything but importing PRs, which
 /// asks GitHub first (see the web handler). `by` approved it, so it's done as them: what it
 /// writes carries their name, and the tokens it makes are theirs to answer for (they go when the
-/// person is removed).
+/// person is removed). Approving and doing are two database calls: a token isn't made for someone
+/// removed or set up again between them (`auth::create_token_as`).
 pub fn execute(c: &mut Connection, a: &Approval, data_dir: &std::path::Path, by: &Actor) -> anyhow::Result<Value> {
-    let (who, person) = (by.name(), by.person());
+    let who = by.name();
     let s = |k: &str| a.args.get(k).and_then(Value::as_str).unwrap_or("").trim().to_owned();
     let n = |k: &str| a.args.get(k).and_then(Value::as_i64).unwrap_or(0);
     match a.action.as_str() {
         "connect" => {
-            let (id, secret) = auth::create_token_by(c, TokenKind::Device, &a.machine, None, person)?;
+            let (id, secret) = auth::create_token_as(c, TokenKind::Device, &a.machine, None, by)?;
             Ok(json!({"token": secret, "id": id, "name": a.machine}))
         }
         "token_create" => {
             let kind: TokenKind = s("kind").parse()?;
             let project = (kind == TokenKind::Project).then(|| s("project"));
             let name = if s("name").is_empty() { format!("{} agent", s("project")) } else { s("name") };
-            let (id, secret) = auth::create_token_by(c, kind, &name, project.as_deref(), person)?;
+            let (id, secret) = auth::create_token_as(c, kind, &name, project.as_deref(), by)?;
             Ok(json!({"token": secret, "id": id, "name": name}))
         }
         "token_revoke" => {
@@ -417,7 +418,7 @@ pub fn execute(c: &mut Connection, a: &Approval, data_dir: &std::path::Path, by:
                 )
                 .optional()?
                 .with_context(|| format!("no active token {}", n("id")))?;
-            let (id, secret) = auth::create_token_by(&tx, kind.parse()?, &name, project.as_deref(), person)?;
+            let (id, secret) = auth::create_token_as(&tx, kind.parse()?, &name, project.as_deref(), by)?;
             auth::revoke_token(&tx, n("id"))?;
             tx.commit()?;
             Ok(json!({"token": secret, "id": id, "name": name, "replaces": n("id")}))
@@ -466,7 +467,7 @@ pub fn execute(c: &mut Connection, a: &Approval, data_dir: &std::path::Path, by:
                 ..Default::default()
             };
             crate::remote::add_daemon(&tx, &b)?;
-            let (id, secret) = auth::create_token_by(&tx, TokenKind::Builder, &b.name, None, person)?;
+            let (id, secret) = auth::create_token_as(&tx, TokenKind::Builder, &b.name, None, by)?;
             tx.commit()?;
             Ok(
                 json!({"token": secret, "id": id, "name": b.name, "min_threads": b.min_threads, "min_memory_gb": b.min_memory_gb, "reserve_memory_gb": b.reserve_memory_gb}),

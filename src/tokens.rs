@@ -102,7 +102,7 @@ pub fn rotatable(conn: &Connection, dir: &Path) -> anyhow::Result<std::collectio
 /// Replaces a project or admin token with a new one, writes it to its file and revokes the old
 /// one. Tokens that live elsewhere (see [`rotates_here`]) are replaced from there instead.
 /// The new one counts as approved by `by`, the person who pressed Rotate.
-pub fn rotate(conn: &mut Connection, id: i64, dir: &Path, by: Option<i64>) -> anyhow::Result<(i64, PathBuf)> {
+pub fn rotate(conn: &mut Connection, id: i64, dir: &Path, by: &auth::Actor) -> anyhow::Result<(i64, PathBuf)> {
     let tx = conn.transaction()?;
     let row = tx
         .query_row(
@@ -145,7 +145,7 @@ pub fn rotate(conn: &mut Connection, id: i64, dir: &Path, by: Option<i64>) -> an
             bail!("its file would be the project {stem}'s token file; revoke it and create one with another name");
         }
     }
-    let (new_id, secret) = auth::create_token_by(&tx, kind, &name, project.as_deref(), by)?;
+    let (new_id, secret) = auth::create_token_as(&tx, kind, &name, project.as_deref(), by)?;
     auth::revoke_token(&tx, id)?;
     // Write the file before committing: if writing fails, the old token stays valid.
     write_token_file(&path, &secret)?;
@@ -166,7 +166,7 @@ mod tests {
             c.execute("INSERT INTO projects (slug, name, created_at) VALUES ('vinculum', 'Vinculum', 0)", [])?;
             let (old, old_secret) = auth::create_token(c, TokenKind::Project, "Vinculum agent", Some("vinculum"))?;
             write_token_file_here(&dir.path().join("vinculum.token"), &old_secret)?;
-            let (new, path) = rotate(c, old, dir.path(), None)?;
+            let (new, path) = rotate(c, old, dir.path(), &auth::Actor::System("test"))?;
             assert_ne!(old, new);
             assert_eq!(path, dir.path().join("vinculum.token"));
             let secret = std::fs::read_to_string(&path)?.trim().to_owned();
@@ -176,11 +176,17 @@ mod tests {
             assert_eq!(std::fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
 
             let (dev, _) = auth::create_token(c, TokenKind::Device, "laptop", None)?;
-            assert!(rotate(c, dev, dir.path(), None).is_err());
+            assert!(rotate(c, dev, dir.path(), &auth::Actor::System("test")).is_err());
             let (adm, adm_secret) = auth::create_token(c, TokenKind::Admin, "Viber Consultant", None)?;
-            assert!(rotate(c, adm, dir.path(), None).is_err(), "an admin token without its file here");
+            assert!(
+                rotate(c, adm, dir.path(), &auth::Actor::System("test")).is_err(),
+                "an admin token without its file here"
+            );
             write_token_file_here(&dir.path().join("viber-consultant.token"), &adm_secret)?;
-            assert_eq!(rotate(c, adm, dir.path(), None)?.1, dir.path().join("viber-consultant.token"));
+            assert_eq!(
+                rotate(c, adm, dir.path(), &auth::Actor::System("test"))?.1,
+                dir.path().join("viber-consultant.token")
+            );
             Ok(())
         })
         .unwrap();
@@ -193,7 +199,7 @@ mod tests {
         db.call_blocking(|c| {
             // A builder keeps its token on its own machine.
             let (b, b_secret) = auth::create_token(c, TokenKind::Builder, "headquarters", None)?;
-            assert!(rotate(c, b, dir.path(), None).is_err(), "a builder's token");
+            assert!(rotate(c, b, dir.path(), &auth::Actor::System("test")).is_err(), "a builder's token");
             assert!(auth::token_actor(c, &b_secret, "x")?.is_some(), "the builder's token still works");
             assert!(!dir.path().join("headquarters.token").exists());
             // So does a project set up on another machine.
@@ -202,12 +208,12 @@ mod tests {
                 [],
             )?;
             let (p, p_secret) = auth::create_token(c, TokenKind::Project, "Faraway agent", Some("faraway"))?;
-            assert!(rotate(c, p, dir.path(), None).is_err(), "a project on another machine");
+            assert!(rotate(c, p, dir.path(), &auth::Actor::System("test")).is_err(), "a project on another machine");
             assert!(auth::token_actor(c, &p_secret, "x")?.is_some());
             assert!(!dir.path().join("faraway.token").exists());
             // An admin token named like a project would overwrite that project's file.
             let (a, _) = auth::create_token(c, TokenKind::Admin, "Faraway", None)?;
-            assert!(rotate(c, a, dir.path(), None).is_err(), "an admin token named like a project");
+            assert!(rotate(c, a, dir.path(), &auth::Actor::System("test")).is_err(), "an admin token named like a project");
             assert!(!dir.path().join("faraway.token").exists());
             Ok(())
         })
@@ -233,7 +239,10 @@ mod tests {
             crate::onboard::mark_set_up(c, id, "/home/viber/lituus", &format!("viber@{here}"))?;
             // Rotating mothman's token here would overwrite the local agent's file and cut mothman
             // off.
-            assert!(rotate(c, far, dir.path(), None).is_err(), "mothman's token was rotated here");
+            assert!(
+                rotate(c, far, dir.path(), &auth::Actor::System("test")).is_err(),
+                "mothman's token was rotated here"
+            );
             assert!(auth::token_actor(c, &far_secret, "x")?.is_some());
             assert_eq!(std::fs::read_to_string(dir.path().join("lituus.token"))?.trim(), local_secret);
             assert_eq!(
@@ -243,7 +252,10 @@ mod tests {
             );
             // The label is free text ("e.g. giosuel.ch"); the token's file is here all the same.
             c.execute("UPDATE projects SET machine = 'giosuel.ch' WHERE id = ?1", [id])?;
-            assert!(rotate(c, local, dir.path(), None).is_ok(), "the token's file is in this machine's token folder");
+            assert!(
+                rotate(c, local, dir.path(), &auth::Actor::System("test")).is_ok(),
+                "the token's file is in this machine's token folder"
+            );
             Ok(())
         })
         .unwrap();

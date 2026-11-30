@@ -183,6 +183,9 @@ pub struct ServerLive {
     counters: Option<Counters>,
     /// The owner paused builds: nothing starts, running jobs are frozen.
     pub paused: bool,
+    /// Why its jobs can read the builder's own token, as its last job's check found (T-168);
+    /// None where it's hidden from them, or before a job ran.
+    pub token_open: Option<String>,
     /// Each project's work folder there (and the shared cache), in GB, and when that was measured.
     pub sizes: Vec<(String, f64)>,
     sizes_at: i64,
@@ -868,29 +871,25 @@ fn free_slot(running: &[Job], job: &Job, slots: i64) -> i64 {
 }
 
 /// Runs the scheduler: probes the servers, starts what fits, pauses and resumes for memory.
+///
+/// Its start-up runs under the supervisor too, so the loop is listed from the first moment and a
+/// panic there shows and is started over, like one in a round. Before, it ran in a task of its
+/// own ahead of the supervisor: a panic there ended it with no "build scheduler" in
+/// `/api/status` at all.
 pub fn spawn(state: crate::web::AppState) {
-    tokio::spawn(async move {
-        match state.db.call(|c| fail_orphans(c)).await {
-            Ok(keep) => {
-                // Jobs that ran on while AgentFlow restarted: follow them again.
-                let servers = state.db.call(|c| load_servers(c)).await.unwrap_or_default();
-                for (job, rid) in keep {
-                    if let Some(server) = servers.iter().find(|s| s.name == job.server).cloned() {
-                        tracing::info!("following job #{} on {} again after the restart", job.id, server.name);
-                        // Adopted before anything else waits: what the builder sends for a request
-                        // nobody waits for is dropped, the job's end included.
-                        let events = crate::builders::hub().adopt(&server.name, rid);
-                        tokio::spawn(resume_job(state.clone(), server, job, rid, events));
-                    }
-                }
+    let every = Duration::from_secs(3);
+    // Jobs that ran on while AgentFlow restarted are followed again once, not after every panic:
+    // a second follower would take the first one's lines.
+    let adopted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    crate::background::supervise(state, "build scheduler", Some(every), move |state, beat| {
+        let adopted = adopted.clone();
+        async move {
+            if !adopted.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                follow_kept_jobs(&state).await;
             }
-            Err(e) => tracing::warn!("build servers: {e:#}"),
-        }
-        reload(&state).await;
-        load_paused(&state).await;
-        // The rounds start afresh after a panic; what came before them runs once.
-        let every = Duration::from_secs(3);
-        crate::background::supervise(state, "build scheduler", Some(every), move |state, beat| async move {
+            // Read from the database: fine to do again after a panic.
+            reload(&state).await;
+            load_paused(&state).await;
             let mut last_probe: HashMap<String, i64> = HashMap::new();
             let mut last_cleanup = 0;
             loop {
@@ -913,8 +912,28 @@ pub fn spawn(state: crate::web::AppState) {
                 }
                 beat.round();
             }
-        });
+        }
     });
+}
+
+/// At the start: jobs nobody can follow any more fail, and those that ran on while AgentFlow
+/// restarted are followed again.
+async fn follow_kept_jobs(state: &crate::web::AppState) {
+    match state.db.call(|c| fail_orphans(c)).await {
+        Ok(keep) => {
+            let servers = state.db.call(|c| load_servers(c)).await.unwrap_or_default();
+            for (job, rid) in keep {
+                if let Some(server) = servers.iter().find(|s| s.name == job.server).cloned() {
+                    tracing::info!("following job #{} on {} again after the restart", job.id, server.name);
+                    // Adopted before anything else waits: what the builder sends for a request
+                    // nobody waits for is dropped, the job's end included.
+                    let events = crate::builders::hub().adopt(&server.name, rid);
+                    tokio::spawn(resume_job(state.clone(), server, job, rid, events));
+                }
+            }
+        }
+        Err(e) => tracing::warn!("build servers: {e:#}"),
+    }
 }
 
 async fn round(
@@ -1193,7 +1212,14 @@ struct Out {
     highlights: Vec<(i64, String)>,
     first: Vec<(i64, String)>,
     last: std::collections::VecDeque<(i64, String)>,
+    /// Inside a private key a job is printing: how many more lines are dropped unless its END
+    /// line comes first (0: not in one).
+    key_lines: u32,
 }
+
+/// The most lines of a private key that are dropped after its BEGIN line when no END line comes
+/// (an RSA key of 8192 bits has about 100).
+const KEY_LINES: u32 = 200;
 
 impl Out {
     /// Output going on into `file`, which holds `bytes` and `lines` already.
@@ -1209,10 +1235,24 @@ impl Out {
             highlights: Vec::new(),
             first: Vec::new(),
             last: Default::default(),
+            key_lines: 0,
         }
     }
 
     async fn line(&mut self, text: &str) {
+        // A private key comes line by line, and only its first line says what it is: the lines up
+        // to its END go with it (the first one is kept as "[redacted private key]").
+        if self.key_lines > 0 {
+            let ends = text.find("-----END ").is_some_and(|i| text[i..].contains("KEY-----"));
+            self.key_lines = if ends { 0 } else { self.key_lines - 1 };
+            return;
+        }
+        if let Some(i) = text.find("-----BEGIN ")
+            && text[i..].contains("PRIVATE KEY-----")
+            && !text[i..].contains("-----END ")
+        {
+            self.key_lines = KEY_LINES;
+        }
         // Secrets never reach the file, the agent's terminal, the job's page or the Log (05-9).
         let text = keepable(text);
         let text = text.as_str();
@@ -1224,7 +1264,8 @@ impl Out {
             _ => {}
         }
         let size = text.len() as u64 + 1;
-        let keep = if self.bytes + size <= MAX_OUTPUT {
+        // (Once it's cut, a short line that would still fit isn't kept below the note that says so.)
+        let keep = if !self.cut && self.bytes + size <= MAX_OUTPUT {
             true
         } else {
             if !self.cut {
@@ -1305,6 +1346,8 @@ struct Synced {
     sha: String,
     changed: usize,
     sent: i64,
+    /// Git settings a job had left in the work folder, which the builder took out.
+    cleaned: Vec<String>,
 }
 
 async fn run_job(state: crate::web::AppState, server: BuildServer, job: Job, threads: i64, probe: Probe) {
@@ -1316,20 +1359,81 @@ async fn run_job(state: crate::web::AppState, server: BuildServer, job: Job, thr
     state.remote.lock().unwrap_or_else(|e| e.into_inner()).running.remove(&id);
 }
 
+/// What a builder says before a job starts (`guard_script`): whether the job's unit can be kept
+/// from the builder's token.
+#[derive(Debug, PartialEq, Eq)]
+enum Guard {
+    /// A unit started the way the job's will be can't read it.
+    Hidden,
+    /// It can, and why: the job runs as before and says so.
+    Open(String),
+    /// A systemd drop-in (its path) applies to the job's unit or to the check's: it can take the
+    /// hiding off again, so the job isn't started.
+    DropIn(String),
+}
+
+impl Guard {
+    fn from_answer(text: &str) -> Option<Self> {
+        let line = text.trim();
+        match line.split_once(' ') {
+            Some(("dropin", path)) => Some(Guard::DropIn(path.to_owned())),
+            Some(("open", why)) => Some(Guard::Open(why.to_owned())),
+            None if line == "hidden" => Some(Guard::Hidden),
+            _ => None,
+        }
+    }
+}
+
+/// What hides the builder's token from a unit: the token and its folder, the user's service
+/// manager, which would start a unit that sees everything, and the folders its units' drop-ins are
+/// read from, so a job can't leave one for the next (a job can still move `~/.config` itself
+/// aside: `guard_script` looks before every job).
+const HIDE: &str = r#"C="$HOME/.config/agentflow"
+T=${AGENTFLOW_BUILDER_TOKEN_FILE:-$C/builder.token}
+R=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+set -- -p InaccessiblePaths=-"$C" -p InaccessiblePaths=-"$T" -p InaccessiblePaths=-"$R/systemd" -p InaccessiblePaths=-"$R/bus" \
+  -p InaccessiblePaths=-"$HOME/.config/systemd" -p InaccessiblePaths=-"$HOME/.local/share/systemd"
+"#;
+
+/// The check before a job (T-168): one line, for `Guard::from_answer`.
+/// - Jobs run as the builder's own user and write to its home, so an earlier job can have left a
+///   drop-in that changes the next job's unit (an empty `InaccessiblePaths=` shows it the token
+///   again). One that applies to the job's unit or the check's (`af-job-<id>-check`: the same
+///   prefixes) refuses the job.
+/// - An older builder program doesn't say where its token is: when it isn't in the usual place,
+///   nothing would be hidden and the check would pass all the same.
+/// - Hiding takes a mount namespace, which a user's units get only where unprivileged user
+///   namespaces are allowed: a first unit finds out, by trying to read the token.
+fn guard_script(id: i64) -> String {
+    format!(
+        r#"{HIDE}for d in "$HOME/.config/systemd" "$HOME/.local/share/systemd" "$R/systemd"; do
+  for f in "$d"/user*/service.d/*.conf "$d"/user*/af-.service.d/*.conf "$d"/user*/af-job-*.service.d/*.conf; do
+    if [ -e "$f" ] || [ -L "$f" ]; then echo "dropin $f"; exit 0; fi
+  done
+done
+if [ ! -f "$T" ]; then
+  echo "open this builder doesn't say where its token is; update agentflow-builder there"
+elif systemd-run --user --quiet --wait --collect --unit=af-job-{id}-check "$@" -- sh -c '! cat "$1" 2>/dev/null | grep -q .' sh "$T" 2>/dev/null; then
+  echo hidden
+else
+  echo "open hiding it needs unprivileged user namespaces"
+fi
+"#
+    )
+}
+
 /// The script a builder runs for a job: the command in a unit of its own, at low priority, with a
 /// memory limit that leaves the owner room.
 ///
 /// The unit doesn't see the builder's token (T-168): jobs run as the builder's own user, and with
 /// the token any of them could act as the builder towards AgentFlow, from anywhere, for good. So
-/// the token and its folder are hidden from the unit, and so is the user's service manager, which
-/// would start it a unit that sees everything. That takes a mount namespace, which a user's units
-/// get only where unprivileged user namespaces are allowed (systemd then gives the unit a user
-/// namespace too, which also keeps it out of the builder's memory). A first unit finds out; where
-/// it can't be done the job runs as before and says so.
+/// it is hidden from the unit (`HIDE`), where `guard_script` found that this works (`hide`);
+/// systemd then gives the unit a user namespace too, which also keeps it out of the builder's
+/// memory. Where it can't be done the job runs as before, and the job and the owner are told.
 ///
 /// The script itself runs outside that unit, so it takes none of its programs from the folders
 /// in the home that jobs write to: those are on the job's PATH only.
-fn job_script(server: &BuildServer, job: &Job, threads: i64, mem_high: f64, mem_max: f64) -> String {
+fn job_script(server: &BuildServer, job: &Job, threads: i64, mem_high: f64, mem_max: f64, hide: bool) -> String {
     let base = work_dir(server, &job.project, job.slot);
     let workdir = if job.setup {
         // `flow remote --setup`: tools go into the builder's home (the owner, 2026-11-13).
@@ -1343,26 +1447,49 @@ fn job_script(server: &BuildServer, job: &Job, threads: i64, mem_high: f64, mem_
         r#"J="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
 cd "$HOME"/{workdir} || exit 97
 W=$(PATH="$J" command -v sccache 2>/dev/null || true)
-C="$HOME/.config/agentflow"
-T=${{AGENTFLOW_BUILDER_TOKEN_FILE:-$C/builder.token}}
-R=${{XDG_RUNTIME_DIR:-/run/user/$(id -u)}}
-set -- -p InaccessiblePaths=-"$C" -p InaccessiblePaths=-"$T" -p InaccessiblePaths=-"$R/systemd" -p InaccessiblePaths=-"$R/bus"
-if ! systemd-run --user --quiet --wait --collect "$@" -- sh -c '! cat "$1" 2>/dev/null | grep -q .' sh "$T" 2>/dev/null; then
-  echo "warning: jobs on this builder can read its AgentFlow token: hiding it needs unprivileged user namespaces"
-  set --
-fi
-exec systemd-run --user --quiet --wait --pipe --collect --unit=af-job-{id} --working-directory="$PWD" \
+{hide}exec systemd-run --user --quiet --wait --pipe --collect --unit=af-job-{id} --working-directory="$PWD" \
   -p CPUWeight=10 -p IOWeight=10 -p Nice=10 -p MemoryHigh={mem_high}G -p MemoryMax={mem_max}G "$@" \
   -E PATH="$J" -E CARGO_TARGET_DIR="$HOME"/{base}/target -E CARGO_BUILD_JOBS={threads} -E CARGO_TERM_COLOR=never -E NO_COLOR=1 \
   ${{W:+-E RUSTC_WRAPPER="$W" -E SCCACHE_DIR="$HOME"/{root}/.sccache -E SCCACHE_CACHE_SIZE=60G}} \
   -- sh -c {cmd}
 "#,
         workdir = sh_quote(&workdir),
+        hide = if hide { HIDE } else { "set --\n" },
         id = job.id,
         base = sh_quote(&base),
         root = sh_quote(&server.root),
         cmd = sh_quote(&format!("exec 2>&1; {}", job.command_line())),
     )
+}
+
+/// Keeps what a job's check found for its builder's page, and tells the owner in the Log when a
+/// builder's jobs can read its token from now on (once, not with every job).
+async fn note_guard(state: &crate::web::AppState, server: &BuildServer, job: &Job, open: Option<&str>) {
+    let open = open.map(str::to_owned);
+    let changed = {
+        let mut live = state.remote.lock().unwrap_or_else(|e| e.into_inner());
+        let s = live.servers.entry(server.name.clone()).or_default();
+        let changed = s.token_open != open;
+        s.token_open = open.clone();
+        changed
+    };
+    if let (true, Some(why)) = (changed, open) {
+        let entry = crate::activity::Entry {
+            actor_kind: "project".into(),
+            actor: job.project.clone(),
+            project: Some(job.project.clone()),
+            via: crate::activity::Via::Build,
+            action: crate::activity::Action::Run,
+            summary: format!("jobs on {} can read its AgentFlow token: {why}", server.name),
+            target: Some(job.target()),
+            status: None,
+            duration_ms: None,
+            ip: None,
+            detail: None,
+            severity: "warn",
+        };
+        crate::activity::write(&state.db, entry).await;
+    }
 }
 
 async fn run_started(
@@ -1411,7 +1538,7 @@ async fn run_started(
         .await;
     }
     let synced = if job.setup {
-        Ok(Synced { sha: String::new(), changed: 0, sent: 0 })
+        Ok(Synced { sha: String::new(), changed: 0, sent: 0, cleaned: Vec::new() })
     } else {
         daemon_sync(&server, &job).await
     };
@@ -1431,6 +1558,13 @@ async fn run_started(
             synced.changed,
             if synced.changed == 1 { "" } else { "s" },
             synced.sent
+        )))
+        .await;
+    }
+    if !synced.cleaned.is_empty() {
+        out.line(&note(&format!(
+            "took git settings a job had left out of the work folder's config (the builder's own git doesn't run with them): {}",
+            synced.cleaned.join(", ")
         )))
         .await;
     }
@@ -1458,7 +1592,40 @@ async fn run_started(
     let mem_high = (probe.mem_free_gb - server.reserve_memory_gb).max(8.0).floor();
     let mem_max = (probe.mem_total_gb - server.reserve_memory_gb).max(mem_high + 2.0).floor();
     let command = job.command_line();
-    let script = job_script(&server, &job, threads, mem_high, mem_max);
+    // Can the job's unit be kept from the builder's token? (T-168)
+    let guard = run_script(&data_dir, &server, &guard_script(job.id), Duration::from_secs(60)).await;
+    let hide = match guard.as_ref().ok().and_then(|answer| Guard::from_answer(answer)) {
+        Some(Guard::Hidden) => {
+            note_guard(&state, &server, &job, None).await;
+            true
+        }
+        Some(Guard::Open(why)) => {
+            out.line(&format!("warning: jobs on this builder can read its AgentFlow token: {why}")).await;
+            note_guard(&state, &server, &job, Some(&why)).await;
+            false
+        }
+        Some(Guard::DropIn(path)) => {
+            let reason = format!("a systemd drop-in on {} applies to job units: {path}", server.name);
+            out.line(&note(&format!(
+                "not started: {reason}. It can show a job the builder's AgentFlow token; remove it there"
+            )))
+            .await;
+            flush(&state, &job, &mut out).await;
+            finish(&state, &job, "failed", &reason, None, Some(&out)).await;
+            return;
+        }
+        None => {
+            let reason = match guard {
+                Err(e) => format!("couldn't check {} before the job: {e:#}", server.name),
+                Ok(odd) => format!("couldn't check {} before the job: it said {:?}", server.name, odd.trim()),
+            };
+            out.line(&note(&reason)).await;
+            flush(&state, &job, &mut out).await;
+            finish(&state, &job, "failed", &reason, None, Some(&out)).await;
+            return;
+        }
+    };
+    let script = job_script(&server, &job, threads, mem_high, mem_max, hide);
     out.line(&note(&format!(
         "{command}   ({threads} threads to start with; low priority; memory up to {mem_high} GB)"
     )))
@@ -1779,6 +1946,10 @@ async fn daemon_sync(server: &BuildServer, job: &Job) -> anyhow::Result<Synced> 
         },
         changed: v["changed"].as_u64().unwrap_or(0) as usize,
         sent: v["received"].as_i64().unwrap_or(0),
+        cleaned: v["cleaned"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|k| k.as_str().map(str::to_owned)).collect())
+            .unwrap_or_default(),
     })
 }
 
@@ -2071,6 +2242,48 @@ mod tests {
         assert_eq!(read_output(dir.path(), 1, 0, 256 * 1024), ("done\n".to_owned(), 5));
     }
 
+    /// Review of #196: a private key a job prints goes whole, line by line (item 1); names that
+    /// look like tokens stay (item 3); nothing plain is kept below the cap's note (note 4).
+    #[tokio::test]
+    async fn a_printed_private_key_goes_whole_and_names_stay() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = log_path(dir.path(), 1);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        let mut out = Out::new(tokio::fs::File::create(&p).await.unwrap(), 0, 0);
+        let body = "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW";
+        for l in [
+            "-----BEGIN OPENSSH PRIVATE KEY-----",
+            body,
+            body,
+            "-----END OPENSSH PRIVATE KEY-----",
+            "test lockfile::parses_npm_lockfile_with_git_deps ... FAILED",
+            "npm_config_user_agent=npm/10.2.4 node/v20.11.0",
+            "test units::weighs_more_than_the_limit_allows ... ok",
+            // A key whose END never comes: what follows is dropped only so far.
+            "-----BEGIN RSA PRIVATE KEY-----",
+        ] {
+            out.line(l).await;
+        }
+        for _ in 0..KEY_LINES {
+            out.line(body).await;
+        }
+        out.line("after a key without its end").await;
+        out.bytes = MAX_OUTPUT - 1000;
+        out.line(&"p".repeat(5000)).await;
+        out.line("plain after the note").await;
+        out.file.flush().await.unwrap();
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(!text.contains(body) && !text.contains("-----END"), "the key's body is kept:\n{text}");
+        assert_eq!(text.matches("[redacted private key]").count(), 2, "{text}");
+        for name in ["parses_npm_lockfile_with_git_deps", "npm_config_user_agent", "weighs_more_than_the_limit_allows"]
+        {
+            assert!(text.contains(name), "{name} is redacted:\n{text}");
+        }
+        assert!(text.contains("after a key without its end"), "{text}");
+        assert!(text.contains("only errors and AgentFlow's notes are kept"), "{text}");
+        assert!(!text.contains("plain after the note"), "{text}");
+    }
+
     /// T-180, 05-9, 02-2: what a job prints is kept once, in its file: secrets redacted, a line cut
     /// at MAX_LINE, the file at MAX_OUTPUT, past which only errors and AgentFlow's notes go on.
     /// Every line is counted.
@@ -2151,24 +2364,91 @@ mod tests {
         let server = BuildServer { name: "hq".into(), root: "agentflow".into(), ..Default::default() };
         let mut job = test_job(7, 1);
         job.command = vec!["cargo".into(), "test".into()];
-        let script = job_script(&server, &job, 8, 30.0, 60.0);
-        for hidden in [
+        let script = job_script(&server, &job, 8, 30.0, 60.0, true);
+        let hidden = [
             r#"-p InaccessiblePaths=-"$C""#,
             r#"-p InaccessiblePaths=-"$T""#,
             r#"-p InaccessiblePaths=-"$R/systemd""#,
             r#"-p InaccessiblePaths=-"$R/bus""#,
-        ] {
+            // Review of #198, item 1a: where a job would leave a drop-in for the next job's unit.
+            r#"-p InaccessiblePaths=-"$HOME/.config/systemd""#,
+            r#"-p InaccessiblePaths=-"$HOME/.local/share/systemd""#,
+        ];
+        for hidden in hidden {
             assert!(script.contains(hidden), "{hidden} is missing:\n{script}");
         }
         assert!(script.contains(r#"C="$HOME/.config/agentflow""#), "{script}");
         assert!(script.contains("T=${AGENTFLOW_BUILDER_TOKEN_FILE:-$C/builder.token}"), "{script}");
-        // The job's own unit gets them (after a first unit showed they work here).
         let unit = script.split("exec systemd-run").nth(1).expect("the job's unit");
         assert!(unit.contains("--unit=af-job-7 ") && unit.contains(r#"-p MemoryMax=60G "$@""#), "{unit}");
         assert!(unit.trim_end().ends_with("-- sh -c 'exec 2>&1; cargo test'"), "{unit}");
         assert!(unit.contains(r#"-E PATH="$J""#), "{unit}");
         assert!(script.starts_with(r#"J="$HOME/.local/bin:$HOME/.cargo/bin:$PATH""#), "{script}");
         assert!(!script.contains("export PATH"), "the home's folders are on the job's PATH only:\n{script}");
+        // Where the check found it can't be hidden, the unit is started without.
+        let open = job_script(&server, &job, 8, 30.0, 60.0, false);
+        assert!(open.contains("\nset --\nexec systemd-run") && !open.contains("InaccessiblePaths"), "{open}");
+    }
+
+    /// Review of #198, items 1a and 4: the check before a job, run as the builder runs it, with a
+    /// stand-in for `systemd-run`.
+    #[test]
+    fn the_check_before_a_job_sees_drop_ins_and_a_token_it_cant_find() {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(Guard::from_answer("hidden\n"), Some(Guard::Hidden));
+        assert_eq!(Guard::from_answer("open no user namespaces\n"), Some(Guard::Open("no user namespaces".into())));
+        assert_eq!(Guard::from_answer("dropin /h/x y.conf"), Some(Guard::DropIn("/h/x y.conf".into())));
+        assert_eq!(Guard::from_answer(""), None);
+        assert_eq!(Guard::from_answer("hidden away"), None);
+
+        let home = tempfile::tempdir().unwrap();
+        let h = home.path();
+        let bin = h.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        // A unit that can't read anything: it says so with the check's name.
+        let run = bin.join("systemd-run");
+        std::fs::write(&run, "#!/bin/sh\necho \"$*\" >> \"$HOME/units\"\nexit 0\n").unwrap();
+        std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+        let ask = |token_file: Option<&std::path::Path>| {
+            let mut c = std::process::Command::new("sh");
+            c.arg("-c").arg(guard_script(7)).env("HOME", h).env("PATH", &path).env("XDG_RUNTIME_DIR", h.join("run"));
+            match token_file {
+                Some(t) => c.env("AGENTFLOW_BUILDER_TOKEN_FILE", t),
+                None => c.env_remove("AGENTFLOW_BUILDER_TOKEN_FILE"),
+            };
+            Guard::from_answer(&String::from_utf8_lossy(&c.output().unwrap().stdout))
+        };
+        // An older builder with its token somewhere it doesn't name: not taken for hidden.
+        assert!(matches!(ask(None), Some(Guard::Open(why)) if why.contains("update agentflow-builder")));
+        let token = h.join("elsewhere.token");
+        std::fs::write(&token, "secret").unwrap();
+        assert_eq!(ask(Some(&token)), Some(Guard::Hidden));
+        let units = std::fs::read_to_string(h.join("units")).unwrap();
+        assert!(units.contains("--unit=af-job-7-check ") && units.contains("InaccessiblePaths=-"), "{units}");
+        // A drop-in for job units, for one job's, for the check's, or for every service.
+        for dir in [
+            ".config/systemd/user/af-job-.service.d",
+            ".config/systemd/user/af-job-7.service.d",
+            ".config/systemd/user/af-job-7-check.service.d",
+            ".config/systemd/user/af-.service.d",
+            ".config/systemd/user/service.d",
+            ".config/systemd/user.control/af-job-.service.d",
+            ".local/share/systemd/user/af-job-.service.d",
+            "run/systemd/user/af-job-.service.d",
+        ] {
+            let d = h.join(dir);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("x.conf"), "[Service]\nInaccessiblePaths=\n").unwrap();
+            let conf = d.join("x.conf").display().to_string();
+            assert_eq!(ask(Some(&token)), Some(Guard::DropIn(conf)), "{dir}");
+            std::fs::remove_dir_all(&d).unwrap();
+        }
+        // Another unit's drop-in is nobody's business.
+        let other = h.join(".config/systemd/user/agentflow-builder.service.d");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("x.conf"), "[Service]\nNice=5\n").unwrap();
+        assert_eq!(ask(Some(&token)), Some(Guard::Hidden));
     }
 
     /// 02-4: what the scheduler decided before it asked the builder doesn't undo a cancel since.

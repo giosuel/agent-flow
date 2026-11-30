@@ -10,6 +10,8 @@ Wants=network-online.target
 ExecStart=@BIN@
 Restart=always
 RestartSec=5
+# Jobs run as this user and can send it a signal: no core dump with its token in it.
+LimitCORE=0
 
 [Install]
 WantedBy=default.target

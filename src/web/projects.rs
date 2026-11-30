@@ -315,12 +315,12 @@ async fn setup_code(
 ) -> AppResult<Response> {
     actor.require_owner()?;
     let s = slug.clone();
-    let me = actor.person();
+    let me = actor.clone();
     let (p, code) = state
         .db
         .call(move |c| {
             let p = projects::require(c, &s)?;
-            let code = crate::onboard::new_setup_code(c, p.id, me)?;
+            let code = crate::onboard::new_setup_code(c, p.id, &me)?;
             Ok((p, code))
         })
         .await?;
@@ -904,6 +904,11 @@ struct ProjectPage {
     prs: Vec<super::buttons::PrLine>,
     prs_total: usize,
     prs_drafts: usize,
+    /// Those with a place in the merge order: what "merge them from the top" is said of.
+    prs_ready: usize,
+    /// PRs of the repository that aren't followed, as the poller last found (T-157): each line
+    /// says which and why.
+    prs_unfollowed: Vec<String>,
     tabs: &'static [(&'static str, &'static str)],
     releases: Vec<super::buttons::ReleaseRow>,
     /// The repository's newest tags beside them, and how many it has.
@@ -1189,6 +1194,8 @@ async fn project(
     if tab == "prs" {
         page.prs_total = page.prs.len();
         page.prs_drafts = page.prs.iter().filter(|p| p.draft).count();
+        page.prs_ready = page.prs.iter().filter(|p| p.position > 0).count();
+        page.prs_unfollowed = crate::poller::unfollowed(&state, &page.slug);
     }
     let next = if tab == "overview" { format!("/p/{}", page.slug) } else { format!("/p/{}?tab={tab}", page.slug) };
     let path = project_path(&page, &tab);
@@ -1784,6 +1791,8 @@ fn build_project_page(
             0
         },
         prs_drafts: 0,
+        prs_ready: 0,
+        prs_unfollowed: Vec::new(),
         tabs: TABS,
         prs: if tab == "prs" { super::buttons::pr_lines(c, p.id)? } else { Vec::new() },
         // Releases appear on the overview and the Pull requests tab only.

@@ -176,7 +176,7 @@ fn create_records_in(
         &who,
     )?;
     let secret = match with_token {
-        true => Some(auth::create_token_by(tx, TokenKind::Project, p.name.trim(), Some(&p.slug), by.person())?.1),
+        true => Some(auth::create_token_as(tx, TokenKind::Project, p.name.trim(), Some(&p.slug), by)?.1),
         // Set up later: the setup code brings the token.
         false => None,
     };
@@ -189,8 +189,9 @@ pub const SETUP_CODE_MINUTES: i64 = 15;
 /// A setup code for a project: what the page shows for `flow project setup` on a machine (the
 /// owner, 2026-11-13). It's traded once for the project's token, so it's long enough not to be
 /// guessed: twelve characters without look-alikes, about 59 bits, valid 15 minutes.
-/// `made_by` is the person who asked for it: the token it's traded for counts as approved by them.
-pub fn new_setup_code(c: &Connection, project_id: i64, made_by: Option<i64>) -> anyhow::Result<String> {
+/// `by` asked for it: the token it's traded for counts as approved by them, so no code is made
+/// for someone removed or set up again while they asked (`auth::require_standing`).
+pub fn new_setup_code(c: &Connection, project_id: i64, by: &auth::Actor) -> anyhow::Result<String> {
     const ALPHABET: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
     let raw = crate::util::random_bytes::<12>();
     let s: String = raw.iter().map(|b| ALPHABET[*b as usize % ALPHABET.len()] as char).collect();
@@ -198,8 +199,19 @@ pub fn new_setup_code(c: &Connection, project_id: i64, made_by: Option<i64>) -> 
     let now = crate::util::now_ms();
     c.execute(
         "INSERT INTO setup_codes (hash, project_id, created_at, expires_at, made_by) VALUES (?1, ?2, ?3, ?4, ?5)",
-        rusqlite::params![crate::util::hash_secret(&code), project_id, now, now + SETUP_CODE_MINUTES * 60_000, made_by],
+        rusqlite::params![
+            crate::util::hash_secret(&code),
+            project_id,
+            now,
+            now + SETUP_CODE_MINUTES * 60_000,
+            by.person()
+        ],
     )?;
+    let id = c.last_insert_rowid();
+    if let Err(e) = auth::require_standing(c, by) {
+        c.execute("DELETE FROM setup_codes WHERE id = ?1", [id])?;
+        return Err(e);
+    }
     Ok(code)
 }
 

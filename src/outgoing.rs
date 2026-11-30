@@ -617,6 +617,10 @@ pub async fn submit(
         data.insert("drafted_by".into(), author.clone().into());
         data.insert("drafted_at".into(), crate::util::now_ms().into());
         let (r, what) = if kind.is_new() {
+            // A new version is a new draft to send: "AgentFlow restarted while this was being
+            // sent" was about the one before. (A comment's or commits' goes with its `reply`,
+            // which is made anew below.)
+            data.insert("interrupted_at".into(), Value::Null);
             data.insert("type".into(), kind.as_str().into());
             data.insert("repo".into(), plan.repo.clone().into());
             if kind == DraftType::Pr {

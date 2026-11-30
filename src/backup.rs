@@ -125,7 +125,7 @@ fn make(conn: &Connection, data_dir: &Path, dir: &Path, path: &Path) -> anyhow::
 fn copy_into(conn: &Connection, dir: &Path, path: &Path) -> anyhow::Result<PathBuf> {
     let size: i64 =
         conn.query_row("SELECT page_count * page_size FROM pragma_page_count(), pragma_page_size()", [], |r| r.get(0))?;
-    room_for(dir, size as u64)?;
+    room_for(dir, size as u64).context("not backing up")?;
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("flow.db");
     let tmp = dir.join(format!(".{name}.tmp"));
     let _ = std::fs::remove_file(&tmp);
@@ -143,7 +143,7 @@ fn copy_into(conn: &Connection, dir: &Path, path: &Path) -> anyhow::Result<PathB
 fn room_for(dir: &Path, bytes: u64) -> anyhow::Result<()> {
     let free = rustix::fs::statvfs(dir).map(|s| s.f_bavail.saturating_mul(s.f_frsize)).unwrap_or(0);
     if free < bytes + 5 * 1024 * 1024 * 1024 {
-        bail!("not backing up: {} GB free on the disk is too little", free >> 30);
+        bail!("{} GB free on the disk is too little: a copy needs its size and 5 GB to spare", free >> 30);
     }
     Ok(())
 }
@@ -251,16 +251,54 @@ fn own_like(path: &Path, owner: Option<&std::fs::Metadata>) {
     }
 }
 
-/// AgentFlow answering on its address means it runs: a restore under it would be overwritten by
-/// the next write, or break it.
-pub fn refuse_if_running(listen: std::net::SocketAddr) -> anyhow::Result<()> {
-    if std::net::TcpStream::connect_timeout(&listen, std::time::Duration::from_secs(2)).is_ok() {
-        bail!(
-            "AgentFlow is running (it answers on {listen}). Stop it first: sudo systemctl stop agentflow \
-             (as its own user) or systemctl --user stop agentflow"
-        );
+/// AgentFlow answering on its address or on its admin socket means it runs: a restore under it
+/// would be overwritten by the next write, or break it. The socket answers too when `listen` was
+/// changed since the server started or its address is down.
+pub fn refuse_if_running(listen: std::net::SocketAddr, admin_socket: &Path) -> anyhow::Result<()> {
+    let answers = if std::net::TcpStream::connect_timeout(&listen, std::time::Duration::from_secs(2)).is_ok() {
+        Some(listen.to_string())
+    } else if std::os::unix::net::UnixStream::connect(admin_socket).is_ok() {
+        Some(admin_socket.display().to_string())
+    } else {
+        None
+    };
+    if let Some(at) = answers {
+        bail!("AgentFlow is running (it answers on {at}). {STOP_FIRST}");
     }
     Ok(())
+}
+
+const STOP_FIRST: &str =
+    "Stop it first: sudo systemctl stop agentflow (as its own user) or systemctl --user stop agentflow";
+
+/// Refuses while any process has the database open, whatever address it answers on (another
+/// config, a server still starting): moved aside under it, its open connections would go on
+/// writing into the kept file and its new ones into the restored one. In WAL mode every open
+/// connection holds a shared lock on the file, so SQLite's exclusive lock tells. Getting it also
+/// writes the -wal into the database, so the file that is kept is whole by itself. A database
+/// that doesn't open at all is no reason to refuse: that is what a restore is for.
+fn refuse_if_open(db_path: &Path) -> anyhow::Result<()> {
+    if !db_path.is_file() {
+        return Ok(());
+    }
+    let locked = (|| {
+        let conn =
+            Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+        conn.busy_timeout(std::time::Duration::from_secs(1))?;
+        conn.query_row("PRAGMA locking_mode = EXCLUSIVE", [], |_| Ok(()))?;
+        conn.execute_batch("BEGIN EXCLUSIVE; ROLLBACK")
+    })();
+    match locked {
+        Err(e)
+            if matches!(
+                e.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+            ) =>
+        {
+            bail!("{} is open in another program, most likely AgentFlow. {STOP_FIRST}", db_path.display())
+        }
+        _ => Ok(()),
+    }
 }
 
 /// What a restore did.
@@ -282,25 +320,58 @@ pub struct Restored {
 /// AgentFlow starts.
 pub fn restore(data_dir: &Path, db_path: &Path, from: &Path) -> anyhow::Result<Restored> {
     make_dir(data_dir, None)?;
+    refuse_if_open(db_path)?;
     let owner = std::fs::metadata(data_dir).ok();
-    // In under a temporary name first, and checked there (the backup itself is never opened): a
-    // damaged backup or a full disk leaves the database as it was.
-    let tmp = data_dir.join(".flow.db.restore.tmp");
-    let checked = copy_private(from, &tmp, owner.as_ref()).and_then(|_| check(&tmp)).and_then(|schema| {
-        if schema as usize > crate::db::MIGRATIONS.len() {
-            bail!("{} is from a newer AgentFlow (schema {schema}); restore it with that version", from.display());
-        }
-        Ok(())
-    });
-    if let Err(e) = checked {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e.context(format!("not restoring {}", from.display())));
-    }
     let with = |p: &Path, suffix: &str| {
         let mut s = p.as_os_str().to_owned();
         s.push(suffix);
         PathBuf::from(s)
     };
+    // Everything is made ready under temporary names first: the database copy, checked there (the
+    // backup itself is never opened), and the backup's notes, screenshots and key. A damaged
+    // backup or a full disk then leaves the data folder as it was, and what follows is renames.
+    let tmp = data_dir.join(".flow.db.restore.tmp");
+    let tmp_of = |name: &str| data_dir.join(format!(".{name}.restore.tmp"));
+    let files = files_of(from).filter(|f| f.is_dir());
+    // (the temporary name or None when the backup has none, its place): what comes from the backup.
+    let mut ready: Vec<(Option<PathBuf>, PathBuf)> = Vec::new();
+    let prepared = (|| -> anyhow::Result<()> {
+        copy_private(from, &tmp, owner.as_ref())?;
+        let schema = check(&tmp)?;
+        if schema as usize > crate::db::MIGRATIONS.len() {
+            bail!("{} is from a newer AgentFlow (schema {schema}); restore it with that version", from.display());
+        }
+        // On disk before it gets the database's name: a power cut must not leave an empty flow.db.
+        std::fs::File::open(&tmp)?.sync_all()?;
+        let Some(f) = &files else { return Ok(()) };
+        for d in FILE_DIRS {
+            let (src, part) = (f.join(d), tmp_of(d));
+            // Left by a restore that was stopped.
+            let _ = std::fs::remove_dir_all(&part);
+            ready.push((src.is_dir().then(|| part.clone()), data_dir.join(d)));
+            if src.is_dir() {
+                link_tree(&src, &part, owner.as_ref())?;
+            }
+        }
+        for k in KEY_FILES {
+            let (src, dst, part) = (f.join(k), data_dir.join(k), tmp_of(k));
+            if src.is_file() && std::fs::read(&src).ok() != std::fs::read(&dst).ok() {
+                copy_private(&src, &part, owner.as_ref())?;
+                ready.push((Some(part), dst));
+            }
+        }
+        Ok(())
+    })();
+    if let Err(e) = prepared {
+        let _ = std::fs::remove_file(&tmp);
+        for d in FILE_DIRS {
+            let _ = std::fs::remove_dir_all(tmp_of(d));
+        }
+        for k in KEY_FILES {
+            let _ = std::fs::remove_file(tmp_of(k));
+        }
+        return Err(e.context(format!("not restoring {} (nothing was changed)", from.display())));
+    }
     // One suffix for everything this restore moves aside, and one no earlier restore used.
     let mut names = vec![db_path.to_owned(), with(db_path, "-wal"), with(db_path, "-shm")];
     names.extend(FILE_DIRS.iter().chain(&KEY_FILES).map(|n| data_dir.join(n)));
@@ -311,34 +382,37 @@ pub fn restore(data_dir: &Path, db_path: &Path, from: &Path) -> anyhow::Result<R
         .unwrap_or(base);
     let aside_of = |p: &Path| with(p, &aside);
     let before = db_path.exists().then(|| aside_of(db_path));
-    if before.is_some() {
-        for p in &names[..3] {
-            if p.exists() {
+    let mut moved: Vec<String> = Vec::new();
+    let mut swap = || {
+        let mut put_aside = |p: &Path| {
+            if p.symlink_metadata().is_ok() {
                 std::fs::rename(p, aside_of(p)).with_context(|| format!("moving {} aside", p.display()))?;
+                moved.push(format!("{} is now {}", p.display(), aside_of(p).display()));
+            }
+            anyhow::Ok(())
+        };
+        // The -wal and -shm go aside even without their database (it was removed by hand, or an
+        // earlier restore stopped here): a -wal left beside the restored one would be applied to it.
+        for p in &names[..3] {
+            put_aside(p)?;
+        }
+        std::fs::rename(&tmp, db_path).with_context(|| format!("naming {}", db_path.display()))?;
+        for (part, dst) in &ready {
+            put_aside(dst)?;
+            if let Some(part) = part {
+                std::fs::rename(part, dst).with_context(|| format!("naming {}", dst.display()))?;
             }
         }
-    }
-    std::fs::rename(&tmp, db_path)?;
-    let files = files_of(from).filter(|f| f.is_dir());
-    if let Some(f) = &files {
-        for d in FILE_DIRS {
-            let (src, dst) = (f.join(d), data_dir.join(d));
-            if dst.exists() {
-                std::fs::rename(&dst, aside_of(&dst))?;
-            }
-            if src.is_dir() {
-                link_tree(&src, &dst, owner.as_ref())?;
-            }
-        }
-        for k in KEY_FILES {
-            let (src, dst) = (f.join(k), data_dir.join(k));
-            if src.is_file() && std::fs::read(&src).ok() != std::fs::read(&dst).ok() {
-                if dst.exists() {
-                    std::fs::rename(&dst, aside_of(&dst))?;
-                }
-                copy_private(&src, &dst, owner.as_ref())?;
-            }
-        }
+        anyhow::Ok(())
+    };
+    if let Err(e) = swap() {
+        // Stopped between renames: nothing is lost, but the data folder is half the backup's.
+        return Err(e.context(format!(
+            "the restore of {} stopped midway. Moved so far: {}. Don't start AgentFlow on this; run the same \
+             restore again to finish it",
+            from.display(),
+            if moved.is_empty() { "nothing".to_owned() } else { moved.join(", ") }
+        )));
     }
     Ok(Restored { before, files, missing: missing_files(data_dir, db_path)? })
 }
@@ -688,14 +762,100 @@ mod tests {
         assert_eq!((r.files, r.missing), (None, vec!["vinculum S-1".to_owned()]));
     }
 
+    /// Review of #191, item 1: a -wal left without its database (the database removed by hand, or
+    /// a restore stopped between its renames) isn't applied to the restored one.
+    #[test]
+    fn a_wal_left_without_its_database_isnt_applied_to_the_restored_one() {
+        let (dir, db_path) = data_folder();
+        let d = dir.path();
+        let made = backup_named(d, &db_path, "").unwrap();
+        // A write that stays in the -wal: the file is copied while the connection is open.
+        let conn = Connection::open(&db_path).unwrap();
+        conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+        conn.execute_batch("CREATE TABLE later (x); INSERT INTO later VALUES (zeroblob(100000))").unwrap();
+        let wal = d.join("flow.db-wal");
+        assert!(std::fs::metadata(&wal).unwrap().len() > 0, "the write is in the -wal");
+        std::fs::copy(&wal, d.join("kept-wal")).unwrap();
+        drop(conn);
+        std::fs::remove_file(&db_path).unwrap();
+        let _ = std::fs::remove_file(d.join("flow.db-shm"));
+        std::fs::rename(d.join("kept-wal"), &wal).unwrap();
+
+        let r = restore(d, &db_path, &made).unwrap();
+        assert_eq!(r.before, None, "there was no database");
+        assert_eq!(check(&db_path).unwrap(), check(&made).unwrap());
+        let conn = Connection::open(&db_path).unwrap();
+        let later: i64 =
+            conn.query_row("SELECT count(*) FROM sqlite_master WHERE name = 'later'", [], |r| r.get(0)).unwrap();
+        assert_eq!(later, 0, "the old -wal wasn't replayed");
+        let kept = std::fs::read_dir(d).unwrap().filter_map(|e| e.unwrap().file_name().into_string().ok());
+        assert!(kept.into_iter().any(|n| n.starts_with("flow.db-wal.before-restore-")), "the -wal is kept aside");
+    }
+
+    /// Review of #191, item 2: a restore that can't get the backup's files ready changes nothing.
+    #[test]
+    fn a_restore_that_fails_while_preparing_changes_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, db_path) = data_folder();
+        let d = dir.path();
+        let made = backup_named(d, &db_path, "").unwrap();
+        // A newer note, as the server writes one: a new file (the backup holds a link to the old).
+        std::fs::remove_file(d.join("notes/vinculum/N-1.md")).unwrap();
+        std::fs::write(d.join("notes/vinculum/N-1.md"), "newer").unwrap();
+        // The backup's screenshots can't be read (notes, the first folder, can).
+        let shots = files_of(&made).unwrap().join("screenshots");
+        std::fs::set_permissions(&shots, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let failed = std::fs::read_dir(&shots).is_err().then(|| restore(d, &db_path, &made));
+        std::fs::set_permissions(&shots, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // Root reads the folder anyway: nothing to test then.
+        let Some(failed) = failed else { return };
+        let e = format!("{:#}", failed.unwrap_err());
+        assert!(e.contains("nothing was changed"), "{e}");
+        let names: Vec<String> =
+            std::fs::read_dir(d).unwrap().filter_map(|e| e.unwrap().file_name().into_string().ok()).collect();
+        assert!(!names.iter().any(|n| n.contains("before-restore") || n.contains(".tmp")), "{names:?}");
+        assert_eq!(std::fs::read_to_string(d.join("notes/vinculum/N-1.md")).unwrap(), "newer");
+        // And then it goes through.
+        restore(d, &db_path, &made).unwrap();
+        assert_eq!(std::fs::read_to_string(d.join("notes/vinculum/N-1.md")).unwrap(), "report");
+    }
+
     #[test]
     fn a_restore_waits_for_the_server_to_stop() {
+        let none = Path::new("/nonexistent/admin.sock");
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        assert!(refuse_if_running(addr).is_err());
+        assert!(refuse_if_running(addr, none).is_err());
         drop(listener);
         // Nothing answers on port 1. (Not the port just freed: in a parallel test run another
         // test's server can take it at once.)
-        assert!(refuse_if_running("127.0.0.1:1".parse().unwrap()).is_ok());
+        let nowhere: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
+        assert!(refuse_if_running(nowhere, none).is_ok());
+        // Review of #191, item 3: a server that answers only on its admin socket runs too.
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("admin.sock");
+        let _server = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let e = refuse_if_running(nowhere, &socket).unwrap_err().to_string();
+        assert!(e.contains("admin.sock"), "{e}");
+    }
+
+    /// Review of #191, item 3: a database some process has open isn't moved from under it,
+    /// whatever address that process answers on.
+    #[test]
+    fn a_restore_refuses_while_the_database_is_open() {
+        let (dir, db_path) = data_folder();
+        let d = dir.path();
+        let made = backup_named(d, &db_path, "").unwrap();
+        let server = crate::db::Db::open(&db_path).unwrap();
+        let e = restore(d, &db_path, &made).unwrap_err().to_string();
+        assert!(e.contains("is open in another program"), "{e}");
+        let names: Vec<String> =
+            std::fs::read_dir(d).unwrap().filter_map(|e| e.unwrap().file_name().into_string().ok()).collect();
+        assert!(!names.iter().any(|n| n.contains("before-restore") || n.contains(".tmp")), "{names:?}");
+        drop(server);
+        restore(d, &db_path, &made).unwrap();
+        // A database that doesn't open is what a restore is for.
+        std::fs::write(&db_path, b"not a database").unwrap();
+        restore(d, &db_path, &made).unwrap();
     }
 }

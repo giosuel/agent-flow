@@ -211,6 +211,63 @@ async fn a_machines_page_refreshing_itself_isnt_logged() {
     assert_eq!(rows.iter().filter(|l| *l == "GET /machines").count(), 2, "{rows:?}");
 }
 
+/// Review of #190, item 1: the header keeps only the Machines pages' rounds out of the Log, not
+/// any page a person opens with it.
+#[tokio::test]
+async fn the_refresh_header_hides_only_the_machines_pages_rounds() {
+    let s = TestServer::start().await;
+    let cookie = s.owner_cookie().await;
+    for path in ["/settings", "/api/tokens"] {
+        let res = s.http.get(s.url(path)).header(COOKIE, &cookie).header("x-agentflow-refresh", "1").send().await;
+        assert!(res.is_ok(), "{path}");
+    }
+    let rows = s.log_summaries().await;
+    for path in ["/settings", "/api/tokens"] {
+        assert!(rows.iter().any(|l| l.starts_with(&format!("GET {path}"))), "GET {path} isn't in the Log: {rows:?}");
+    }
+}
+
+/// Review of #190, item 2: the Dashboard's "N warnings" are the rows on the Log page it opens:
+/// a build's output lines, which the Log leaves out, aren't counted.
+#[tokio::test]
+async fn the_dashboards_warnings_are_on_the_page_it_opens() {
+    let s = TestServer::start().await;
+    let cookie = s.owner_cookie().await;
+    // A job that printed a warning: its output line and the job's own row.
+    s.db.call(|c| {
+        for (action, summary) in [
+            (crate::activity::Action::Output, "warning: unused variable probe190"),
+            (crate::activity::Action::Write, "job 1 finished with warnings"),
+        ] {
+            let e = crate::activity::Entry {
+                actor_kind: "project".into(),
+                actor: "vinculum".into(),
+                project: Some("vinculum".into()),
+                via: crate::activity::Via::Build,
+                action,
+                summary: summary.into(),
+                target: Some("job 1".into()),
+                status: None,
+                duration_ms: None,
+                ip: None,
+                detail: None,
+                severity: "warn",
+            };
+            crate::activity::write_conn(c, &e)?;
+        }
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let home = owner_page(&s, &cookie, "/").await;
+    assert!(
+        home.contains(r#"<a href="/log?q=-severity:info&amp;range=24h" class="warn-text">1 warning</a>"#),
+        "{home}"
+    );
+    let log = owner_page(&s, &cookie, "/log?q=-severity:info&range=24h").await;
+    assert!(log.contains("job 1 finished with warnings") && !log.contains("probe190"), "{log}");
+}
+
 #[tokio::test]
 async fn archived_reads_take_their_place_among_older_entries() {
     use crate::activity::Action;

@@ -65,7 +65,8 @@ async fn prs_are_listed_read_only_and_merged_on_github() {
     assert!(html.contains(r#"after <a class="mono" href="https://github.com/o/r/pull/48">#48</a>"#), "#49 is stacked");
     assert!(html.contains(r#"<span class="chip bad">conflicts</span><span class="sub">· the agent was told</span>"#));
     assert!(html.contains("<span>1 draft</span>"), "drafts fold away");
-    assert!(html.contains("3 · merge them on GitHub, from the top"));
+    // The one with conflicts has no place in the order, and the heading counts as the list does.
+    assert!(html.contains("3 · 2 can be merged on GitHub, from the top"), "{html}");
     assert!(html.contains(r#"href="https://github.com/giosuel/vinculum/pulls""#));
     // Releases: the next one with its button, the repository's tags; a tag without a message of
     // its own takes its milestone's title.
@@ -147,15 +148,112 @@ fn a_pr_stacked_on_a_draft_waits_for_it() {
         let shown = |n: i64| (line(n).position, line(n).chip.clone());
         assert_eq!(shown(11), (0, "waits for #10".to_owned()));
         assert_eq!(shown(12), (0, "waits for #10".to_owned()), "down the whole stack");
-        assert_eq!(shown(20), (1, "CI failing".to_owned()));
+        // Review of #192, item 1: a PR that can't be merged itself has no number either.
+        assert_eq!(shown(20), (0, "CI failing".to_owned()));
         assert_eq!(shown(21), (0, "waits for #20".to_owned()));
-        assert_eq!(shown(30), (2, "ready".to_owned()));
+        assert_eq!(shown(30), (1, "ready".to_owned()));
         assert_eq!(shown(10), (0, "draft".to_owned()));
         assert_eq!(line(20).note, "the agent was told");
-        assert_eq!((shown(40), line(40).note.as_str()), ((3, "conflicts".to_owned()), ""));
+        assert_eq!((shown(40), line(40).note.as_str()), ((0, "conflicts".to_owned()), ""));
         Ok(())
     })
     .unwrap();
+}
+
+/// Review of #192, item 1: a PR left on a merged branch isn't first in line under "merge them
+/// from the top": merged first, it would go into that dead branch (03-3).
+#[test]
+fn a_pr_left_on_a_merged_branch_has_no_place_in_the_order() {
+    use crate::github::fake::pr;
+    let db = crate::db::Db::open_memory();
+    db.call_blocking(|c| {
+        let p = crate::projects::create(c, "v", "V", "t")?;
+        crate::prs::sync(c, &p, "o/r", &pr(10, "main", "b10"), "poller")?;
+        crate::prs::sync(c, &p, "o/r", &pr(11, "b10", "b11"), "poller")?;
+        crate::prs::sync(c, &p, "o/r", &pr(12, "main", "b12"), "poller")?;
+        let mut merged = pr(10, "main", "b10");
+        merged.state = "merged".into();
+        crate::prs::sync(c, &p, "o/r", &merged, "poller")?;
+        let lines = crate::web::buttons::pr_lines(c, p.id)?;
+        let shown: Vec<(usize, i64)> = lines.iter().map(|l| (l.position, l.number)).collect();
+        assert_eq!(shown, [(0, 11), (1, 12)], "{:?}", lines.iter().map(|l| &l.chip).collect::<Vec<_>>());
+        assert!(lines[0].chip.contains("retarget it to main"), "{}", lines[0].chip);
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// Review of #192, item 3: a draft first seen with failing CI and conflicts, then made ready with
+/// both still there: its agent hears of them then (03-5), once.
+#[test]
+fn a_draft_made_ready_with_its_problems_is_news() {
+    use crate::github::fake::pr;
+    let db = crate::db::Db::open_memory();
+    db.call_blocking(|c| {
+        let p = crate::projects::create(c, "v", "V", "t")?;
+        let mut info = pr(48, "main", "b48");
+        (info.ci, info.mergeable, info.draft) = ("failing".into(), "conflicting".into(), true);
+        crate::prs::sync(c, &p, "o/r", &info, "poller")?;
+        let told = |c: &rusqlite::Connection| -> anyhow::Result<Vec<String>> {
+            Ok(crate::records::recent_events(c, Some(p.id), 20)?
+                .into_iter()
+                .map(|e| e.kind)
+                .filter(|k| ["pr.ci_failed", "pr.conflicting"].contains(&k.as_str()))
+                .collect())
+        };
+        assert!(told(c)?.is_empty(), "a draft's problems aren't news");
+        info.draft = false;
+        crate::prs::sync(c, &p, "o/r", &info, "poller")?;
+        let mut kinds = told(c)?;
+        kinds.sort();
+        assert_eq!(kinds, ["pr.ci_failed", "pr.conflicting"]);
+        let lines = crate::web::buttons::pr_lines(c, p.id)?;
+        assert_eq!((lines[0].chip.as_str(), lines[0].note.as_str()), ("CI failing", "the agent was told"));
+        // The next round says nothing again.
+        crate::prs::sync(c, &p, "o/r", &info, "poller")?;
+        assert_eq!(told(c)?.len(), 2);
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// Review of #192, item 2: a PR of the project's new repository whose number is an old record's
+/// (T-157) is refused every round, but it's news once: one line in the Log and one event for the
+/// agent. The Pull requests tab says it isn't followed for as long as that's so.
+#[tokio::test]
+async fn a_pr_that_isnt_followed_is_news_once_and_shows_on_the_tab() {
+    use crate::github::fake::pr;
+    let s = TestServer::start().await;
+    let token = s.token(TokenKind::Project, Some("vinculum")).await;
+    let sess = mcp_session(&s, &token).await;
+    assert!(mcp_tool(&s, &token, &sess, "update_project", json!({"repo": "giosuel/vinculum"})).await.0);
+    let mut old = pr(12, "main", "undo");
+    s.github.set("giosuel/vinculum", old.clone());
+    crate::poller::poll_once(&s.state).await.unwrap();
+    old.state = "merged".into();
+    s.github.set("giosuel/vinculum", old);
+    crate::poller::poll_once(&s.state).await.unwrap();
+    assert!(mcp_tool(&s, &token, &sess, "update_project", json!({"repo": "giosuel/lituus"})).await.0);
+    let mut other = pr(12, "main", "redo");
+    other.title = "Redo".into();
+    s.github.set("giosuel/lituus", other.clone());
+    for _ in 0..3 {
+        crate::poller::poll_once(&s.state).await.unwrap();
+    }
+    let rows = s.log_summaries().await;
+    assert_eq!(rows.iter().filter(|l| l.contains("isn't followed")).count(), 1, "{rows:?}");
+    let (_, news) = mcp_tool(&s, &token, &sess, "since_last_check", json!({})).await;
+    let news = news.to_string();
+    assert_eq!(news.matches("giosuel/lituus#12 isn't followed here").count(), 1, "{news}");
+    let cookie = s.owner_cookie().await;
+    let page = owner_page(&s, &cookie, "/p/vinculum?tab=prs").await;
+    assert!(page.contains("giosuel/lituus#12 isn&#39;t followed here"), "{page}");
+    // Once that PR is closed there, the tab says nothing any more.
+    other.state = "closed".into();
+    s.github.set("giosuel/lituus", other);
+    crate::poller::poll_once(&s.state).await.unwrap();
+    let page = owner_page(&s, &cookie, "/p/vinculum?tab=prs").await;
+    assert!(!page.contains("followed here"), "{page}");
 }
 
 /// A release's tag pushed by hand, outside AgentFlow: the poller sees it on GitHub, marks the
@@ -540,6 +638,37 @@ async fn drafts_for_other_repositories_go_out_only_when_the_owner_sends_them() {
     let (_, news) = mcp_tool(&s, &agent, &ts, "since_last_check", json!({})).await;
     assert!(news.to_string().contains("not yet"), "{news}");
     assert_eq!(s.poster.posted.lock().unwrap().len(), 2);
+}
+
+/// Review of #195, item 2: "AgentFlow restarted while this was being sent" goes with the next
+/// version of a new issue or PR, as it does for a comment.
+#[tokio::test]
+async fn a_new_version_of_an_interrupted_draft_has_no_restart_note() {
+    let s = TestServer::start().await;
+    let agent = s.token(TokenKind::Project, Some("imaginarium")).await;
+    let cookie = s.owner_cookie().await;
+    let ts = mcp_session(&s, &agent).await;
+    let draft = json!({"type": "issue", "repo": "loro-dev/loro", "title": "Slow redo", "body": "Redo gets slower."});
+    let (ok, r) = mcp_tool(&s, &agent, &ts, "draft_contribution", draft.clone()).await;
+    assert!(ok, "{r}");
+    // AgentFlow restarted while it was being sent: back with the owner, with the note.
+    s.db.call(|c| {
+        c.execute("UPDATE records SET state = 'approved' WHERE kind = 'contribution'", [])?;
+        assert_eq!(crate::outgoing::recover_interrupted(c)?, 1);
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let page = owner_page(&s, &cookie, "/p/imaginarium/C-1").await;
+    assert!(page.contains("AgentFlow restarted while"), "{page}");
+    // The agent sends a new version.
+    let mut again = draft;
+    again["revise"] = "C-1".into();
+    again["body"] = "Redo gets slower with every undo.".into();
+    let (ok, r) = mcp_tool(&s, &agent, &ts, "draft_contribution", again).await;
+    assert!(ok, "{r}");
+    let page = owner_page(&s, &cookie, "/p/imaginarium/C-1").await;
+    assert!(page.contains("with every undo") && !page.contains("AgentFlow restarted while"), "{page}");
 }
 
 /// The owner presses Send on the phone and the connection drops while GitHub is still answering:

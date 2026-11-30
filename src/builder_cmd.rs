@@ -113,7 +113,7 @@ fn builder_program() -> anyhow::Result<PathBuf> {
 
 fn unit_text(program: &Path) -> String {
     format!(
-        "# AgentFlow's builder (written by flow builder add).\n[Unit]\nDescription=AgentFlow builder\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nExecStart={}\nRestart=always\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n",
+        "# AgentFlow's builder (written by flow builder add).\n[Unit]\nDescription=AgentFlow builder\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nExecStart={}\nRestart=always\nRestartSec=5\nLimitCORE=0\n\n[Install]\nWantedBy=default.target\n",
         program.display()
     )
 }

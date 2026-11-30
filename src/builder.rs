@@ -257,6 +257,14 @@ const MAX_OUTPUT: usize = 4 * 1024 * 1024;
 /// takes (02-2).
 const MAX_LINE: usize = 64 * 1024;
 
+/// How far back from a full piece's end a place to cut is looked for: longer than any token.
+const TOKEN_MARGIN: usize = 256;
+
+/// A byte a token can have (`activity::redact` takes the same for one).
+fn token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
 /// The next line of a stream (without its newline), cut at MAX_LINE; None at its end. Bytes that
 /// aren't UTF-8 are replaced, not an error: that ended the job's output while the job ran on,
 /// stuck writing into a pipe nobody read. Cancel-safe: what was read stays in `buf`.
@@ -276,6 +284,14 @@ async fn next_line<R: tokio::io::AsyncBufRead + Unpin>(
         if line.last() == Some(&b'\r') {
             line.pop();
         }
+    } else if line.len() >= MAX_LINE
+        && let Some(i) = line[line.len() - TOKEN_MARGIN..].iter().rposition(|b| b.is_ascii() && !token_byte(*b))
+        && line.len() - TOKEN_MARGIN + i + 1 < line.len()
+    {
+        // A full piece: cut where no token can be (after the last byte near its end that isn't a
+        // token's), and what follows starts the next piece. The server redacts each piece by
+        // itself, so a token cut in two would get through in halves (review of #196).
+        *buf = line.split_off(line.len() - TOKEN_MARGIN + i + 1);
     } else if let Err(e) = std::str::from_utf8(&line)
         && e.error_len().is_none()
         && e.valid_up_to() > 0
@@ -413,6 +429,95 @@ fn fetch_blobs(me: &Builder, shas: &[String]) -> anyhow::Result<u64> {
     Ok(n)
 }
 
+/// Git as the builder runs it on a work folder. Jobs write to that folder (and to the home) as
+/// the builder's own user, and the builder runs outside a job's unit, with its token in reach
+/// (T-168): so nothing a job left there may run with it. No hooks, no fsmonitor, no user-wide
+/// config (`~/.gitconfig` is the jobs' to write), nothing but local files to fetch from, and no
+/// fetch into submodules, whose own git folders are the jobs' too. The folder's own config is
+/// cleaned first (`plain_git_config`).
+fn git_at(repo: &Path) -> std::process::Command {
+    let mut c = std::process::Command::new("git");
+    c.env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_ALLOW_PROTOCOL", "file")
+        .env("GIT_SSH_COMMAND", "false")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_PAGER", "cat");
+    for set in [
+        "core.hooksPath=/dev/null",
+        "core.fsmonitor=false",
+        "core.sshCommand=false",
+        "core.pager=cat",
+        "credential.helper=",
+        "fetch.recurseSubmodules=false",
+        "submodule.recurse=false",
+    ] {
+        c.args(["-c", set]);
+    }
+    c.arg("-C").arg(repo);
+    c
+}
+
+/// A git setting the builder leaves in a work folder's config: what `git init` writes and what
+/// says how the repository is stored, and the sections that are only data to the builder's own
+/// git calls (it never names a remote, a branch's upstream or a submodule).
+fn kept_git_setting(key: &str) -> bool {
+    matches!(
+        key,
+        "core.repositoryformatversion"
+            | "core.filemode"
+            | "core.bare"
+            | "core.logallrefupdates"
+            | "core.ignorecase"
+            | "core.symlinks"
+            | "core.precomposeunicode"
+            | "extensions.objectformat"
+            | "extensions.refstorage"
+    ) || ["user.", "branch.", "remote.", "submodule."].iter().any(|section| key.starts_with(section))
+}
+
+/// Takes out of a git folder's config every setting but the plain ones, and returns their names.
+/// Many settings name a program git runs (`core.fsmonitor`, `core.alternateRefsCommand`,
+/// `filter.*.clean`, `gc.recentObjectsHook`, `url.*.insteadOf` with `ext::`, `include.path` for
+/// any of them, …), a job can write them, and several can't be overridden from the command line,
+/// so the list is of what stays. Editing the config runs nothing. Files that point git at
+/// another config go too.
+fn plain_git_config(git_dir: &Path) -> Vec<String> {
+    for other in ["commondir", "config.worktree"] {
+        let _ = std::fs::remove_file(git_dir.join(other));
+    }
+    let config = git_dir.join("config");
+    let edit = |args: &[&str]| {
+        std::process::Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(["config", "--file"])
+            .arg(&config)
+            .args(args)
+            .output()
+    };
+    let Ok(listed) = edit(&["--name-only", "--list", "-z"]) else { return Vec::new() };
+    let mut removed: Vec<String> = Vec::new();
+    for key in String::from_utf8_lossy(&listed.stdout).split('\0') {
+        if !key.is_empty() && !kept_git_setting(key) && !removed.iter().any(|r| r == key) {
+            let _ = edit(&["--unset-all", key]);
+            removed.push(key.to_owned());
+        }
+    }
+    removed
+}
+
+/// A folder on the way to `rel` in a work folder that is a link, if one is: nothing is written,
+/// made or deleted through it. The snapshot's own links are checked before (none has anything
+/// beyond it); this is for what is on disk without the state knowing: a link of a sync that
+/// failed halfway, or one a job's command left.
+fn link_on_the_way(dir: &Path, rel: &str) -> Option<PathBuf> {
+    let mut folders: Vec<&Path> = Path::new(rel).ancestors().skip(1).filter(|a| !a.as_os_str().is_empty()).collect();
+    folders.reverse();
+    folders
+        .into_iter()
+        .find(|a| dir.join(a).symlink_metadata().is_ok_and(|md| md.file_type().is_symlink()))
+        .map(Path::to_owned)
+}
+
 /// Brings a work folder to a snapshot: writes only files whose content changed, makes its links,
 /// deletes files and links the snapshot no longer has (only those an earlier snapshot put there;
 /// builds stay), and moves git's index to the commit, so `git describe` sees what the agent sees.
@@ -450,10 +555,16 @@ fn sync(
     received += fetch_blobs(me, &wanted)?;
     let dir = under_home(me, work)?;
     std::fs::create_dir_all(&dir)?;
-    let git = |args: &[&str]| std::process::Command::new("git").arg("-C").arg(&dir).args(args).output();
-    if !dir.join(".git").exists() {
+    let git = |args: &[&str]| git_at(&dir).args(args).output();
+    let dot_git = dir.join(".git");
+    // Git reads its settings from where `.git` leads: only from a folder of the builder's making.
+    if dot_git.symlink_metadata().is_ok_and(|md| !md.is_dir()) {
+        bail!("{work}/.git isn't a folder any more (a job replaced it); remove it on the builder");
+    }
+    if !dot_git.exists() {
         git(&["init", "-q"])?;
     }
+    let mut cleaned = plain_git_config(&dot_git);
     let state_file = dir.join(".git").join("af-manifest.json");
     let before: HashMap<String, String> =
         std::fs::read(&state_file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
@@ -483,6 +594,13 @@ fn sync(
         if same {
             continue;
         }
+        if let Some(link) = link_on_the_way(&dir, &e.path) {
+            bail!(
+                "{} is a link in the work folder, and a folder in the snapshot ({}); remove it there",
+                link.display(),
+                e.path
+            );
+        }
         if let Some(p) = target.parent() {
             std::fs::create_dir_all(p)?;
         }
@@ -494,7 +612,8 @@ fn sync(
         changed += 1;
     }
     for path in before.keys() {
-        if !now.contains_key(path) {
+        // (Not through a link: what lies beyond one isn't the snapshot's to delete.)
+        if !now.contains_key(path) && link_on_the_way(&dir, path).is_none() {
             let file = dir.join(path);
             let _ = std::fs::remove_file(&file);
             changed += 1;
@@ -510,10 +629,21 @@ fn sync(
             }
         }
     }
+    // The state before the links: one of them can fail (a folder with a build's files in its
+    // place), and the links made until then must be known to the next snapshot, which removes
+    // them before it writes anything. A link listed here that wasn't made does no harm.
+    std::fs::write(&state_file, serde_json::to_vec(&now)?)?;
     for l in &m.links {
         let target = dir.join(&l.path);
         if std::fs::read_link(&target).is_ok_and(|t| t == Path::new(&l.target)) {
             continue;
+        }
+        if let Some(link) = link_on_the_way(&dir, &l.path) {
+            bail!(
+                "{} is a link in the work folder, and a folder in the snapshot ({}); remove it there",
+                link.display(),
+                l.path
+            );
         }
         if let Some(p) = target.parent() {
             std::fs::create_dir_all(p)?;
@@ -528,26 +658,19 @@ fn sync(
         std::os::unix::fs::symlink(&l.target, &target).with_context(|| format!("making the link {}", l.path))?;
         changed += 1;
     }
-    std::fs::write(&state_file, serde_json::to_vec(&now)?)?;
     // Git: new commits and tags from the bundle, then the index to the commit (files stay).
     let mut git_ok = false;
     if !m.commit.is_empty() && !shared.is_empty() {
         // Several slots of a project (the owner, 2026-11-17): their history lives once, in a bare
         // repository they all borrow objects from; the bundle goes there, the slot takes refs.
         let sh = under_home(me, shared)?;
-        let at = |repo: &Path, args: &[&str]| {
-            std::process::Command::new("git")
-                .arg("-C")
-                .arg(repo)
-                .args(args)
-                .output()
-                .map(|o| o.status.success())
-                .unwrap_or(false)
-        };
+        let at =
+            |repo: &Path, args: &[&str]| git_at(repo).args(args).output().map(|o| o.status.success()).unwrap_or(false);
         if !sh.join("HEAD").exists() {
             std::fs::create_dir_all(&sh)?;
             at(&sh, &["init", "-q", "--bare"]);
         }
+        cleaned.extend(plain_git_config(&sh));
         let alternates = dir.join(".git/objects/info/alternates");
         let objects = sh.join("objects").display().to_string();
         if !std::fs::read_to_string(&alternates).unwrap_or_default().lines().any(|l| l == objects) {
@@ -566,7 +689,9 @@ fn sync(
         if !fetch_bundle() && !in_shared() && !seed.is_empty() {
             // The first time: the history the first slot already has, then the bundle again.
             let sd = under_home(me, seed)?;
-            if sd.join(".git").exists() && sd != dir {
+            if sd.join(".git").symlink_metadata().is_ok_and(|md| md.is_dir()) && sd != dir {
+                // Fetching from it runs git there, with its settings.
+                cleaned.extend(plain_git_config(&sd.join(".git")));
                 let sd = sd.display().to_string();
                 let mut args = vec!["fetch", "-q", "--force", sd.as_str()];
                 args.extend(refs);
@@ -593,7 +718,9 @@ fn sync(
         }
     }
     let _ = std::fs::File::create(dir.parent().unwrap_or(&dir).join(".used"));
-    Ok(json!({"commit": m.commit, "changed": changed, "received": received, "git": git_ok}))
+    cleaned.sort();
+    cleaned.dedup();
+    Ok(json!({"commit": m.commit, "changed": changed, "received": received, "git": git_ok, "cleaned": cleaned}))
 }
 
 /// Packs a path of a finished job and sends it to the server.
@@ -685,6 +812,162 @@ mod tests {
         let m = snapshot(vec![entry("assets/x", &readme)], vec![link("assets", "crates")]);
         assert!(sync(&me, "work", &m, "", "", "").is_err());
         assert!(!work.join("crates/x").exists());
+
+        // Review of #194, item 1: nor out through another link.
+        let m = snapshot(vec![], vec![link("a/b/up", "../.."), link("y", "a/b/up/../../secret")]);
+        assert!(sync(&me, "work", &m, "", "", "").is_err());
+
+        // Review of #194, item 2: a sync that fails at a link (a folder with files in its place)
+        // still knows the links it made, so the next snapshot isn't written through them.
+        let m = snapshot(vec![entry("README.md", &readme)], vec![]);
+        sync(&me, "work", &m, "", "", "").unwrap();
+        std::fs::create_dir_all(work.join("crates")).unwrap();
+        std::fs::create_dir_all(work.join("out")).unwrap();
+        std::fs::write(work.join("out/built"), "a build's").unwrap();
+        let m = snapshot(vec![entry("README.md", &readme)], vec![link("made", "crates"), link("out", "crates")]);
+        assert!(sync(&me, "work", &m, "", "", "").is_err());
+        assert!(work.join("made").symlink_metadata().unwrap().file_type().is_symlink(), "the first link was made");
+        let m = snapshot(vec![entry("README.md", &readme), entry("made/x", &readme)], vec![]);
+        sync(&me, "work", &m, "", "", "").unwrap();
+        assert!(work.join("made").symlink_metadata().unwrap().file_type().is_dir(), "the link gave way");
+        assert!(!work.join("crates/x").exists(), "written through a link");
+
+        // A link the state doesn't know (a job's command left it): nothing goes through it.
+        let outside = home.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("keep"), "not the snapshot's").unwrap();
+        std::os::unix::fs::symlink(&outside, work.join("left")).unwrap();
+        let m = snapshot(vec![entry("README.md", &readme), entry("left/x", &readme)], vec![]);
+        let e = sync(&me, "work", &m, "", "", "").unwrap_err().to_string();
+        assert!(e.contains("left is a link in the work folder"), "{e}");
+        assert!(!outside.join("x").exists(), "written outside the work folder");
+        // Nor is anything deleted through one: a file of the last snapshot whose folder a job
+        // replaced by a link.
+        std::fs::remove_file(work.join("left")).unwrap();
+        let m = snapshot(vec![entry("README.md", &readme), entry("left/keep", &readme)], vec![]);
+        sync(&me, "work", &m, "", "", "").unwrap();
+        std::fs::remove_dir_all(work.join("left")).unwrap();
+        std::os::unix::fs::symlink(&outside, work.join("left")).unwrap();
+        let m = snapshot(vec![entry("README.md", &readme)], vec![]);
+        sync(&me, "work", &m, "", "", "").unwrap();
+        assert_eq!(std::fs::read_to_string(outside.join("keep")).unwrap(), "not the snapshot's");
+    }
+
+    /// Review of #198, item 1b: what a job left in the work folder's git doesn't run when the
+    /// builder's own git brings the next snapshot (it runs with the builder's token in reach).
+    #[test]
+    fn the_builders_git_runs_nothing_a_job_left() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let me = Builder {
+            cfg: Config {
+                url: "http://127.0.0.1:9".into(),
+                name: "test".into(),
+                token_file: String::new(),
+                home: Some(home.path().to_owned()),
+            },
+            token: String::new(),
+            out: Outbox::default(),
+            kills: Mutex::new(HashMap::new()),
+        };
+        let st = me.cfg.store();
+        let put = |data: &[u8]| {
+            let sha = crate::blobs::sha_of(data);
+            st.put(&sha, &mut &data[..]).unwrap();
+            sha
+        };
+        // The agent's checkout: one commit, bundled as `flow remote` does.
+        let src = home.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("README.md"), "hi").unwrap();
+        let git = |args: &[&str]| {
+            let o = git_at(&src)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+            String::from_utf8_lossy(&o.stdout).trim().to_owned()
+        };
+        git(&["init", "-q"]);
+        git(&["add", "README.md"]);
+        git(&["commit", "-q", "-m", "one"]);
+        let commit = git(&["rev-parse", "HEAD"]);
+        git(&["bundle", "create", "-q", "one.bundle", "HEAD"]);
+        let bundle = put(&std::fs::read(src.join("one.bundle")).unwrap());
+        let readme = put(b"hi");
+        let files = vec![crate::blobs::Entry { path: "README.md".into(), sha: readme, exec: false, size: 2 }];
+        let m = put(&serde_json::to_vec(&Manifest { commit: commit.clone(), files, links: vec![] }).unwrap());
+        let v = sync(&me, "p/work", &m, &bundle, "p/.git-p", "p/work").unwrap();
+        assert_eq!((v["git"].as_bool(), v["cleaned"].as_array().map(Vec::len)), (Some(true), Some(0)), "{v}");
+
+        // A job plants what git would run: a hook, and settings that name a program.
+        let work = home.path().join("p/work");
+        let ran = home.path().join("ran");
+        let plant = home.path().join("plant.sh");
+        std::fs::write(&plant, format!("#!/bin/sh\necho \"$0\" >> {}\n", ran.display())).unwrap();
+        std::fs::set_permissions(&plant, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for hook in ["reference-transaction", "post-index-change"] {
+            std::fs::create_dir_all(work.join(".git/hooks")).unwrap();
+            std::fs::copy(&plant, work.join(".git/hooks").join(hook)).unwrap();
+        }
+        let plant = plant.display().to_string();
+        for repo in [work.join(".git"), home.path().join("p/.git-p")] {
+            for (key, value) in [
+                ("core.fsmonitor", plant.as_str()),
+                ("core.alternateRefsCommand", plant.as_str()),
+                ("filter.x.clean", plant.as_str()),
+                ("user.name", "a job"),
+            ] {
+                let o = std::process::Command::new("git")
+                    .args(["config", "--file"])
+                    .arg(repo.join("config"))
+                    .args([key, value])
+                    .output()
+                    .unwrap();
+                assert!(o.status.success());
+            }
+        }
+        std::fs::write(work.join(".git/info/attributes"), "* filter=x\n").unwrap();
+        // The file's time changes, so git reads it again when it moves the index.
+        std::fs::write(work.join("README.md"), "ho").unwrap();
+        let v = sync(&me, "p/work", &m, &bundle, "p/.git-p", "p/work").unwrap();
+        assert!(!ran.exists(), "the builder's git ran {}", std::fs::read_to_string(&ran).unwrap_or_default());
+        assert_eq!(v["git"], true, "{v}");
+        let cleaned: Vec<&str> = v["cleaned"].as_array().unwrap().iter().filter_map(|k| k.as_str()).collect();
+        assert_eq!(
+            cleaned,
+            ["core.alternaterefscommand", "core.fsmonitor", "filter.x.clean"],
+            "what a job may keep stays"
+        );
+
+        // A `.git` that leads elsewhere is refused.
+        std::fs::rename(work.join(".git"), work.join("real")).unwrap();
+        std::fs::write(work.join(".git"), "gitdir: real\n").unwrap();
+        assert!(sync(&me, "p/work", &m, &bundle, "p/.git-p", "p/work").is_err());
+    }
+
+    /// Review of #196, item 2: a token where a long line is cut into pieces goes whole into one
+    /// piece, so the server's redaction, which sees each piece alone, takes it out.
+    #[tokio::test]
+    async fn a_piece_isnt_cut_inside_a_token() {
+        // Wherever the cut would fall in it.
+        for before in [20, 7, 43, 1] {
+            let token = crate::util::new_secret("af_bld_");
+            let mut data = vec![b' '; MAX_LINE - before];
+            data.extend(token.as_bytes());
+            data.extend(b" end\n");
+            let (mut r, mut buf, mut got) = (tokio::io::BufReader::new(&data[..]), Vec::new(), Vec::new());
+            while let Some(l) = next_line(&mut r, &mut buf).await.unwrap() {
+                assert!(l.len() <= MAX_LINE);
+                got.push(l);
+            }
+            assert_eq!(got.concat().len(), data.len() - 1, "nothing is lost");
+            let kept: Vec<String> = got.iter().map(|l| crate::activity::redact(l)).collect();
+            let tails: Vec<&str> = kept.iter().map(|g| &g[g.len().saturating_sub(40)..]).collect();
+            assert!(!kept.concat().contains(&token[10..]), "{before}: a part of the token is kept: {tails:?}");
+            assert!(kept[1].starts_with("[redacted] end"), "{tails:?}");
+        }
     }
 
     /// 02-2: a job's lines come whole up to MAX_LINE, longer ones in pieces that don't split a

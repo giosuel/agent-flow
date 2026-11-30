@@ -174,7 +174,8 @@
    earlier tags; both cards end level (D-292). #}
 <div class="npage pr-page level">
 <section class="card" aria-labelledby="prl-h">
-  <div class="card-head"><h2 id="prl-h">Open pull requests</h2><span class="sub">{{ prs_total - prs_drafts }}{% if prs_total > prs_drafts %} · merge them on GitHub, from the top{% endif %}</span><span class="grow"></span>{% if !repo.is_empty() %}<a class="act ilink" href="https://github.com/{{ repo }}/pulls">All on GitHub{{ crate::web::icons::icon("out")|safe }}</a>{% endif %}</div>
+  <div class="card-head"><h2 id="prl-h">Open pull requests</h2><span class="sub">{{ prs_total - prs_drafts }}{% if prs_ready > 0 && prs_ready + prs_drafts == prs_total %} · merge them on GitHub, from the top{% else if prs_ready > 0 %} · {{ prs_ready }} can be merged on GitHub, from the top{% endif %}</span><span class="grow"></span>{% if !repo.is_empty() %}<a class="act ilink" href="https://github.com/{{ repo }}/pulls">All on GitHub{{ crate::web::icons::icon("out")|safe }}</a>{% endif %}</div>
+  {% if !prs_unfollowed.is_empty() %}<div class="card-body stack">{% for line in prs_unfollowed %}<p class="notice warn" role="status">{{ crate::web::icons::icon("alert")|safe }}<span>{{ line }}</span></p>{% endfor %}</div>{% endif %}
   {% if prs.is_empty() %}<p class="empty-in">No open pull requests.</p>{% else %}{% include "pr_list.html" %}{% endif %}
 </section>
 <aside class="nside" aria-label="Releases">

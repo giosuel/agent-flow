@@ -70,7 +70,8 @@ pub fn views(c: &Connection, record_id: i64, now: i64) -> anyhow::Result<Vec<But
 /// A PR in the Pull requests tab: one read-only line in merge order (the owner, 2026-11-26, Q-37,
 /// D-294: merged on GitHub, "like not even have the merge functionality inside agentflow").
 pub struct PrLine {
-    /// Its place in the merge order; drafts and PRs waiting for one below them have none.
+    /// Its place in the merge order, from 1; 0 for one that can't be merged now: a draft, a PR
+    /// waiting for one below it, and one with a problem of its own (CI, conflicts, its base).
     pub position: usize,
     pub number: i64,
     pub title: String,
@@ -125,10 +126,15 @@ pub fn pr_lines(c: &Connection, project_id: i64) -> anyhow::Result<Vec<PrLine>> 
         let r = &o.record;
         let draft = is_draft(r);
         let waits = if draft { None } else { waits_for(o) };
+        let ready = prs::ready_in_order(o);
+        // Numbered in merge order: only what can be merged now, itself and the whole stack below
+        // it. "Merge them from the top" isn't said of a PR left on a merged branch (merged first,
+        // it goes into that dead branch, 03-3), nor of one with failing CI or conflicts.
+        let numbered = !draft && waits.is_none() && ready.is_ok();
         let (chip, chip_class, note) = if draft {
             ("draft".to_owned(), tone("draft"), "")
         } else {
-            match prs::ready_in_order(o) {
+            match ready {
                 Ok(()) => match waits {
                     Some(n) => (format!("waits for #{n}"), tone("waiting"), ""),
                     None => ("ready".to_owned(), tone("ready"), ""),
@@ -143,12 +149,11 @@ pub fn pr_lines(c: &Connection, project_id: i64) -> anyhow::Result<Vec<PrLine>> 
                 Err(why) => (why, tone("waiting"), ""),
             }
         };
-        // Numbered in merge order: the PRs whose whole stack below them can be merged.
-        if !draft && waits.is_none() {
+        if numbered {
             position += 1;
         }
         lines.push(PrLine {
-            position: if draft || waits.is_some() { 0 } else { position },
+            position: if numbered { position } else { 0 },
             number: r.number,
             title: r.title.clone(),
             url: r.str("url").to_owned(),

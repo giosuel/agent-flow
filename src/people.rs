@@ -167,8 +167,12 @@ fn cut_off(conn: &Connection, id: i64) -> anyhow::Result<usize> {
             params![why, now, t.name],
         )?;
     }
+    // Only results that hold a token: an import, a new project or a backup they approved is done,
+    // and saying "failed" to the terminal that asked would be wrong.
     conn.execute(
-        "UPDATE approvals SET state = 'failed', error = ?1, result = NULL WHERE decided_by = ?2 AND result IS NOT NULL",
+        "UPDATE approvals SET state = 'failed', error = ?1, result = NULL
+         WHERE decided_by = ?2 AND result IS NOT NULL
+           AND action IN ('connect', 'token_create', 'token_rotate', 'project_create', 'builder_create')",
         params![why, id],
     )?;
     conn.execute(
@@ -345,12 +349,17 @@ pub fn set_profile(conn: &Connection, id: i64, username: &str, email: &str, icon
     if !crate::web::avatars::is_avatar(icon) {
         bail!("pick one of the icons");
     }
+    // Only a change of name is checked against projects and tokens: someone whose name clashes
+    // already (from before these checks) still changes their icon or email.
+    let current: Option<String> =
+        conn.query_row("SELECT username FROM people WHERE id = ?1", [id], |r| r.get(0)).optional()?.flatten();
+    let renamed = current.as_deref() != Some(username.as_str());
     // A project's agent signs with the project's slug: a person of the same name would be mistaken
     // for it.
     let project: Option<i64> = conn
         .query_row("SELECT id FROM projects WHERE slug = ?1 COLLATE NOCASE", [&username], |r| r.get(0))
         .optional()?;
-    if project.is_some() {
+    if renamed && project.is_some() {
         bail!("{username:?} is a project's name; pick another");
     }
     if by_username(conn, &username)?.is_some_and(|p| p.id != id) {
@@ -361,14 +370,15 @@ pub fn set_profile(conn: &Connection, id: i64, username: &str, email: &str, icon
     if name_owner(conn, &username)?.is_some_and(|p| p != id) {
         bail!("{username:?} was someone's name here before; pick another");
     }
-    // A machine and the consultant write under their token's name.
+    // A machine, the consultant and a builder write under their token's name, and what they
+    // wrote keeps it after the token is revoked: a revoked token's name isn't free either.
     let token: bool = conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM tokens WHERE kind IN ('device', 'admin') AND revoked_at IS NULL
+        "SELECT EXISTS (SELECT 1 FROM tokens WHERE kind IN ('device', 'admin', 'builder')
                         AND name = ?1 COLLATE NOCASE)",
         [&username],
         |r| r.get(0),
     )?;
-    if token {
+    if renamed && token {
         bail!("{username:?} is a token's name; pick another");
     }
     let n = conn.execute(
@@ -434,7 +444,18 @@ mod tests {
             assert_eq!(cut, vec!["the machine viber@mothman", "the project lituus"]);
             // A request waiting from the machine they connected is void too.
             let (_, poll) = crate::approvals::create(c, "backup", &serde_json::json!({}), "m", "viber@mothman", None)?;
+            // Results the terminal hasn't fetched yet: a token goes, a finished backup stays done.
+            let unfetched = |c: &Connection, action: &str, args: serde_json::Value| -> anyhow::Result<String> {
+                let (code, poll) = crate::approvals::create(c, action, &args, "m", "viber@old", None)?;
+                let ap = crate::approvals::decide(c, &code, true, Some(a))?;
+                crate::approvals::finish(c, ap.id, &Ok(serde_json::json!({"made": "x"})))?;
+                Ok(poll)
+            };
+            let token = unfetched(c, "token_create", serde_json::json!({"kind": "admin", "name": "helper"}))?;
+            let backup = unfetched(c, "backup", serde_json::json!({}))?;
             reset_admin(c, a)?;
+            assert_eq!(crate::approvals::poll(c, &token)?.unwrap()["state"], "failed");
+            assert_eq!(crate::approvals::poll(c, &backup)?.unwrap()["result"]["made"], "x", "done, and said so");
             assert!(token_actor(c, &machine, "x")?.is_none() && token_actor(c, &agent, "x")?.is_none());
             assert!(token_actor(c, &old, "x")?.is_some(), "from before approvers were kept");
             assert_eq!(crate::approvals::poll(c, &poll)?.unwrap()["state"], "denied");

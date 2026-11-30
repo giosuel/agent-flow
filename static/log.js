@@ -18,6 +18,8 @@ document.addEventListener("DOMContentLoaded", () => {
         if (!res.ok) throw new Error(res.statusText);
         more.insertAdjacentHTML("afterend", await res.text()); // rendered and escaped by the server
         more.remove();
+        // Older rows aren't new ones: the live part neither flashes them nor counts them towards its pause.
+        for (const li of list.querySelectorAll("li.lrow:not(.seen)")) li.classList.add("seen");
       } catch (_) {
         more.textContent = "Couldn't load older entries. Scroll to try again.";
       }

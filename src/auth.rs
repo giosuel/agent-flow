@@ -249,9 +249,11 @@ pub fn create_token_by(
     if name.is_empty() {
         bail!("a token needs a name, e.g. the machine or project it's for");
     }
-    // A machine and the consultant write under their token's name: one named like a person would
-    // write as that person (the second review).
-    if matches!(kind, TokenKind::Device | TokenKind::Admin) && crate::people::name_owner(conn, name)?.is_some() {
+    // A machine, the consultant and a builder write under their token's name: one named like a
+    // person would write as that person (the second review).
+    if matches!(kind, TokenKind::Device | TokenKind::Admin | TokenKind::Builder)
+        && crate::people::name_owner(conn, name)?.is_some()
+    {
         bail!("{name:?} is a person's name here; give the token another name");
     }
     let project_id = match (kind, project) {
@@ -278,7 +280,38 @@ pub fn create_token_by(
             approved_by
         ],
     )?;
-    Ok((conn.last_insert_rowid(), secret))
+    let id = conn.last_insert_rowid();
+    // Asked after the token is there, not before: a removal that came first is seen here, and one
+    // that comes later finds the token and revokes it. Asking first leaves a gap between the two.
+    if let Some(p) = approved_by {
+        let there: bool =
+            conn.query_row("SELECT EXISTS (SELECT 1 FROM people WHERE id = ?1 AND removed_at IS NULL)", [p], |r| {
+                r.get(0)
+            })?;
+        if !there {
+            conn.execute("DELETE FROM tokens WHERE id = ?1", [id])?;
+            bail!("the person who approved this was removed; nothing was made");
+        }
+    }
+    Ok((id, secret))
+}
+
+/// [`create_token_by`] for what a person does in a browser (approving a request, Rotate, a new
+/// project): the token is theirs to answer for, and it isn't made when they were removed, signed
+/// out or set up again while the request was under way (see [`require_standing`]).
+pub fn create_token_as(
+    conn: &Connection,
+    kind: TokenKind,
+    name: &str,
+    project: Option<&str>,
+    by: &Actor,
+) -> anyhow::Result<(i64, String)> {
+    let (id, secret) = create_token_by(conn, kind, name, project, by.person())?;
+    if let Err(e) = require_standing(conn, by) {
+        conn.execute("DELETE FROM tokens WHERE id = ?1", [id])?;
+        return Err(e);
+    }
+    Ok((id, secret))
 }
 
 pub fn list_tokens(conn: &Connection) -> anyhow::Result<Vec<TokenInfo>> {
@@ -501,15 +534,57 @@ pub fn session_actor(conn: &Connection, secret: &str, limits: &SessionLimits) ->
     Ok(Some(Actor::Owner { session_id: id, method, person, admin: admin != 0, ready, name }))
 }
 
-/// Whether a session still stands: not signed out, not expired, its person not removed. For what
-/// outlives the request that checked the cookie (the Log's live stream).
-pub fn session_alive(conn: &Connection, session_id: i64) -> anyhow::Result<bool> {
+/// Whether a session still stands: not signed out, not expired, not idle for too long, its person
+/// not removed. For what outlives the request that checked the cookie (the Log's live stream);
+/// asking doesn't count as being there, so a tab left open ends with the idle limit.
+pub fn session_alive(conn: &Connection, session_id: i64, limits: &SessionLimits) -> anyhow::Result<bool> {
+    let now = now_ms();
     Ok(conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM web_sessions s JOIN people p ON p.id = s.person_id AND p.removed_at IS NULL
-                        WHERE s.id = ?1 AND s.revoked_at IS NULL AND s.expires_at > ?2)",
-        params![session_id, now_ms()],
+                        WHERE s.id = ?1 AND s.revoked_at IS NULL AND s.expires_at > ?2 AND s.last_seen_at >= ?3)",
+        params![session_id, now, now - limits.idle_ms],
         |r| r.get(0),
     )?)
+}
+
+/// [`create_login_link`] for a link a person makes in Settings (a device link, an invite), with
+/// its row id. A link is a way in without a passkey, so none is made for someone removed, signed
+/// out or set up again while they asked (see [`require_standing`]).
+pub fn create_login_link_as(
+    conn: &Connection,
+    purpose: &str,
+    person: Option<i64>,
+    by: &Actor,
+    minutes: i64,
+) -> anyhow::Result<(String, i64)> {
+    let secret = create_login_link(conn, purpose, person, by.person(), minutes)?;
+    let id = conn.last_insert_rowid();
+    if let Err(e) = require_standing(conn, by) {
+        // The table's key is the hash: the row id is its rowid.
+        conn.execute("DELETE FROM login_links WHERE rowid = ?1", [id])?;
+        return Err(e);
+    }
+    Ok((secret, id))
+}
+
+/// Refuses what a person in a browser started when they were removed, signed out or set up again
+/// since their cookie was checked. The cookie is checked when a request comes in, and what the
+/// request makes for them (a token, a setup code, a link) is written later: a removal in between has
+/// already revoked everything it found. Call it after that write, in the same database call: a
+/// removal that came first is seen here, and a later one finds what was written. Anyone else (a
+/// token, the server itself) passes.
+pub fn require_standing(conn: &Connection, by: &Actor) -> anyhow::Result<()> {
+    let Actor::Owner { session_id, person, .. } = by else { return Ok(()) };
+    let stands: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM web_sessions s JOIN people p ON p.id = s.person_id AND p.removed_at IS NULL
+                        WHERE s.id = ?1 AND s.person_id = ?2 AND s.revoked_at IS NULL)",
+        params![session_id, person],
+        |r| r.get(0),
+    )?;
+    if !stands {
+        bail!("you were signed out or removed while this was under way; nothing was made");
+    }
+    Ok(())
 }
 
 pub fn end_session(conn: &Connection, session_id: i64) -> anyhow::Result<()> {
@@ -578,7 +653,12 @@ mod tests {
             let p = crate::people::create(c, true, None, webauthn_rs::prelude::Uuid::new_v4())?;
             let s = create_session(c, p, "link", &limits(), Some("test"), None)?;
             assert!(matches!(session_actor(c, &s, &limits())?, Some(Actor::Owner { admin: true, .. })));
+            let Some(Actor::Owner { session_id, .. }) = session_actor(c, &s, &limits())? else { unreachable!() };
+            assert!(session_alive(c, session_id, &limits())?);
             c.execute("UPDATE web_sessions SET last_seen_at = 0", [])?;
+            // What outlives a request (the Log's stream) ends with the idle limit too, before any
+            // request has come to end the session.
+            assert!(!session_alive(c, session_id, &limits())?, "idle for too long, and still alive");
             assert_eq!(session_actor(c, &s, &limits())?, None);
             Ok(())
         })

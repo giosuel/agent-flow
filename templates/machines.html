@@ -25,6 +25,7 @@
   <div class="card-head"><span class="dot{% if m.online %} ok{% endif %}" aria-hidden="true"></span><h2 id="mh-{{ loop.index }}"><a href="/machines/{{ m.name }}">{{ m.name }}</a></h2><span class="sub">{{ m.facts() }}</span><span class="grow"></span><a class="act ilink" href="/machines/{{ m.name }}"><span>Its builds</span>{{ crate::web::icons::icon("chevron")|safe }}</a></div>
   <div class="card-body stack">
     {% if m.paused %}{% call parts::paused() %}{% endcall %}{% endif %}
+    {% if let Some(why) = m.token_open %}{% call parts::token_open(why) %}{% endcall %}{% endif %}
     {% if !m.meters.is_empty() %}{% call parts::meters(m.meters) %}{% endcall %}{% else if m.online %}<p class="sub">Its figures come with its next check, in a few seconds.</p>{% else %}<p class="sub">Offline: it shows its stats again once it connects.</p>{% endif %}
     <div class="mnow"><span class="label">Now</span>{% if let Some(j) = m.running.first() %}<a href="/machines/jobs/{{ j.id }}"><span class="mono">#{{ j.id }}</span> {% if j.named %}{{ j.title }}{% else %}<span class="mono">{{ j.title }}</span>{% endif %}</a><span class="sub">{{ j.project }} · {{ j.label }}</span>{% if m.running.len() > 1 %}<span class="sub">· {{ m.running.len() - 1 }} more running</span>{% endif %}{% else %}<span class="sub">{{ m.idle }}</span>{% endif %}{% if !m.waiting.is_empty() %}<span class="sub">· {{ m.waiting.len() }} waiting</span>{% endif %}</div>
   </div>
