@@ -86,7 +86,7 @@ pub struct AppState {
 impl AppState {
     pub fn new(db: Db, config: Config, vapid: Vapid, github: Arc<dyn GitHub>) -> Self {
         let passkeys = Passkeys::new(&config);
-        let push = Pusher::new(db.clone(), vapid, &config.push_contact);
+        let push = Pusher::new(db.clone(), vapid, &config.push_contact());
         let poster = Arc::new(crate::outgoing::GhPoster { token_file: config.external_token_file.clone() });
         Self {
             db,
