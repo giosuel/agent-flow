@@ -75,16 +75,17 @@ pub fn list(c: &Connection, person: i64, limit: i64) -> anyhow::Result<Vec<Item>
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
-/// Opening the bell reads them all, for the person who opened it.
-pub fn mark_all_read(c: &Connection, person: i64) -> anyhow::Result<usize> {
+/// Opening the bell reads them all, for the person who opened it: all up to `until`, the newest
+/// the panel showed, so one that came in meanwhile stays new (04-11).
+pub fn mark_read(c: &Connection, person: i64, until: i64) -> anyhow::Result<usize> {
     let now = now_ms();
     let n = c.execute(
         "INSERT OR IGNORE INTO notification_reads (notification_id, person_id, read_at)
-         SELECT id, ?1, ?2 FROM notifications WHERE at > ?3",
-        params![person, now, cutoff()],
+         SELECT id, ?1, ?2 FROM notifications WHERE at > ?3 AND at <= ?4",
+        params![person, now, cutoff(), until],
     )?;
     // The first reader's time, kept as before for the tag replacement and older readers.
-    c.execute("UPDATE notifications SET read_at = ?1 WHERE read_at IS NULL", [now])?;
+    c.execute("UPDATE notifications SET read_at = ?1 WHERE read_at IS NULL AND at <= ?2", params![now, until])?;
     Ok(n)
 }
 
@@ -113,7 +114,7 @@ mod tests {
             store(c, "build", "Build ready", "", "", None)?;
             assert_eq!(unread(c, me)?, 2, "the tag replaced the unread one");
             assert_eq!(list(c, me, 10)?[1].title, "Q-1 asked again");
-            assert_eq!(mark_all_read(c, me)?, 2);
+            assert_eq!(mark_read(c, me, i64::MAX)?, 2);
             assert_eq!(unread(c, me)?, 0);
             assert!(list(c, me, 10)?.iter().all(|i| !i.unread));
             assert_eq!(unread(c, mira)?, 2, "each reads for themselves");

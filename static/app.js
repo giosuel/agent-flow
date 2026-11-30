@@ -703,10 +703,19 @@ document.addEventListener("change", (e) => {
 (() => {
   let panel = null;
   let away = null;
+  // One panel at a time: a second click while the first is loading waits for it (04-12).
+  let loading = false;
   const open = async (bell, keyboard) => {
-    const res = await fetch("/notifications/panel", { credentials: "same-origin" });
+    if (loading) return;
+    loading = true;
+    let res, html;
+    try {
+      res = await fetch("/notifications/panel", { credentials: "same-origin" });
+      if (res.ok) html = await res.text();
+    } finally {
+      loading = false;
+    }
     if (!res.ok) { location.href = bell.href; return; }
-    const html = await res.text();
     panel = window.afDlg.open({
       pop: true, anchor: bell, cls: "ntf-panel", title: "Notifications",
       closed: () => {
@@ -722,7 +731,10 @@ document.addEventListener("change", (e) => {
     // Read: the badge goes now (here and on the phone's bell).
     for (const b of document.querySelectorAll(".bell-badge")) b.remove();
     for (const b of document.querySelectorAll("[data-bell]")) b.setAttribute("aria-label", "Notifications");
-    fetch("/notifications/read", { method: "POST", credentials: "same-origin", headers: { Accept: "application/json" } }).catch(() => {});
+    // Read up to the newest one shown: one that came in meanwhile stays new (04-11).
+    const upto = panel.body.querySelector("[data-upto]");
+    const q = upto ? `?upto=${encodeURIComponent(upto.dataset.upto)}` : "";
+    fetch("/notifications/read" + q, { method: "POST", credentials: "same-origin", headers: { Accept: "application/json" } }).catch(() => {});
     // Opened from the keyboard, focus goes into it (it sits at the end of the page, 27 Tabs away
     // otherwise), and it closes once the focus is somewhere else on the page (09-11).
     if (keyboard) {

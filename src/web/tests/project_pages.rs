@@ -21,6 +21,30 @@ async fn the_bell_keeps_notifications_and_opening_it_reads_them() {
     assert_eq!(res.status(), StatusCode::OK);
     assert!(!get("/").await.contains("bell-badge"), "the badge is gone once it's opened");
     assert!(get("/notifications/panel").await.contains(">Earlier<"));
+    // Read up to the newest the panel showed: one that comes in between the panel and the read stays
+    // new (04-11).
+    let panel = get("/notifications/panel").await;
+    let upto = panel.split(r#"data-upto=""#).nth(1).and_then(|r| r.split('"').next()).unwrap().to_owned();
+    s.db.call(move |c| {
+        crate::notifications::store(c, "build", "Lituus 0.4 is ready", "", "/p/lituus", None)?;
+        c.execute("UPDATE notifications SET at = at + 1000 WHERE title = 'Lituus 0.4 is ready'", [])?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let res = s
+        .http
+        .post(s.url(&format!("/notifications/read?upto={upto}")))
+        .header(COOKIE, &cookie)
+        .header(ORIGIN, &s.base)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert!(get("/").await.contains("bell-badge"), "the one that came in meanwhile is still new");
+    let panel = get("/notifications/panel").await;
+    assert!(panel.find(">New<").unwrap() < panel.find("Lituus 0.4 is ready").unwrap(), "{panel}");
+    assert!(panel.find("Lituus 0.4 is ready").unwrap() < panel.find(">Earlier<").unwrap(), "{panel}");
     let agent = s.token(TokenKind::Project, Some("vinculum")).await;
     let res = s.http.get(s.url("/notifications/panel")).bearer_auth(&agent).send().await.unwrap();
     assert_eq!(res.status(), StatusCode::FORBIDDEN, "the owner's alone");
