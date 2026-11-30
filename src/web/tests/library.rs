@@ -289,6 +289,23 @@ fn two_column_pages_end_level() {
     assert!(record.contains(r#"<div class="split rec-lay level">"#));
 }
 
+/// Assets are linked with ?v=<version> and cached for good; the profile icons are linked without
+/// one, so a browser asks again the next day and a redrawn icon reaches it (06-6).
+#[tokio::test]
+async fn profile_icons_are_cached_for_a_day() {
+    let s = TestServer::start().await;
+    let cache = |path: &'static str| {
+        let s = &s;
+        async move {
+            let res = s.http.get(s.url(path)).send().await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK, "{path}");
+            res.headers()["cache-control"].to_str().unwrap().to_owned()
+        }
+    };
+    assert_eq!(cache("/static/avatars/owl.svg").await, "public, max-age=86400");
+    assert_eq!(cache("/static/app.css").await, "public, max-age=31536000, immutable");
+}
+
 /// The library's catalogue: the owner's, every component drawn with ui.css itself.
 #[tokio::test]
 async fn the_ui_catalogue_shows_the_library() {
