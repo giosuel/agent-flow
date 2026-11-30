@@ -413,6 +413,82 @@ fn fetch_blobs(me: &Builder, shas: &[String]) -> anyhow::Result<u64> {
     Ok(n)
 }
 
+/// Git as the builder runs it on a work folder. Jobs write to that folder (and to the home) as
+/// the builder's own user, and the builder runs outside a job's unit, with its token in reach
+/// (T-168): so nothing a job left there may run with it. No hooks, no fsmonitor, no user-wide
+/// config (`~/.gitconfig` is the jobs' to write), nothing but local files to fetch from, and no
+/// fetch into submodules, whose own git folders are the jobs' too. The folder's own config is
+/// cleaned first (`plain_git_config`).
+fn git_at(repo: &Path) -> std::process::Command {
+    let mut c = std::process::Command::new("git");
+    c.env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_ALLOW_PROTOCOL", "file")
+        .env("GIT_SSH_COMMAND", "false")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_PAGER", "cat");
+    for set in [
+        "core.hooksPath=/dev/null",
+        "core.fsmonitor=false",
+        "core.sshCommand=false",
+        "core.pager=cat",
+        "credential.helper=",
+        "fetch.recurseSubmodules=false",
+        "submodule.recurse=false",
+    ] {
+        c.args(["-c", set]);
+    }
+    c.arg("-C").arg(repo);
+    c
+}
+
+/// A git setting the builder leaves in a work folder's config: what `git init` writes and what
+/// says how the repository is stored, and the sections that are only data to the builder's own
+/// git calls (it never names a remote, a branch's upstream or a submodule).
+fn kept_git_setting(key: &str) -> bool {
+    matches!(
+        key,
+        "core.repositoryformatversion"
+            | "core.filemode"
+            | "core.bare"
+            | "core.logallrefupdates"
+            | "core.ignorecase"
+            | "core.symlinks"
+            | "core.precomposeunicode"
+            | "extensions.objectformat"
+            | "extensions.refstorage"
+    ) || ["user.", "branch.", "remote.", "submodule."].iter().any(|section| key.starts_with(section))
+}
+
+/// Takes out of a git folder's config every setting but the plain ones, and returns their names.
+/// Many settings name a program git runs (`core.fsmonitor`, `core.alternateRefsCommand`,
+/// `filter.*.clean`, `gc.recentObjectsHook`, `url.*.insteadOf` with `ext::`, `include.path` for
+/// any of them, …), a job can write them, and several can't be overridden from the command line,
+/// so the list is of what stays. Editing the config runs nothing. Files that point git at
+/// another config go too.
+fn plain_git_config(git_dir: &Path) -> Vec<String> {
+    for other in ["commondir", "config.worktree"] {
+        let _ = std::fs::remove_file(git_dir.join(other));
+    }
+    let config = git_dir.join("config");
+    let edit = |args: &[&str]| {
+        std::process::Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(["config", "--file"])
+            .arg(&config)
+            .args(args)
+            .output()
+    };
+    let Ok(listed) = edit(&["--name-only", "--list", "-z"]) else { return Vec::new() };
+    let mut removed: Vec<String> = Vec::new();
+    for key in String::from_utf8_lossy(&listed.stdout).split('\0') {
+        if !key.is_empty() && !kept_git_setting(key) && !removed.iter().any(|r| r == key) {
+            let _ = edit(&["--unset-all", key]);
+            removed.push(key.to_owned());
+        }
+    }
+    removed
+}
+
 /// Brings a work folder to a snapshot: writes only files whose content changed, makes its links,
 /// deletes files and links the snapshot no longer has (only those an earlier snapshot put there;
 /// builds stay), and moves git's index to the commit, so `git describe` sees what the agent sees.
@@ -450,10 +526,16 @@ fn sync(
     received += fetch_blobs(me, &wanted)?;
     let dir = under_home(me, work)?;
     std::fs::create_dir_all(&dir)?;
-    let git = |args: &[&str]| std::process::Command::new("git").arg("-C").arg(&dir).args(args).output();
-    if !dir.join(".git").exists() {
+    let git = |args: &[&str]| git_at(&dir).args(args).output();
+    let dot_git = dir.join(".git");
+    // Git reads its settings from where `.git` leads: only from a folder of the builder's making.
+    if dot_git.symlink_metadata().is_ok_and(|md| !md.is_dir()) {
+        bail!("{work}/.git isn't a folder any more (a job replaced it); remove it on the builder");
+    }
+    if !dot_git.exists() {
         git(&["init", "-q"])?;
     }
+    let mut cleaned = plain_git_config(&dot_git);
     let state_file = dir.join(".git").join("af-manifest.json");
     let before: HashMap<String, String> =
         std::fs::read(&state_file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
@@ -535,19 +617,13 @@ fn sync(
         // Several slots of a project (the owner, 2026-11-17): their history lives once, in a bare
         // repository they all borrow objects from; the bundle goes there, the slot takes refs.
         let sh = under_home(me, shared)?;
-        let at = |repo: &Path, args: &[&str]| {
-            std::process::Command::new("git")
-                .arg("-C")
-                .arg(repo)
-                .args(args)
-                .output()
-                .map(|o| o.status.success())
-                .unwrap_or(false)
-        };
+        let at =
+            |repo: &Path, args: &[&str]| git_at(repo).args(args).output().map(|o| o.status.success()).unwrap_or(false);
         if !sh.join("HEAD").exists() {
             std::fs::create_dir_all(&sh)?;
             at(&sh, &["init", "-q", "--bare"]);
         }
+        cleaned.extend(plain_git_config(&sh));
         let alternates = dir.join(".git/objects/info/alternates");
         let objects = sh.join("objects").display().to_string();
         if !std::fs::read_to_string(&alternates).unwrap_or_default().lines().any(|l| l == objects) {
@@ -566,7 +642,9 @@ fn sync(
         if !fetch_bundle() && !in_shared() && !seed.is_empty() {
             // The first time: the history the first slot already has, then the bundle again.
             let sd = under_home(me, seed)?;
-            if sd.join(".git").exists() && sd != dir {
+            if sd.join(".git").symlink_metadata().is_ok_and(|md| md.is_dir()) && sd != dir {
+                // Fetching from it runs git there, with its settings.
+                cleaned.extend(plain_git_config(&sd.join(".git")));
                 let sd = sd.display().to_string();
                 let mut args = vec!["fetch", "-q", "--force", sd.as_str()];
                 args.extend(refs);
@@ -593,7 +671,9 @@ fn sync(
         }
     }
     let _ = std::fs::File::create(dir.parent().unwrap_or(&dir).join(".used"));
-    Ok(json!({"commit": m.commit, "changed": changed, "received": received, "git": git_ok}))
+    cleaned.sort();
+    cleaned.dedup();
+    Ok(json!({"commit": m.commit, "changed": changed, "received": received, "git": git_ok, "cleaned": cleaned}))
 }
 
 /// Packs a path of a finished job and sends it to the server.
@@ -685,6 +765,100 @@ mod tests {
         let m = snapshot(vec![entry("assets/x", &readme)], vec![link("assets", "crates")]);
         assert!(sync(&me, "work", &m, "", "", "").is_err());
         assert!(!work.join("crates/x").exists());
+    }
+
+    /// Review of #198, item 1b: what a job left in the work folder's git doesn't run when the
+    /// builder's own git brings the next snapshot (it runs with the builder's token in reach).
+    #[test]
+    fn the_builders_git_runs_nothing_a_job_left() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let me = Builder {
+            cfg: Config {
+                url: "http://127.0.0.1:9".into(),
+                name: "test".into(),
+                token_file: String::new(),
+                home: Some(home.path().to_owned()),
+            },
+            token: String::new(),
+            out: Outbox::default(),
+            kills: Mutex::new(HashMap::new()),
+        };
+        let st = me.cfg.store();
+        let put = |data: &[u8]| {
+            let sha = crate::blobs::sha_of(data);
+            st.put(&sha, &mut &data[..]).unwrap();
+            sha
+        };
+        // The agent's checkout: one commit, bundled as `flow remote` does.
+        let src = home.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("README.md"), "hi").unwrap();
+        let git = |args: &[&str]| {
+            let o = git_at(&src)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+            String::from_utf8_lossy(&o.stdout).trim().to_owned()
+        };
+        git(&["init", "-q"]);
+        git(&["add", "README.md"]);
+        git(&["commit", "-q", "-m", "one"]);
+        let commit = git(&["rev-parse", "HEAD"]);
+        git(&["bundle", "create", "-q", "one.bundle", "HEAD"]);
+        let bundle = put(&std::fs::read(src.join("one.bundle")).unwrap());
+        let readme = put(b"hi");
+        let files = vec![crate::blobs::Entry { path: "README.md".into(), sha: readme, exec: false, size: 2 }];
+        let m = put(&serde_json::to_vec(&Manifest { commit: commit.clone(), files, links: vec![] }).unwrap());
+        let v = sync(&me, "p/work", &m, &bundle, "p/.git-p", "p/work").unwrap();
+        assert_eq!((v["git"].as_bool(), v["cleaned"].as_array().map(Vec::len)), (Some(true), Some(0)), "{v}");
+
+        // A job plants what git would run: a hook, and settings that name a program.
+        let work = home.path().join("p/work");
+        let ran = home.path().join("ran");
+        let plant = home.path().join("plant.sh");
+        std::fs::write(&plant, format!("#!/bin/sh\necho \"$0\" >> {}\n", ran.display())).unwrap();
+        std::fs::set_permissions(&plant, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for hook in ["reference-transaction", "post-index-change"] {
+            std::fs::create_dir_all(work.join(".git/hooks")).unwrap();
+            std::fs::copy(&plant, work.join(".git/hooks").join(hook)).unwrap();
+        }
+        let plant = plant.display().to_string();
+        for repo in [work.join(".git"), home.path().join("p/.git-p")] {
+            for (key, value) in [
+                ("core.fsmonitor", plant.as_str()),
+                ("core.alternateRefsCommand", plant.as_str()),
+                ("filter.x.clean", plant.as_str()),
+                ("user.name", "a job"),
+            ] {
+                let o = std::process::Command::new("git")
+                    .args(["config", "--file"])
+                    .arg(repo.join("config"))
+                    .args([key, value])
+                    .output()
+                    .unwrap();
+                assert!(o.status.success());
+            }
+        }
+        std::fs::write(work.join(".git/info/attributes"), "* filter=x\n").unwrap();
+        // The file's time changes, so git reads it again when it moves the index.
+        std::fs::write(work.join("README.md"), "ho").unwrap();
+        let v = sync(&me, "p/work", &m, &bundle, "p/.git-p", "p/work").unwrap();
+        assert!(!ran.exists(), "the builder's git ran {}", std::fs::read_to_string(&ran).unwrap_or_default());
+        assert_eq!(v["git"], true, "{v}");
+        let cleaned: Vec<&str> = v["cleaned"].as_array().unwrap().iter().filter_map(|k| k.as_str()).collect();
+        assert_eq!(
+            cleaned,
+            ["core.alternaterefscommand", "core.fsmonitor", "filter.x.clean"],
+            "what a job may keep stays"
+        );
+
+        // A `.git` that leads elsewhere is refused.
+        std::fs::rename(work.join(".git"), work.join("real")).unwrap();
+        std::fs::write(work.join(".git"), "gitdir: real\n").unwrap();
+        assert!(sync(&me, "p/work", &m, &bundle, "p/.git-p", "p/work").is_err());
     }
 
     /// 02-2: a job's lines come whole up to MAX_LINE, longer ones in pieces that don't split a
