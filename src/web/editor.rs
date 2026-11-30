@@ -37,6 +37,9 @@ pub struct MdEditor {
     pub label: String,
     /// The footer's line on the right, e.g. who hears of the edit.
     pub note: String,
+    /// The text is the owner's and saved nowhere: a save given back (too big, or saved meanwhile).
+    /// Closing or leaving asks before it's dropped, though the page came with it (06-7).
+    pub unsaved: bool,
 }
 
 impl MdEditor {
@@ -53,5 +56,41 @@ impl MdEditor {
                 }
             })
             .collect()
+    }
+}
+
+/// The sections a save took from the newer version, as the address names them (`taken`), when
+/// they're all sections of the document now: the notice shows only the document's own titles,
+/// never other text from the address (03-3). Titles are joined with ", " and may hold one too.
+pub fn known_sections<'a>(taken: &str, titles: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    let titles: Vec<&str> = titles.into_iter().collect();
+    let mut rest = taken;
+    loop {
+        // The longest title that starts what's left and ends there or at the next ", ".
+        let t = titles
+            .iter()
+            .filter(|t| !t.is_empty() && rest.strip_prefix(**t).is_some_and(|r| r.is_empty() || r.starts_with(", ")))
+            .max_by_key(|t| t.len())?;
+        rest = &rest[t.len()..];
+        if rest.is_empty() {
+            return Some(taken.to_owned());
+        }
+        rest = &rest[2..];
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn only_the_documents_own_titles_come_from_the_address() {
+        let titles = ["Introduction", "Roadmap", "Build, test and release"];
+        let known = |t: &str| super::known_sections(t, titles);
+        assert_eq!(known("Roadmap").as_deref(), Some("Roadmap"));
+        assert_eq!(known("Roadmap, Build, test and release").as_deref(), Some("Roadmap, Build, test and release"));
+        assert_eq!(known("Build, test and release, Roadmap").as_deref(), Some("Build, test and release, Roadmap"));
+        assert_eq!(known(""), None);
+        assert_eq!(known("Roadmap, our new bank details"), None);
+        assert_eq!(known("Roadmapx"), None);
+        assert_eq!(known("Roadmap, "), None);
     }
 }

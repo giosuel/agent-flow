@@ -1,5 +1,5 @@
 {# The shared Markdown editor (see src/web/editor.rs); `ed` is an MdEditor. #}
-<form method="post" action="{{ ed.action }}" class="pd-edit" data-md-editor data-preview="{{ ed.preview_url }}"{% if !ed.rev_url.is_empty() %} data-rev="{{ ed.rev_url }}"{% endif %} data-base="{{ ed.base_rev }}">
+<form method="post" action="{{ ed.action }}" class="pd-edit" data-md-editor data-preview="{{ ed.preview_url }}"{% if !ed.rev_url.is_empty() %} data-rev="{{ ed.rev_url }}"{% endif %} data-base="{{ ed.base_rev }}"{% if ed.unsaved %} data-unsaved{% endif %}>
   {% for (k, v) in ed.hidden %}<input type="hidden" name="{{ k }}" value="{{ v }}">{% endfor %}
   <input type="hidden" name="base_rev" value="{{ ed.base_rev }}">
   {% if !ed.conflicts.is_empty() %}

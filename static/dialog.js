@@ -19,8 +19,11 @@
   let list = [];
   let at = -1;
   let opener = null;
-  // The page under the dialog (its address before the record's).
+  // The page under the dialog (its address before the record's), and the record's own.
   let under = location.pathname + location.search;
+  let here = null;
+  // The answer to the latest request only: fast ‹ › show the record they ended on (04-15).
+  let seq = 0;
 
   const record = (a) => {
     if (!a || a.target || a.hasAttribute("download")) return null;
@@ -50,15 +53,18 @@
   // `soft`: opened by the page itself (a direct link); if it can't be shown, stay on the page
   // instead of going to its address (which is this page again).
   async function show(path, soft) {
+    const n = ++seq;
     let doc;
     try {
       const r = await fetch(path, { headers: { accept: "text/html" }, credentials: "same-origin" });
       if (!r.ok || r.redirected) throw new Error("not shown");
       doc = new DOMParser().parseFromString(await r.text(), "text/html");
     } catch {
+      if (n !== seq) return false;
       if (!soft) location.href = path;
       return false;
     }
+    if (n !== seq) return false;
     const main = doc.querySelector("main");
     if (!main) {
       if (!soft) location.href = path;
@@ -68,6 +74,15 @@
     const body = box.body;
     body.replaceChildren(...[...main.childNodes].map((n) => document.importNode(n, true)));
     for (const el of body.querySelectorAll(".crumb-row, .back-bar")) el.remove();
+    // Over the record's own page its ids would be there twice, and "Show all N changes" (a label
+    // for a checkbox) would open the page's history behind it (06-11).
+    for (const el of body.querySelectorAll("[id]")) {
+      if (document.getElementById(el.id) === el) continue;
+      const was = el.id;
+      el.id = `${was}-dlg`;
+      for (const l of body.querySelectorAll(`label[for="${CSS.escape(was)}"]`)) l.htmlFor = el.id;
+      for (const l of body.querySelectorAll(`[aria-labelledby="${CSS.escape(was)}"]`)) l.setAttribute("aria-labelledby", el.id);
+    }
     // The page's path continues in the dialog's header (D-222): its earlier parts go there, the
     // last is the record.
     const title = box.title;
@@ -94,6 +109,7 @@
       n.value = u.pathname + u.search;
     }
     body.scrollTop = 0;
+    here = path;
     document.dispatchEvent(new CustomEvent("af:content", { detail: body }));
     return true;
   }
@@ -115,9 +131,14 @@
   }
 
   // Closing: Back does it (the dialog's address is a history entry); popstate does the rest.
+  // `asked`: the owner has said to drop what was typed (✕, Esc), so that Back doesn't ask again.
+  let asked = false;
+  let asking = false;
   function close() {
-    if (history.state && history.state.rdlg) history.back();
-    else hide();
+    if (history.state && history.state.rdlg) {
+      asked = true;
+      history.back();
+    } else hide();
   }
 
   function hide() {
@@ -125,6 +146,21 @@
   }
 
   window.addEventListener("popstate", (e) => {
+    // The browser's own Back (or Forward) with an answer typed and not sent asks first, as ✕
+    // does (T-192): the record's entry goes back, and only "Drop it" goes on.
+    if (box && here && !asked && window.afDlg.changed(box.body)) {
+      history.pushState({ rdlg: here }, "", here);
+      if (asking) return;
+      asking = true;
+      window.afDlg.leave(box).then((yes) => {
+        asking = false;
+        if (!yes || !box) return;
+        asked = true;
+        history.back();
+      });
+      return;
+    }
+    asked = false;
     if (e.state && e.state.rdlg) {
       // Forward again into a dialog: show it.
       show(e.state.rdlg);

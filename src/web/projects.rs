@@ -64,14 +64,11 @@ async fn save_settings(
     Form(f): Form<SettingsForm>,
 ) -> AppResult<Response> {
     actor.require_owner()?;
-    let back = |code: &str| -> AppResult<Response> {
-        Ok(Redirect::to(&format!("/p/{slug}/settings?settings={code}")).into_response())
-    };
     if f.name.trim().is_empty() {
-        return back("name");
+        return settings_refused(&state, &actor, &slug, f, "name").await;
     }
     if !f.repo.trim().is_empty() && crate::github::check_repo(f.repo.trim()).is_err() {
-        return back("repo");
+        return settings_refused(&state, &actor, &slug, f, "repo").await;
     }
     let lines = |s: &str| s.lines().map(str::to_owned).collect::<Vec<_>>();
     let patch = projects::ProjectPatch {
@@ -92,30 +89,89 @@ async fn save_settings(
     let result = state
         .db
         .call(move |c| {
-            let p = projects::require(c, &s)?;
-            let mut changed = projects::update(c, p.id, &patch, &who)?;
-            if crate::remote::project_server(c, p.id)?.unwrap_or_default() != server {
-                crate::remote::set_project_server(c, p.id, &server)?;
+            // All or nothing (NEW-3, 03-6): a check that refuses leaves every field as it was.
+            let tx = c.transaction()?;
+            let p = projects::require(&tx, &s)?;
+            let new_server = crate::remote::project_server(&tx, p.id)?.unwrap_or_default() != server;
+            if new_server && !server.is_empty() && !crate::remote::load_servers(&tx)?.iter().any(|b| b.name == server) {
+                return Ok(Err("server"));
+            }
+            let mut changed = match projects::update(&tx, p.id, &patch, &who) {
+                Ok(changed) => changed,
+                Err(e) if format!("{e:#}").contains("build") || format!("{e:#}").contains("product") => {
+                    return Ok(Err("product"));
+                }
+                Err(e) => return Err(e),
+            };
+            if new_server {
+                crate::remote::set_project_server(&tx, p.id, &server)?;
                 changed.push("build server");
             }
-            Ok(changed)
+            tx.commit()?;
+            Ok(Ok(changed))
         })
         .await;
     match result {
-        Ok(changed) => {
+        Ok(Ok(changed)) => {
             if !changed.is_empty() {
                 let what = format!("project settings changed: {}", changed.join(", "));
                 let e = Entry::new(&actor, Via::Page, Action::Write, what).project(slug.clone()).ip(Some(ip.0));
                 activity::write(&state.db, e).await;
             }
-            back("saved")
+            Ok(Redirect::to(&format!("/p/{slug}/settings?settings=saved")).into_response())
         }
-        Err(e) if format!("{e:#}").contains("build") || format!("{e:#}").contains("product") => back("product"),
+        Ok(Err(code)) => settings_refused(&state, &actor, &slug, f, code).await,
         Err(e) => {
             tracing::warn!("saving {slug}'s settings: {e:#}");
-            back("failed")
+            settings_refused(&state, &actor, &slug, f, "failed").await
         }
     }
+}
+
+/// A save that was refused: the settings page again with what was typed and why, never the stored
+/// values in its place (T-194). The form is marked unsaved, so closing it asks first.
+async fn settings_refused(
+    state: &AppState,
+    actor: &Actor,
+    slug: &str,
+    f: SettingsForm,
+    code: &str,
+) -> AppResult<Response> {
+    let s = slug.to_owned();
+    let (p, servers) = state
+        .db
+        .call(move |c| {
+            let p = projects::require(c, &s)?;
+            let servers = crate::remote::load_servers(c)?.into_iter().map(|b| b.name).collect::<Vec<_>>();
+            Ok((p, servers))
+        })
+        .await?;
+    let edit = EditView {
+        build_server: f.build_server.trim().to_owned(),
+        servers,
+        models: super::new_project::choices(super::new_project::MODELS, &f.model),
+        efforts: super::new_project::choices(super::new_project::EFFORTS, &f.effort),
+        name: f.name,
+        description: f.description,
+        repo: f.repo,
+        checkout: f.checkout,
+        machine: f.machine,
+        model: f.model,
+        effort: f.effort,
+        ports: f.ports,
+        build_product: f.build_product,
+    };
+    let notice = settings_notice(Some(code)).map(|(t, _)| t);
+    render(SettingsPage {
+        nav: nav(state, actor, "/projects").await.in_project(state, &p.slug, "settings").await,
+        slug: p.slug,
+        name: p.name,
+        status: p.status,
+        edit,
+        notice,
+        notice_bad: true,
+        unsaved: true,
+    })
 }
 
 #[derive(Deserialize)]
@@ -166,6 +222,8 @@ struct SettingsPage {
     edit: EditView,
     notice: Option<String>,
     notice_bad: bool,
+    /// The form holds what a refused save gave back: closing asks before it's dropped.
+    unsaved: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -197,6 +255,7 @@ async fn settings_page(
         edit,
         notice,
         notice_bad,
+        unsaved: false,
     })
 }
 
@@ -224,6 +283,7 @@ fn settings_notice(code: Option<&str>) -> Option<(String, bool)> {
         "saved" => ("Saved. The project's agent sees the change the next time it checks.".into(), false),
         "name" => ("The name can't be empty. Nothing was saved.".into(), true),
         "repo" => ("The repository is owner/name, e.g. giosuel/vinculum. Nothing was saved.".into(), true),
+        "server" => ("That build server isn't there any more. Nothing was saved.".into(), true),
         "product" => (
             "That build product isn't free or isn't a valid name (lowercase letters, digits and dashes). Nothing was saved.".into(),
             true,

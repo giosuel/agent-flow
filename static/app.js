@@ -89,15 +89,53 @@ window.afDlg = (() => {
     if (x.tagName === "TEXTAREA" || (x.tagName === "INPUT" && !/^(hidden|submit|button|reset|image)$/.test(x.type))) return x.value !== x.defaultValue;
     return false;
   };
-  const changed = (root) => [...root.querySelectorAll("form")]
-    .some((f) => (f.getAttribute("method") || "").toLowerCase() === "post" && [...f.elements].some(edited));
-  // Before a dialog closes or shows something else: true when nothing would be lost, else a promise
-  // of the owner's choice in the app's own dialog (the project document asks in its own words).
-  const leave = (d) => {
-    if (!changed(d.body)) return true;
-    if (d.el.querySelector("form[data-md-editor]") && window.afDocGuard) return window.afDocGuard();
+  // A form that posts and holds something not saved: a field changed, or all of it when the server
+  // gave it back refused (data-unsaved: a document too big or saved meanwhile, settings it refused;
+  // its fields came back as typed, 06-7). One on its way (data-sending) isn't: its answer replaces
+  // it, and a refusal takes the mark off again (T-193).
+  const unsaved = (f) => (f.getAttribute("method") || "").toLowerCase() === "post" && f.dataset.sending === undefined
+    && (f.dataset.unsaved !== undefined || [...f.elements].some(edited));
+  const changed = (root) => [...root.querySelectorAll("form")].some(unsaved);
+  // Before what's in `root` goes (a dialog closes or shows something else, the page is left): true
+  // when nothing would be lost, else a promise of the owner's choice in the app's own dialog (the
+  // project document asks in its own words).
+  const ask = (root) => {
+    const forms = [...root.querySelectorAll("form")].filter(unsaved);
+    if (!forms.length) return true;
+    if (window.afDocGuard && forms.every((f) => f.matches("[data-md-editor]"))) return window.afDocGuard();
     return window.afDialog({ title: "Drop what you entered?", text: "It isn't saved or sent yet.", ok: "Drop it", cancel: "Keep editing", danger: true });
   };
+  const leave = (d) => ask(d.body);
+  // Leaving the page by a link asks the same (T-194, 07-1): a crumb in a record, "Its builds on its
+  // page" in Settings, a filter beside a typed answer. Links a script shows in place (dialogs,
+  // records, the phone's tabs) took the click before it gets here; the browser's own question is
+  // left for a reload, Back to another page or closing the tab.
+  let leaving = false;
+  window.addEventListener("click", (e) => {
+    const a = e.target.closest && e.target.closest("a[href]");
+    if (!a || leaving || e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+    if (a.target || a.hasAttribute("download")) return;
+    const u = new URL(a.href, location.href);
+    if (!/^https?:$/.test(u.protocol) || (u.hash && u.href.split("#")[0] === location.href.split("#")[0])) return;
+    const ok = ask(document.body);
+    if (ok === true) return;
+    e.preventDefault();
+    // "Drop it": the same click again, which the browser follows without its own question.
+    ok.then((yes) => {
+      if (!yes) return;
+      leaving = true;
+      a.click();
+      leaving = false;
+    });
+  });
+  window.addEventListener("beforeunload", (e) => {
+    if (!leaving && changed(document.body)) { e.preventDefault(); e.returnValue = ""; }
+  });
+  // A form posted as a page (no script took it) is on its way: leaving for its answer doesn't ask.
+  window.addEventListener("submit", (e) => {
+    const f = e.target;
+    if (!e.defaultPrevented && (f.getAttribute("method") || "").toLowerCase() === "post") f.dataset.sending = "";
+  });
   const lock = () => document.documentElement.classList.toggle("dlg-on", stack.some((d) => !d.pop));
   document.addEventListener("keydown", (e) => {
     const d = top();
@@ -196,7 +234,8 @@ window.afDlg = (() => {
     if (!pop) d.el.querySelector(".dlg-x").focus({ preventScroll: true });
     return d;
   };
-  return { open, top, leave: async (d) => leave(d), closePop: () => { const d = top(); if (d && d.pop) d.close(); } };
+  // changed: would leaving ask (Back in a record, T-192); ask: leave for any part of the page.
+  return { open, top, leave: async (d) => leave(d), ask: async (root) => ask(root), changed, closePop: () => { const d = top(); if (d && d.pop) d.close(); } };
 })();
 
 // Confirms and messages in that dialog, never the browser's (the owner, 2026-11-17: "remove all
@@ -230,13 +269,18 @@ window.afDialog = ({ title, text = "", body = null, size = "sm", ok = "OK", canc
 
 // A form posted from a dialog that didn't come back as the page it shows (refused, a server error,
 // AgentFlow restarting or out of reach): the dialog and what was typed in it stay, and the reason
-// from the error page is said, never a blank page instead (04-6, 04-7).
-window.afRefused = (html, status) => {
+// from the error page is said, never a blank page instead (04-6, 04-7). Signed out (the session
+// ended meanwhile), it says so: trying again would only be refused again (06-5). `kept`: false when
+// the dialog was closed while it was sent, so nothing typed is left to try again with.
+window.afRefused = (html, status, kept = true) => {
   const doc = html ? new DOMParser().parseFromString(html, "text/html") : null;
   const why = doc && doc.querySelector(".bare-in h1 + .sub");
-  const text = why && why.textContent.trim()
-    ? why.textContent.trim()
-    : status ? `AgentFlow answered ${status}. What you entered is still here; try again.` : "AgentFlow didn't answer. What you entered is still here; try again.";
+  const again = kept ? "What you entered is still here; try again." : "Nothing was saved.";
+  const text = status === 401
+    ? (kept ? "You're signed out. Sign in again in another tab, then save again; what you entered is still here." : "You're signed out, so nothing was saved.")
+    : why && why.textContent.trim()
+      ? why.textContent.trim()
+      : status ? `AgentFlow answered ${status}. ${again}` : `AgentFlow didn't answer. ${again}`;
   return window.afDialog({ title: "Couldn't save", text });
 };
 
@@ -656,6 +700,8 @@ document.addEventListener("af:content", (e) => foldRail(e.detail));
     const a = e.target.closest && e.target.closest(".proj-tabs a[href]");
     if (!a || !phone.matches || e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
     e.preventDefault();
+    // The tab's content goes: an answer typed in it and not sent is asked about first (07-1).
+    if (!(await window.afDlg.ask(document.getElementById("main") || document.body))) return;
     const url = a.href;
     const bar = a.parentElement;
     for (const t of bar.querySelectorAll("a")) {
@@ -703,10 +749,19 @@ document.addEventListener("change", (e) => {
 (() => {
   let panel = null;
   let away = null;
+  // One panel at a time: a second click while the first is loading waits for it (04-12).
+  let loading = false;
   const open = async (bell, keyboard) => {
-    const res = await fetch("/notifications/panel", { credentials: "same-origin" });
+    if (loading) return;
+    loading = true;
+    let res, html;
+    try {
+      res = await fetch("/notifications/panel", { credentials: "same-origin" });
+      if (res.ok) html = await res.text();
+    } finally {
+      loading = false;
+    }
     if (!res.ok) { location.href = bell.href; return; }
-    const html = await res.text();
     panel = window.afDlg.open({
       pop: true, anchor: bell, cls: "ntf-panel", title: "Notifications",
       closed: () => {
@@ -722,7 +777,10 @@ document.addEventListener("change", (e) => {
     // Read: the badge goes now (here and on the phone's bell).
     for (const b of document.querySelectorAll(".bell-badge")) b.remove();
     for (const b of document.querySelectorAll("[data-bell]")) b.setAttribute("aria-label", "Notifications");
-    fetch("/notifications/read", { method: "POST", credentials: "same-origin", headers: { Accept: "application/json" } }).catch(() => {});
+    // Read up to the newest one shown: one that came in meanwhile stays new (04-11).
+    const upto = panel.body.querySelector("[data-upto]");
+    const q = upto ? `?upto=${encodeURIComponent(upto.dataset.upto)}` : "";
+    fetch("/notifications/read" + q, { method: "POST", credentials: "same-origin", headers: { Accept: "application/json" } }).catch(() => {});
     // Opened from the keyboard, focus goes into it (it sits at the end of the page, 27 Tabs away
     // otherwise), and it closes once the focus is somewhere else on the page (09-11).
     if (keyboard) {
@@ -755,10 +813,6 @@ document.addEventListener("change", (e) => {
 // the cog is a link to that page.
 (() => {
   let d = null;
-  const shellOf = (html) => {
-    const doc = new DOMParser().parseFromString(html, "text/html");
-    return doc.querySelector(".set-shell");
-  };
   const show = (shell) => {
     d.body.replaceChildren(shell);
     shell.querySelector(".set-pane")?.scrollTo(0, 0);
@@ -767,7 +821,7 @@ document.addEventListener("change", (e) => {
   };
   // A form that comes back without the settings (a token GitHub refused, an error, no answer)
   // keeps the dialog and its fields and says why: its address only takes a POST, so going there
-  // would be a blank 405 page.
+  // would be a blank 405 page. False when a form was refused.
   const load = async (url, init, soft) => {
     const box = d;
     const post = !!init && init.method === "POST";
@@ -777,19 +831,31 @@ document.addEventListener("change", (e) => {
       try {
         res = await fetch(url, { credentials: "same-origin", ...init });
       } catch (e) {
-        if (post) { window.afRefused(); return; }
+        if (post) { window.afRefused(null, 0, d === box); return false; }
         throw e;
       }
       const html = await res.text();
-      const shell = shellOf(html);
-      if (shell) { if (d === box) show(shell); return; }
-      if (post) { window.afRefused(html, res.status); return; }
+      const doc = new DOMParser().parseFromString(html, "text/html");
+      const shell = doc.querySelector(".set-shell");
+      if (shell) {
+        if (d === box) show(shell);
+        // Who you are in the bar follows a saved Profile: icon, name and email (06-8).
+        if (post) {
+          for (const sel of ["header .me-btn", "header .me-who"]) {
+            const was = document.querySelector(sel), now = doc.querySelector(sel);
+            if (was && now && was.outerHTML !== now.outerHTML) was.replaceWith(document.importNode(now, true));
+          }
+        }
+        return true;
+      }
+      if (post) { window.afRefused(html, res.status, d === box); return false; }
       throw new Error("no settings in the answer");
     } catch (_) {
       if (soft) box.close(); else location.href = typeof url === "string" ? url : "/settings";
     } finally {
       box.el.classList.remove("busy");
     }
+    return true;
   };
   const open = (url, soft, opener) => {
     d = window.afDlg.open({ size: "lg", cls: "sdlg", title: "Settings", opener, closed: () => { d = null; } });
@@ -803,13 +869,18 @@ document.addEventListener("change", (e) => {
         e.preventDefault();
         window.afDlg.leave(d).then((yes) => { if (yes) load(u.pathname + u.search); });
       }
-      else if (u.origin === location.origin && !a.target) d.close();
+      // Another page: it closes as the page goes, unless something typed in it is asked about
+      // first (afDlg, T-194).
+      else if (u.origin === location.origin && !a.target && !window.afDlg.changed(d.body)) d.close();
     });
     d.el.addEventListener("submit", (e) => {
       const form = e.target;
       if (!form.matches("form[method=post], form[method=POST]")) return;
       e.preventDefault();
-      load(form.action, { method: "POST", body: new URLSearchParams(new FormData(form, e.submitter)), headers: { "Content-Type": "application/x-www-form-urlencoded" } });
+      // Sent: closing meanwhile doesn't ask about it (a switch, T-193); refused, it asks again.
+      form.dataset.sending = "";
+      load(form.action, { method: "POST", body: new URLSearchParams(new FormData(form, e.submitter)), headers: { "Content-Type": "application/x-www-form-urlencoded" } })
+        .then((ok) => { if (!ok) delete form.dataset.sending; });
     });
     load(url, undefined, soft);
   };
@@ -847,6 +918,7 @@ document.addEventListener("change", (e) => {
   // in its own words); the editor's edits are then dropped, so leaving the page doesn't ask again.
   const saved = (box) => {
     for (const ed of box ? box.el.querySelectorAll("form[data-md-editor] textarea[name=text]") : []) ed.defaultValue = ed.value;
+    for (const f of box ? box.el.querySelectorAll("form[data-unsaved]") : []) delete f.dataset.unsaved;
   };
   const dismiss = (box) => {
     saved(box);
@@ -854,25 +926,26 @@ document.addEventListener("change", (e) => {
   };
   // A form whose answer is neither such a page nor a success (refused, an error, no answer) stays
   // where it is with what was typed in it, and the reason is said (04-7: the document's edits were
-  // lost on a save that failed).
+  // lost on a save that failed). False when a form was refused.
   const show = async (url, init, soft) => {
     const post = !!init && init.method === "POST";
+    const box = d;
     let res, html;
     try {
       res = await fetch(url, { credentials: "same-origin", ...init });
       html = await res.text();
     } catch (_) {
-      if (post) { window.afRefused(); return; }
+      if (post) { window.afRefused(null, 0, !box || d === box); return false; }
       if (!soft) location.href = url;
-      return;
+      return true;
     }
     const doc = new DOMParser().parseFromString(html, "text/html");
     const content = doc.querySelector("[data-dlg-content]");
     if (!content) {
-      if (post && !res.ok) { window.afRefused(html, res.status); return; }
+      if (post && !res.ok) { window.afRefused(html, res.status, !box || d === box); return false; }
       if (post) saved(d);
       if (!soft) location.href = res.url;
-      return;
+      return true;
     }
     const h1 = content.querySelector(".head h1");
     const title = h1 ? h1.textContent : document.title;
@@ -887,7 +960,12 @@ document.addEventListener("change", (e) => {
         const form = e.target;
         if ((form.getAttribute("method") || "").toLowerCase() !== "post") return;
         e.preventDefault();
-        show(form.action, { method: "POST", body: new URLSearchParams(new FormData(form, e.submitter)), headers: { "Content-Type": "application/x-www-form-urlencoded" } });
+        // Sent: closing meanwhile doesn't ask about it (T-193); refused, it asks again. The
+        // document's edits stay unsaved until the answer.
+        const md = form.matches("[data-md-editor]");
+        if (!md) form.dataset.sending = "";
+        show(form.action, { method: "POST", body: new URLSearchParams(new FormData(form, e.submitter)), headers: { "Content-Type": "application/x-www-form-urlencoded" } })
+          .then((ok) => { if (!ok) delete form.dataset.sending; });
       }, true);
     } else {
       d.el.classList.remove(...SIZES);
@@ -898,12 +976,17 @@ document.addEventListener("change", (e) => {
     d.body.scrollTo(0, 0);
     if (!d.el.contains(document.activeElement)) d.el.querySelector(".dlg-x").focus({ preventScroll: true });
     document.dispatchEvent(new CustomEvent("af:content", { detail: content }));
+    return true;
   };
   document.addEventListener("click", (e) => {
     const a = e.target.closest("a[data-dlg]");
     if (!a || e.metaKey || e.ctrlKey || e.shiftKey || e.button) return;
     e.preventDefault();
-    show(a.href);
+    // A link in the dialog shows its page in place of what's there: what was typed in it is asked
+    // about first (T-194; the editor's Cancel has asked already).
+    const box = d && d.el.contains(a) ? d : null;
+    if (!box) { show(a.href); return; }
+    window.afDlg.leave(box).then((yes) => { if (yes && d === box) show(a.href); });
   });
   document.addEventListener("submit", (e) => {
     const form = e.target.closest("form[data-dlg]");
@@ -1033,9 +1116,17 @@ document.addEventListener("click", (e) => {
     for (const a of toc.querySelectorAll("a")) a.classList.toggle("on", a.getAttribute("href") === "#" + (cur || toc.querySelector("a")?.getAttribute("href").slice(1)));
   }, true);
 
+  // Edited, or given back by a save that was refused (too big, or saved meanwhile): the text in it
+  // is the owner's and saved nowhere, though the page came with it (06-7).
   const dirty = (form) => {
     const ta = form && form.querySelector("textarea[name=text]");
-    return !!ta && ta.value !== ta.defaultValue;
+    return !!ta && (form.dataset.unsaved !== undefined || ta.value !== ta.defaultValue);
+  };
+  // Dropped on purpose, or on its way as a page: leaving doesn't ask about it any more.
+  const drop = (form) => {
+    const ta = form.querySelector("textarea[name=text]");
+    ta.defaultValue = ta.value;
+    delete form.dataset.unsaved;
   };
   // The app's dialog, never the browser's own (N-19 #38, T-114).
   const ask = () => window.afDialog({ title: "Drop your edits?", text: "What you changed in the document isn't saved.", ok: "Drop them", cancel: "Keep editing", danger: true });
@@ -1051,16 +1142,13 @@ document.addEventListener("click", (e) => {
     e.stopImmediatePropagation();
     ask().then((yes) => {
       if (!yes) return;
-      const ta = a.closest("form").querySelector("textarea[name=text]");
-      ta.defaultValue = ta.value;
+      drop(a.closest("form"));
       a.dataset.confirmed = "1";
       a.click();
       delete a.dataset.confirmed;
     });
   }, true);
-  window.addEventListener("beforeunload", (e) => {
-    if (dirty(document.querySelector("form[data-md-editor]"))) { e.preventDefault(); e.returnValue = ""; }
-  });
+  // Leaving the page asks through afDlg (a link) or the browser (a reload, closing the tab).
 
   // Section helpers for "Use its version": the text split at `## ` headings outside code.
   const split = (text) => {
@@ -1096,6 +1184,7 @@ document.addEventListener("click", (e) => {
         if (res.ok && n === seq) prev.innerHTML = await res.text(); // rendered and sanitised by the server
       } catch (_) { /* the preview waits for the next edit */ }
     };
+    if (flag) flag.hidden = !dirty(form);
     ta.addEventListener("input", () => {
       if (flag) flag.hidden = !dirty(form);
       clearTimeout(timer);
@@ -1106,7 +1195,7 @@ document.addEventListener("click", (e) => {
     });
     // Saved once the form posts as a page (leaving it doesn't ask); a dialog that posts it in the
     // script (prevented here) keeps the edits unsaved until its answer comes back.
-    form.addEventListener("submit", (e) => { if (!e.defaultPrevented) ta.defaultValue = ta.value; });
+    form.addEventListener("submit", (e) => { if (!e.defaultPrevented) drop(form); });
     // Formatting buttons wrap the selection or start a line.
     form.addEventListener("click", (e) => {
       const b = e.target.closest("button[data-md]");

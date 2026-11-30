@@ -97,8 +97,10 @@ struct DocQuery {
     taken: Option<String>,
 }
 
-fn notice(done: Option<&str>, taken: Option<&str>, agent: &str) -> Option<(bool, String)> {
-    let taken = taken.filter(|t| !t.is_empty());
+/// `taken` comes from the address: only the document's own section titles are shown (03-3).
+fn notice(done: Option<&str>, taken: Option<&str>, agent: &str, text: &str) -> Option<(bool, String)> {
+    let titles = projectdoc::sections(text).into_iter().map(|(t, _)| t).collect::<Vec<_>>();
+    let taken = taken.and_then(|t| super::editor::known_sections(t, titles.iter().map(String::as_str)));
     done.map(|o| match (o, taken) {
         ("saved", Some(t)) => (
             true,
@@ -148,11 +150,11 @@ async fn page(
             Ok((p, d, history, old, sections))
         })
         .await?;
-    let editor =
-        (owner && q.edit == Some(1)).then(|| doc_editor(&p.slug, d.text.clone(), d.rev, Vec::new(), String::new()));
+    let editor = (owner && q.edit == Some(1))
+        .then(|| doc_editor(&p.slug, d.text.clone(), d.rev, Vec::new(), String::new(), false));
     render(DocPage {
         nav: nav(&state, &actor, "/projects").await.in_project(&state, &p.slug, "overview").await,
-        notice: notice(q.done.as_deref(), q.taken.as_deref(), &p.slug),
+        notice: notice(q.done.as_deref(), q.taken.as_deref(), &p.slug, &d.text),
         slug: p.slug,
         name: p.name,
         owner,
@@ -247,13 +249,15 @@ async fn save(
     }
 }
 
-/// The project document's editor (`base_rev`: the version the text goes over).
+/// The project document's editor (`base_rev`: the version the text goes over; `unsaved`: the text
+/// came back from a refused save).
 fn doc_editor(
     slug: &str,
     text: String,
     base_rev: i64,
     conflicts: Vec<super::editor::Conflict>,
     other: String,
+    unsaved: bool,
 ) -> MdEditor {
     MdEditor {
         action: format!("/p/{slug}/doc"),
@@ -269,6 +273,7 @@ fn doc_editor(
         cancel_dlg: true,
         label: "The project document, in Markdown".into(),
         note: format!("{slug} hears of your edit with its next call"),
+        unsaved,
     }
 }
 
@@ -284,7 +289,8 @@ async fn editor_again(
     let now = now_ms();
     let s = slug.to_owned();
     let p = state.db.call(move |c| crate::projects::require(c, &s)).await?;
-    let editor = doc_editor(&p.slug, text, cur.rev, MdEditor::conflicts_of(conflicts), cur.author.clone());
+    // The text is the owner's and isn't saved: leaving asks before it's dropped (06-7).
+    let editor = doc_editor(&p.slug, text, cur.rev, MdEditor::conflicts_of(conflicts), cur.author.clone(), true);
     render(DocPage {
         nav: nav(state, actor, "/projects").await.in_project(state, &p.slug, "overview").await,
         slug: p.slug,

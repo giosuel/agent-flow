@@ -2,7 +2,7 @@
 //! everything read; what was new keeps its dot while it's open.
 
 use askama::Template;
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
@@ -59,18 +59,18 @@ fn rows(items: Vec<crate::notifications::Item>) -> Vec<Row> {
 struct Panel {
     fresh: Vec<Row>,
     earlier: Vec<Row>,
+    /// When the newest one shown came in: the script marks read up to it.
+    upto: i64,
 }
 
-async fn load(state: &AppState, person: i64) -> anyhow::Result<(Vec<Row>, Vec<Row>)> {
-    let items = state.db.call(move |c| crate::notifications::list(c, person, 100)).await?;
-    Ok(rows(items).into_iter().partition(|r| r.unread))
-}
-
-/// The panel's content (the script fetches it, then marks everything read).
+/// The panel's content (the script fetches it, then marks what it showed read).
 async fn panel(State(state): State<AppState>, Extension(actor): Extension<Actor>) -> AppResult<Response> {
     actor.require_owner()?;
-    let (fresh, earlier) = load(&state, actor.person().unwrap_or(0)).await?;
-    render(Panel { fresh, earlier })
+    let person = actor.person().unwrap_or(0);
+    let items = state.db.call(move |c| crate::notifications::list(c, person, 100)).await?;
+    let upto = items.iter().map(|i| i.at).max().unwrap_or(0);
+    let (fresh, earlier) = rows(items).into_iter().partition(|r| r.unread);
+    render(Panel { fresh, earlier, upto })
 }
 
 /// Notifications are the bell's panel only (the owner, 2026-11-18, D-204): a browser going to
@@ -80,9 +80,20 @@ async fn page() -> Response {
     Redirect::to("/").into_response()
 }
 
-async fn read(State(state): State<AppState>, Extension(actor): Extension<Actor>) -> AppResult<Response> {
+#[derive(serde::Deserialize)]
+struct ReadQuery {
+    /// The newest the panel showed (`Panel::upto`); without it, all of them.
+    upto: Option<i64>,
+}
+
+async fn read(
+    State(state): State<AppState>,
+    Extension(actor): Extension<Actor>,
+    Query(q): Query<ReadQuery>,
+) -> AppResult<Response> {
     actor.require_owner()?;
     let me = actor.person().unwrap_or(0);
-    let n = state.db.call(move |c| crate::notifications::mark_all_read(c, me)).await?;
+    let until = q.upto.unwrap_or(i64::MAX);
+    let n = state.db.call(move |c| crate::notifications::mark_read(c, me, until)).await?;
     Ok(Json(serde_json::json!({"read": n})).into_response())
 }

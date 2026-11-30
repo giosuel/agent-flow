@@ -5,7 +5,7 @@
 <div data-dlg-content class="stack">
 <div class="head"><h1>{{ name }}: settings</h1></div>
 {% if let Some(n) = notice %}<p class="notice flash{% if notice_bad %} bad{% else %} ok{% endif %}" role="status">{% if notice_bad %}{{ crate::web::icons::icon("alert")|safe }}{% else %}{{ crate::web::icons::icon("check")|safe }}{% endif %}<span>{{ n }}</span></p>{% endif %}
-<form method="post" action="/p/{{ slug }}/settings" class="card" aria-labelledby="set-h">
+<form method="post" action="/p/{{ slug }}/settings" class="card" aria-labelledby="set-h"{% if unsaved %} data-unsaved{% endif %}>
   <div class="card-head"><h2 id="set-h">Details</h2></div>
   <div class="card-body stack">
   <p class="sub">The same details the project's agent sets with <span class="mono">update_project</span>; it sees your changes the next time it checks. The project's id, <span class="mono">{{ slug }}</span>, stays as it is: every record and link uses it.</p>
