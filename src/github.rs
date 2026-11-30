@@ -19,6 +19,8 @@ pub struct PrInfo {
     pub head: String,
     /// The commit the head branch is at ("" when not known): what a Merge button pins.
     pub head_sha: String,
+    /// From another repository (someone's fork): its head branch isn't one of this repository's.
+    pub fork: bool,
     /// mergeable, conflicting or unknown
     pub mergeable: String,
     /// passing, failing, pending or none
@@ -129,10 +131,12 @@ fn parse_tags(out: &[u8]) -> anyhow::Result<Vec<RepoTag>> {
         .collect())
 }
 
-const FIELDS: &str = "number,title,url,state,isDraft,baseRefName,headRefName,headRefOid,mergeable,statusCheckRollup";
+const FIELDS: &str =
+    "number,title,url,state,isDraft,baseRefName,headRefName,headRefOid,isCrossRepository,mergeable,statusCheckRollup";
 /// The same without CI: a fine-grained token without the "checks" permission on a repository
 /// gets "Resource not accessible" for statusCheckRollup, and then nothing else either.
-const FIELDS_NO_CI: &str = "number,title,url,state,isDraft,baseRefName,headRefName,headRefOid,mergeable";
+const FIELDS_NO_CI: &str =
+    "number,title,url,state,isDraft,baseRefName,headRefName,headRefOid,isCrossRepository,mergeable";
 
 /// Runs a `gh pr` query, and once more without CI status when the token may not read checks.
 async fn pr_query(args: &[&str]) -> anyhow::Result<Vec<u8>> {
@@ -178,6 +182,8 @@ struct GhPr {
     #[serde(default)]
     head_ref_oid: String,
     #[serde(default)]
+    is_cross_repository: bool,
+    #[serde(default)]
     mergeable: String,
     #[serde(default)]
     status_check_rollup: Vec<serde_json::Value>,
@@ -194,6 +200,7 @@ impl From<GhPr> for PrInfo {
             base: p.base_ref_name,
             head: p.head_ref_name,
             head_sha: p.head_ref_oid,
+            fork: p.is_cross_repository,
             mergeable: p.mergeable.to_lowercase(),
             ci: ci_state(&p.status_check_rollup),
         }
@@ -518,6 +525,7 @@ pub mod fake {
             base: base.into(),
             head: head.into(),
             head_sha: String::new(),
+            fork: false,
             mergeable: "mergeable".into(),
             ci: "passing".into(),
         }

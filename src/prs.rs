@@ -47,6 +47,7 @@ pub fn sync(
         data.insert("head_sha".into(), info.head_sha.clone().into());
     }
     data.insert("draft".into(), info.draft.into());
+    data.insert("fork".into(), info.fork.into());
     data.insert("mergeable".into(), info.mergeable.clone().into());
     data.insert("ci".into(), info.ci.clone().into());
 
@@ -362,7 +363,18 @@ pub fn merge_order(conn: &Connection, project_id: i64) -> anyhow::Result<Vec<Ord
         },
     )?;
     open.sort_by_key(|r| r.number);
-    let by_head: HashMap<String, i64> = open.iter().map(|r| (r.str("head").to_owned(), r.number)).collect();
+    // Only this repository's own branches can be another PR's base. A fork's branch is in another
+    // repository, even when it's called like one here: a fork's PR from its main would otherwise be
+    // the base of every PR (T-169). A head called main is left out for records from before the
+    // fork flag.
+    let by_head: HashMap<String, i64> = open
+        .iter()
+        .filter(|r| {
+            let head = r.str("head");
+            !head.is_empty() && !is_main_branch(head) && !r.data.get("fork").and_then(Value::as_bool).unwrap_or(false)
+        })
+        .map(|r| (r.str("head").to_owned(), r.number))
+        .collect();
     let merged_heads: std::collections::HashSet<String> = records::query(
         conn,
         &Query {
@@ -602,6 +614,30 @@ mod tests {
             );
             assert!(ready_in_order(of(61)).is_ok());
             assert!(ready_in_order(of(62)).is_ok(), "stacked on an open PR: its turn comes after #61");
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// A fork's branches aren't this repository's (T-169): a PR from someone's fork, even from
+    /// their main, is the base of no other PR.
+    #[test]
+    fn a_fork_pr_is_the_base_of_no_other_pr() {
+        let db = Db::open_memory();
+        db.call_blocking(|c| {
+            let p = crate::projects::create(c, "v", "V", "t")?;
+            let mut from_main = pr(5, "main", "main");
+            from_main.fork = true;
+            let mut patch = pr(6, "main", "patch-1");
+            patch.fork = true;
+            // #9 is from before the fork flag: a head called main is still no base.
+            for info in [from_main, patch, pr(7, "main", "b7"), pr(8, "patch-1", "b8"), pr(9, "main", "main")] {
+                sync(c, &p, "o/r", &info, "poller")?;
+            }
+            let order = merge_order(c, p.id)?;
+            let after = |n: i64| order.iter().find(|o| o.record.number == n).unwrap().after;
+            assert_eq!((after(7), after(8)), (None, None), "#7 is based on main, #8 on a branch of this repository");
+            assert_eq!(records::find_str(c, "v/PR-5", None)?.data["fork"], true);
             Ok(())
         })
         .unwrap();
