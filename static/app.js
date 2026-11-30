@@ -858,11 +858,15 @@ document.addEventListener("change", (e) => {
       const shell = doc.querySelector(".set-shell");
       if (shell) {
         if (d === box) show(shell);
-        // Who you are in the bar follows a saved Profile: icon, name and email (06-8).
+        // Who you are in the bar follows a saved Profile: icon, name and email (06-8). In place:
+        // the icon opened Settings from the "you" menu, and focus goes back to it when Settings
+        // closes (07-3); a new element there would leave it on the page's <body>.
         if (post) {
           for (const sel of ["header .me-btn", "header .me-who"]) {
             const was = document.querySelector(sel), now = doc.querySelector(sel);
-            if (was && now && was.outerHTML !== now.outerHTML) was.replaceWith(document.importNode(now, true));
+            if (!was || !now || was.outerHTML === now.outerHTML) continue;
+            for (const at of now.getAttributeNames()) was.setAttribute(at, now.getAttribute(at));
+            was.replaceChildren(...Array.from(now.childNodes, (n) => document.importNode(n, true)));
           }
         }
         return true;
