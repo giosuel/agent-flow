@@ -1,5 +1,5 @@
 //! The server's own GitHub tokens (the owner, 2026-11-13: "yes, so I would set the github token in
-//! the agent flow UI settings?"): one for the owner's repositories (merging, tags, reading PRs) and
+//! the agent flow UI settings?"): one for the owner's repositories (Push tag, reading PRs and tags) and
 //! one for other people's (sending contributions). They're kept encrypted in the database with a
 //! key in its own file in the data folder (mode 600), so a copy of the database or a backup alone
 //! doesn't reveal them. Without them, `gh` uses the login of the user it runs as, as before.
