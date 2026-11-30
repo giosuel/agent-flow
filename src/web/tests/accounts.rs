@@ -150,6 +150,10 @@ async fn someone_new_says_who_they_are_first() {
     let page = owner_page(&s, &cookie, "/welcome?next=/p/vinculum").await;
     assert!(page.contains("Welcome! Who are you?") && page.contains(r#"name="next" value="/p/vinculum""#), "{page}");
     assert_eq!(page.matches(r#"name="icon""#).count(), 15, "the 15 icons");
+    // The icon the preview shows is the one picked, so Continue goes through as it is.
+    assert!(page.contains(r#"src="/static/avatars/owl.svg" alt="" data-pv-icon"#), "{page}");
+    assert_eq!(page.matches(" checked").count(), 1, "{page}");
+    assert!(page.contains(r#"value="owl" checked"#), "{page}");
     let post = |form: Vec<(&'static str, &'static str)>| {
         let (s, cookie) = (&s, cookie.clone());
         async move {

@@ -61,6 +61,37 @@ fn colours_and_sizes_come_from_the_tokens() {
     }
 }
 
+/// A stray `}` at the top level of a stylesheet isn't an error the browser shows: it becomes part
+/// of the next rule's selector, and that rule is dropped (06-1: the warning cards lost their amber
+/// border to one left over from a removed media query). Every brace opens and closes in order.
+#[test]
+fn stylesheets_balance_their_braces() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("static");
+    for name in ["ui.css", "app.css"] {
+        let css = std::fs::read_to_string(root.join(name)).unwrap();
+        let mut depth = 0i32;
+        let mut rest = css.as_str();
+        let mut line = 1;
+        while let Some(c) = rest.chars().next() {
+            if rest.starts_with("/*") {
+                let end = rest.find("*/").map_or(rest.len(), |j| j + 2);
+                line += rest[..end].matches('\n').count();
+                rest = &rest[end..];
+                continue;
+            }
+            match c {
+                '{' => depth += 1,
+                '}' => depth -= 1,
+                '\n' => line += 1,
+                _ => {}
+            }
+            assert!(depth >= 0, "{name}, line {line}: a `}}` with no `{{` before it");
+            rest = &rest[c.len_utf8()..];
+        }
+        assert_eq!(depth, 0, "{name}: a `{{` that isn't closed");
+    }
+}
+
 #[test]
 fn the_ui_library_replaced_the_old_buttons() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -256,6 +287,23 @@ fn two_column_pages_end_level() {
     assert_eq!(seen.into_iter().collect::<Vec<_>>(), ["npage", "ov-lay", "plan-lay", "split"]);
     let record = std::fs::read_to_string(root.join("templates/record.html")).unwrap();
     assert!(record.contains(r#"<div class="split rec-lay level">"#));
+}
+
+/// Assets are linked with ?v=<version> and cached for good; the profile icons are linked without
+/// one, so a browser asks again the next day and a redrawn icon reaches it (06-6).
+#[tokio::test]
+async fn profile_icons_are_cached_for_a_day() {
+    let s = TestServer::start().await;
+    let cache = |path: &'static str| {
+        let s = &s;
+        async move {
+            let res = s.http.get(s.url(path)).send().await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK, "{path}");
+            res.headers()["cache-control"].to_str().unwrap().to_owned()
+        }
+    };
+    assert_eq!(cache("/static/avatars/owl.svg").await, "public, max-age=86400");
+    assert_eq!(cache("/static/app.css").await, "public, max-age=31536000, immutable");
 }
 
 /// The library's catalogue: the owner's, every component drawn with ui.css itself.

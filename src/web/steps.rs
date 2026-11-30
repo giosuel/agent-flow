@@ -257,7 +257,7 @@ async fn step(
     let back = if parent.is_empty() {
         format!("/p/{}", p.slug)
     } else {
-        format!("/p/{}/plan/{}?step={}", p.slug, parent, m.name)
+        super::projects::plan_href(&p.slug, &parent, Some(&m.name))
     };
     // Its path (D-222): Projects / the project / Plan / its milestone / the step.
     let mut path =

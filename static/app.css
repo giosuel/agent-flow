@@ -208,7 +208,6 @@ ol.history { padding-left: 0; list-style: none; font-size: var(--fs-sm); color: 
 .hist-chip b { font-weight: 500; color: var(--ink); }
 .hist-chip.acc { background: var(--soft); border-color: var(--accent-line); color: var(--chip-accent-ink); }
 .hist-v { font-size: var(--fs-sub); color: var(--chip-accent-ink); }
-}
 .warn-card { border-color: var(--warn-line); }
 
 /* Titles in lists read as text; the accent shows on hover. */
@@ -275,6 +274,9 @@ ol.history { padding-left: 0; list-style: none; font-size: var(--fs-sm); color: 
   /* The nav scrolls sideways on the phone; fade its right edge so that shows. */
   .nav { -webkit-mask-image: linear-gradient(to right, black 85%, transparent); mask-image: linear-gradient(to right, black 85%, transparent); padding-right: 24px; }
   .split { flex-direction: column; flex-wrap: nowrap; align-items: stretch; }
+  /* In a column the columns' flex-basis would be a height: the main part at least 640 px tall, and
+     a record's Linked records a screen below a short text (09-7). They are as tall as they hold. */
+  .split > .split-main, .split > .split-side { flex: none; }
   /* On a project's page: open questions and the agent before the long overview. */
   .split.proj .split-side { order: -1; }
 }
@@ -1446,10 +1448,12 @@ ol.lrows { padding: 0; margin: 0; list-style: none; gap: 0; }
   .top-in { flex-wrap: nowrap; align-items: stretch; gap: 18px; }
   .top-in > * { align-self: center; }
   .top .brand span { display: none; }
-  .pswitch { display: block; position: relative; flex: none; }
-  .pswitch-btn { list-style: none; display: inline-flex; align-items: center; gap: 8px; height: 40px; max-width: 280px; padding: 0 10px 0 12px; border-radius: var(--r-md); color: var(--ink); font-weight: 600; font-size: var(--fs-body); white-space: nowrap; cursor: pointer; }
+  /* Before the bar would stick out of the window, a long project name gives way (its end as "…"),
+     once the project's tabs have given theirs: .btabs shrinks first (06-9). */
+  .pswitch { display: block; position: relative; flex: 0 1 auto; min-width: 0; }
+  .pswitch-btn { list-style: none; display: inline-flex; align-items: center; gap: 8px; height: 40px; max-width: min(280px, 100%); box-sizing: border-box; padding: 0 10px 0 12px; border-radius: var(--r-md); color: var(--ink); font-weight: 600; font-size: var(--fs-body); white-space: nowrap; cursor: pointer; }
   .pswitch-btn::-webkit-details-marker, .btabs-more > summary::-webkit-details-marker { display: none; }
-  .pswitch-btn > span:first-child { overflow: hidden; text-overflow: ellipsis; }
+  .pswitch-btn > span:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
   .pswitch-btn:hover, .pswitch[open] > .pswitch-btn, .pswitch-btn.on { background: var(--hover-bg); }
   .chev-d { display: inline-flex; color: var(--muted); }
   .chev-d .i { width: var(--ic-sm); height: var(--ic-sm); rotate: 90deg; }
@@ -1466,7 +1470,7 @@ ol.lrows { padding: 0; margin: 0; list-style: none; gap: 0; }
   .bmi > span:first-of-type { overflow: hidden; text-overflow: ellipsis; }
   .bmi .dot, .bmi .count { margin-left: auto; }
   .bmi[hidden], .btabs > a[hidden] { display: none; }
-  .btabs { display: flex; align-self: stretch; align-items: center; gap: 2px; flex: 0 1 auto; min-width: 0; overflow: hidden; margin-left: 6px; }
+  .btabs { display: flex; align-self: stretch; align-items: center; gap: 2px; flex: 0 100 auto; min-width: 0; overflow: hidden; margin-left: 6px; }
   .btabs > a { min-height: 36px; padding: 0 12px; border-radius: var(--r-md); box-shadow: none; font-size: var(--fs-sm); }
   .btabs > a:hover { background: var(--hover-bg); }
   .btabs > a.on { background: var(--hover-bg); box-shadow: none; }
@@ -1491,6 +1495,12 @@ ol.lrows { padding: 0; margin: 0; list-style: none; gap: 0; }
      project page"), and so does its title (the tab's name). */
   .proj-head > :not(.crumb-row, h1) { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   .proj-tabs { display: none; }
+}
+/* A narrow desktop window (an iPad upright is 768 px): the bar's parts sit closer, so it still fits
+   with the "you" menu, and the page doesn't scroll sideways (06-9). */
+@media (min-width: 701px) and (max-width: 900px) {
+  .top-in { gap: var(--sp-2); }
+  .btabs-more { margin-left: calc(-1 * var(--sp-2)); }
 }
 
 /* Usage as one page (the owner, 2026-11-23, D-238): Tasks by cost as a card, every task in a dialog
@@ -1661,7 +1671,10 @@ ol.lrows { padding: 0; margin: 0; list-style: none; gap: 0; }
 @media (max-width: 1100px) { .npage { grid-template-columns: minmax(0, 1fr); } }
 @media (max-width: 700px) {
   .ndoc-head { flex-wrap: wrap; row-gap: var(--sp-2); padding-left: var(--sp-4); padding-right: var(--sp-3); }
+  /* "Wrap long lines" is left out on the phone for room, so long lines wrap there: in a box as wide
+     as the screen, a build's error line was cut off otherwise (07-4). */
   .ndoc-wrap { display: none; }
+  .ndoc .cv-t { white-space: pre-wrap; overflow-wrap: anywhere; }
   .ndoc-head .ibtn.only-phone { display: inline-grid; }
   .ndoc-body { padding: var(--sp-4); }
   .ndoc-body.prose { font-size: var(--fs-body); }
@@ -1698,7 +1711,9 @@ ol.lrows { padding: 0; margin: 0; list-style: none; gap: 0; }
 .me-pop form { margin: 0; }
 @media (max-width: 700px) {
   .me-btn { width: 36px; height: 36px; }
-  .me-menu[open]::before { content: ""; position: fixed; inset: 0; z-index: 29; background: var(--scrim); }
+  /* The scrim is the summary's: a tap on it (beside the sheet, or where the icon is) is a tap on the
+     summary, which closes the menu (06-2). On the details itself, a tap did nothing. */
+  .me-menu[open] > .me-btn::before { content: ""; position: fixed; inset: 0; z-index: 29; background: var(--scrim); cursor: default; }
   .me-pop { position: fixed; top: auto; left: 8px; right: 8px; bottom: max(8px, env(safe-area-inset-bottom)); width: auto; padding: 8px; border-radius: var(--r-xl); }
   .me-item { min-height: 48px; font-size: var(--fs-body); }
 }

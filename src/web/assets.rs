@@ -70,7 +70,10 @@ pub fn is_asset(path: &str) -> bool {
 }
 
 async fn static_file(Path(path): Path<String>) -> Response {
-    serve(&path, true)
+    // The profile icons are linked without a version (in bylines, the bar and the picker, from Rust,
+    // templates and scripts), so they're cached for a day like the favicon: a redrawn icon reaches
+    // every browser by the next day (06-6).
+    serve(&path, !path.starts_with("avatars/"))
 }
 
 fn serve(path: &str, immutable: bool) -> Response {
@@ -80,8 +83,8 @@ fn serve(path: &str, immutable: bool) -> Response {
     let mut res = asset.body.into_response();
     let h = res.headers_mut();
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static(asset.mime));
-    // Pages link assets with ?v=<version>, so a new release changes every URL and the files can be
-    // cached for good.
+    // Pages link the other assets with ?v=<version>, so a new release changes every URL and the
+    // files can be cached for good.
     let cache = if immutable { "public, max-age=31536000, immutable" } else { "public, max-age=86400" };
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
     res
