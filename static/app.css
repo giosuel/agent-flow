@@ -1448,10 +1448,12 @@ ol.lrows { padding: 0; margin: 0; list-style: none; gap: 0; }
   .top-in { flex-wrap: nowrap; align-items: stretch; gap: 18px; }
   .top-in > * { align-self: center; }
   .top .brand span { display: none; }
-  .pswitch { display: block; position: relative; flex: none; }
-  .pswitch-btn { list-style: none; display: inline-flex; align-items: center; gap: 8px; height: 40px; max-width: 280px; padding: 0 10px 0 12px; border-radius: var(--r-md); color: var(--ink); font-weight: 600; font-size: var(--fs-body); white-space: nowrap; cursor: pointer; }
+  /* Before the bar would stick out of the window, a long project name gives way (its end as "…"),
+     once the project's tabs have given theirs: .btabs shrinks first (06-9). */
+  .pswitch { display: block; position: relative; flex: 0 1 auto; min-width: 0; }
+  .pswitch-btn { list-style: none; display: inline-flex; align-items: center; gap: 8px; height: 40px; max-width: min(280px, 100%); box-sizing: border-box; padding: 0 10px 0 12px; border-radius: var(--r-md); color: var(--ink); font-weight: 600; font-size: var(--fs-body); white-space: nowrap; cursor: pointer; }
   .pswitch-btn::-webkit-details-marker, .btabs-more > summary::-webkit-details-marker { display: none; }
-  .pswitch-btn > span:first-child { overflow: hidden; text-overflow: ellipsis; }
+  .pswitch-btn > span:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
   .pswitch-btn:hover, .pswitch[open] > .pswitch-btn, .pswitch-btn.on { background: var(--hover-bg); }
   .chev-d { display: inline-flex; color: var(--muted); }
   .chev-d .i { width: var(--ic-sm); height: var(--ic-sm); rotate: 90deg; }
@@ -1468,7 +1470,7 @@ ol.lrows { padding: 0; margin: 0; list-style: none; gap: 0; }
   .bmi > span:first-of-type { overflow: hidden; text-overflow: ellipsis; }
   .bmi .dot, .bmi .count { margin-left: auto; }
   .bmi[hidden], .btabs > a[hidden] { display: none; }
-  .btabs { display: flex; align-self: stretch; align-items: center; gap: 2px; flex: 0 1 auto; min-width: 0; overflow: hidden; margin-left: 6px; }
+  .btabs { display: flex; align-self: stretch; align-items: center; gap: 2px; flex: 0 100 auto; min-width: 0; overflow: hidden; margin-left: 6px; }
   .btabs > a { min-height: 36px; padding: 0 12px; border-radius: var(--r-md); box-shadow: none; font-size: var(--fs-sm); }
   .btabs > a:hover { background: var(--hover-bg); }
   .btabs > a.on { background: var(--hover-bg); box-shadow: none; }
@@ -1493,6 +1495,12 @@ ol.lrows { padding: 0; margin: 0; list-style: none; gap: 0; }
      project page"), and so does its title (the tab's name). */
   .proj-head > :not(.crumb-row, h1) { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   .proj-tabs { display: none; }
+}
+/* A narrow desktop window (an iPad upright is 768 px): the bar's parts sit closer, so it still fits
+   with the "you" menu, and the page doesn't scroll sideways (06-9). */
+@media (min-width: 701px) and (max-width: 900px) {
+  .top-in { gap: var(--sp-2); }
+  .btabs-more { margin-left: calc(-1 * var(--sp-2)); }
 }
 
 /* Usage as one page (the owner, 2026-11-23, D-238): Tasks by cost as a card, every task in a dialog
