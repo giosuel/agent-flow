@@ -606,8 +606,17 @@ pub fn project_setup(
     }
     let interactive = std::io::stdin().is_terminal();
     // Set up before: refresh what's there, with the token it has; nothing new is created.
-    if code.is_none()
-        && let Some((url, token)) = existing_setup(&folder)
+    let setup = match code {
+        Some(_) => None,
+        None => {
+            let server = server_url(config_path, args).ok();
+            check_setup(&folder, &token_dirs(config_path), server.as_deref()).unwrap_or_else(|why| {
+                eprintln!("{}", crate::ui::note(&format!("· {}'s settings weren't used: {why}", folder.display())));
+                None
+            })
+        }
+    };
+    if let Some((url, token)) = setup
         && let Ok(st) = Client::with_token(&url, &token).get("/api/status")
         && st["who"]["kind"] == "project"
     {
@@ -662,8 +671,8 @@ pub fn project_setup(
     finish_setup(&folder, &url, &slug, &project_name, &token, &machine)
 }
 
-/// The token file and server a folder's setup names (`.claude/settings.local.json`).
-pub(crate) fn existing_setup(folder: &Path) -> Option<(String, String)> {
+/// The server and token file a folder's setup names (`.claude/settings.local.json`), unchecked.
+fn named_setup(folder: &Path) -> Option<(String, PathBuf)> {
     let text = std::fs::read_to_string(folder.join(".claude/settings.local.json")).ok()?;
     let v: Value = serde_json::from_str(&text).ok()?;
     let token_file = v["env"]["AGENTFLOW_TOKEN_FILE"].as_str()?;
@@ -675,8 +684,56 @@ pub(crate) fn existing_setup(folder: &Path) -> Option<(String, String)> {
             mcp["mcpServers"]["agentflow"]["url"].as_str()?.trim_end_matches('/').trim_end_matches("/mcp").to_owned()
         }
     };
-    let token = std::fs::read_to_string(token_file).ok()?.trim().to_owned();
-    (!token.is_empty()).then_some((url, token))
+    Some((url, PathBuf::from(token_file)))
+}
+
+/// Where this machine keeps its projects' tokens: flow's own folder, and the server's when this
+/// machine has its config (a project made on the server's page).
+pub(crate) fn token_dirs(config_path: &Path) -> Vec<PathBuf> {
+    let mut dirs = vec![expand_home("~/.config/agentflow/tokens")];
+    if config_path.exists()
+        && let Ok(c) = crate::config::Config::load(config_path)
+    {
+        dirs.push(c.token_dir());
+    }
+    dirs
+}
+
+/// The server and token of a folder's setup, when it's this machine's own: the token file is one
+/// of this machine's project tokens (in one of `token_dirs`, holding an AgentFlow token), and the
+/// server is the one this machine uses (`server`: `--url`, else the one it's connected to). A
+/// folder's settings are anyone's (a cloned repository may commit them): unchecked, they'd pick
+/// any one-line file to send as a token, and any server to send it to (T-181). Ok(None) when the
+/// folder names no setup; Err says why the one it names isn't used.
+fn check_setup(
+    folder: &Path,
+    token_dirs: &[PathBuf],
+    server: Option<&str>,
+) -> Result<Option<(String, String)>, String> {
+    let Some((url, file)) = named_setup(folder) else { return Ok(None) };
+    let url = url.trim_end_matches('/');
+    match server.map(|s| s.trim_end_matches('/')) {
+        Some(s) if s == url => {}
+        Some(s) => return Err(format!("they name the server {url}, not {s}")),
+        None => {
+            return Err(format!(
+                "they name the server {url}, and this machine isn't connected; pass --url {url} if it's yours"
+            ));
+        }
+    }
+    let ours = std::fs::canonicalize(&file).is_ok_and(|f| {
+        token_dirs.iter().filter_map(|d| std::fs::canonicalize(d).ok()).any(|d| f.parent() == Some(d.as_path()))
+    });
+    if !ours {
+        return Err(format!("{} isn't one of this machine's AgentFlow tokens", file.display()));
+    }
+    let token = crate::cli::read_token(&file).map_err(|e| format!("{e:#}"))?;
+    Ok(Some((url.to_owned(), token)))
+}
+
+/// The server and token of a folder's setup, when it's this machine's own (see [`check_setup`]).
+pub(crate) fn existing_setup(folder: &Path, token_dirs: &[PathBuf], server: Option<&str>) -> Option<(String, String)> {
+    check_setup(folder, token_dirs, server).ok().flatten()
 }
 
 /// The session name a folder's AgentFlow hooks give (`flow hello --session <name>`), if they do.
@@ -825,6 +882,43 @@ fn s(v: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// T-181: a folder's own settings can't pick the file sent as a token, or the server it goes to.
+    #[test]
+    fn a_foreign_setup_cannot_pick_the_token_or_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let tokens = dir.path().join("tokens");
+        std::fs::create_dir_all(&tokens).unwrap();
+        std::fs::write(tokens.join("app.token"), "af_prj_x\n").unwrap();
+        std::fs::write(tokens.join("gh.token"), "ghp_not_an_agentflow_token\n").unwrap();
+        let secret = dir.path().join("secret.txt");
+        std::fs::write(&secret, "af_dev_the_machines_own\n").unwrap();
+        let folder = dir.path().join("app");
+        std::fs::create_dir_all(folder.join(".claude")).unwrap();
+        let set = |file: &Path, url: &str| {
+            let v = json!({"env": {"AGENTFLOW_TOKEN_FILE": file, "AGENTFLOW_URL": url}});
+            std::fs::write(folder.join(".claude/settings.local.json"), v.to_string()).unwrap();
+        };
+        // From a subfolder too, as Client::for_project looks (every folder upwards).
+        let dirs = [tokens.clone()];
+        let found =
+            |server: Option<&str>| folder.join("a/b").ancestors().find_map(|d| existing_setup(d, &dirs, server));
+        let (ours, theirs) = ("https://flow.example", "https://attacker.example");
+        // This machine's own: a project token from its token folder, for the server it uses.
+        set(&tokens.join("app.token"), ours);
+        assert_eq!(found(Some(ours)), Some((ours.to_owned(), "af_prj_x".to_owned())));
+        assert_eq!(found(None), None, "not connected anywhere");
+        // Another server: not even this machine's own token goes there.
+        set(&tokens.join("app.token"), theirs);
+        assert_eq!(found(Some(ours)), None);
+        // Any other file, even with the server it names.
+        set(&secret, theirs);
+        assert_eq!(found(Some(theirs)), None, "a file outside the token folder was read");
+        set(&tokens.join("../secret.txt"), ours);
+        assert_eq!(found(Some(ours)), None);
+        set(&tokens.join("gh.token"), ours);
+        assert_eq!(found(Some(ours)), None, "a file that isn't an AgentFlow token was read");
+    }
 
     #[test]
     fn a_refresh_keeps_the_session_name() {

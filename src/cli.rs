@@ -19,7 +19,7 @@ pub struct ClientArgs {
     pub token_file: Option<PathBuf>,
 }
 
-fn read_token(path: &Path) -> anyhow::Result<String> {
+pub(crate) fn read_token(path: &Path) -> anyhow::Result<String> {
     let text = std::fs::read_to_string(path).with_context(|| format!("reading the token from {}", path.display()))?;
     let token = text.trim();
     if !token.starts_with("af_") {
@@ -67,11 +67,15 @@ impl Client {
     /// project's own when run in its folder (as its hooks do; the owner ran `flow sync --all` there
     /// by hand), else as [`Client::new`].
     pub fn for_project(config_path: &Path, args: &ClientArgs, dir: &Path) -> anyhow::Result<Self> {
-        if args.token_file.is_none()
-            && let Some((url, token)) = dir.ancestors().find_map(crate::connect::existing_setup)
-        {
-            let base = args.url.clone().unwrap_or(url);
-            return Ok(Self::with_token(&base, &token));
+        if args.token_file.is_none() {
+            // Only this machine's own setup, for the server it uses (see connect::check_setup).
+            let server = server_url(config_path, args).ok();
+            let dirs = crate::connect::token_dirs(config_path);
+            if let Some((url, token)) =
+                dir.ancestors().find_map(|d| crate::connect::existing_setup(d, &dirs, server.as_deref()))
+            {
+                return Ok(Self::with_token(&url, &token));
+            }
         }
         Self::new(config_path, args)
     }
