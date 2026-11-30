@@ -171,7 +171,9 @@ impl Filter {
             sql.push_str(&format!(" AND {expr} {} ?{}", if *neg { "!=" } else { "=" }, args.len()));
         }
         for w in &self.words {
-            args.push(V::Text(format!("%{}%", w.replace('%', "\\%").replace('_', "\\_"))));
+            // The escape character first, or `C:\Users` would lose its backslash (R1 04-10).
+            let w = w.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+            args.push(V::Text(format!("%{w}%")));
             let n = args.len();
             sql.push_str(&format!(
                 " AND (lower(summary) LIKE ?{n} ESCAPE '\\' OR lower(actor) LIKE ?{n} ESCAPE '\\' OR lower(coalesce(target, '')) LIKE ?{n} ESCAPE '\\')"
@@ -544,6 +546,37 @@ mod tests {
         // Unknown fields are words, so nothing reaches SQL as a column.
         let f = Filter::parse("seq:1;drop");
         assert!(f.fields.is_empty() && f.words == vec!["seq:1;drop"]);
+    }
+
+    #[test]
+    fn a_backslash_is_searched_as_itself() {
+        let db = Db::open_memory();
+        db.call_blocking(|c| {
+            let owner = Actor::Owner {
+                session_id: 1,
+                method: "passkey".into(),
+                person: 1,
+                admin: true,
+                ready: true,
+                name: "giosuel".into(),
+            };
+            let (path, plain) = (r"copied C:\Users\x", "copied C:Users");
+            write_conn(c, &Entry::new(&owner, Via::Page, Action::Write, path))?;
+            write_conn(c, &Entry::new(&owner, Via::Page, Action::Write, plain))?;
+            for (q, found) in
+                [(r"c:\users", vec![path]), (r"users\", vec![path]), ("c:users", vec![plain]), ("100%", vec![])]
+            {
+                let f = Filter::parse(q);
+                let rows = page(c, &f, None, 10)?;
+                assert_eq!(rows.iter().map(|r| r.summary.as_str()).collect::<Vec<_>>(), found, "{q}");
+                // The archive's test agrees.
+                let all = page(c, &Filter::default(), None, 10)?;
+                let archived: Vec<&str> = all.iter().filter(|r| f.matches(r)).map(|r| r.summary.as_str()).collect();
+                assert_eq!(archived, found, "{q} in the archive");
+            }
+            Ok(())
+        })
+        .unwrap();
     }
 
     #[test]
