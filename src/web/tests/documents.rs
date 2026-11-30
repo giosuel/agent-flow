@@ -410,6 +410,41 @@ async fn a_file_notes_description_shows_on_its_page() {
     assert!(page.contains("Look at <strong>row 3</strong>"), "{page}");
 }
 
+/// T-177 (R1 07-3): an older version of a note opens, under its own name, after the new file
+/// has another extension. NEW-2 and 07-4: a new version never takes the place of a kept one (a
+/// second new version at the same moment, or one that broke off); it takes the next number.
+#[tokio::test]
+async fn every_version_of_a_note_stays_reachable() {
+    let s = TestServer::start().await;
+    let token = s.token(TokenKind::Project, Some("vinculum")).await;
+    let up = |q: &'static str, body: &'static [u8]| {
+        let (s, token) = (&s, token.clone());
+        async move { s.http.post(s.url(&format!("/api/notes?{q}"))).bearer_auth(&token).body(body).send().await.unwrap() }
+    };
+    assert!(up("name=R&category=report&filename=a.md", b"first").await.status().is_success());
+    // Version 1's name is taken already, by a file an earlier new version kept.
+    let taken = crate::notes::path(&s.state.config.data_dir(), "vinculum", 1, "md", 1);
+    std::fs::write(&taken, "kept before").unwrap();
+    assert!(up("replaces=N-1&filename=b.txt&name=&category=", b"second").await.status().is_success());
+    let cookie = s.owner_cookie().await;
+    let get = |path: &'static str| {
+        let req = s.http.get(s.url(path)).header(COOKIE, &cookie);
+        async move {
+            let res = req.send().await.unwrap();
+            let name = res.headers().get("content-disposition").map(|v| v.to_str().unwrap().to_owned());
+            (res.status(), res.text().await.unwrap(), name.unwrap_or_default())
+        }
+    };
+    let (status, text, name) = get("/p/vinculum/N-1/file").await;
+    assert_eq!((status, text.as_str()), (StatusCode::OK, "second"));
+    assert!(name.contains("b.txt"), "{name}");
+    let (status, text, name) = get("/p/vinculum/N-1/file?v=2").await;
+    assert_eq!((status, text.as_str()), (StatusCode::OK, "first"), "the version before, with its own extension");
+    assert!(name.contains("a.md"), "{name}");
+    assert_eq!(get("/p/vinculum/N-1/file?v=1").await.1, "kept before", "never overwritten");
+    assert!(!crate::notes::path(&s.state.config.data_dir(), "vinculum", 1, "md", 0).exists(), "no stale current file");
+}
+
 #[tokio::test]
 async fn screenshots_are_uploaded_shown_and_linked() {
     let s = TestServer::start().await;

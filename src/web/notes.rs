@@ -109,31 +109,67 @@ async fn upload(
                 data.insert("resurface".into(), text.clone().into());
                 data.insert("resurface_at".into(), at.map(Value::from).unwrap_or(Value::Null));
             }
-            // A new version: the old file is kept beside it, numbered.
+            // A new version: the old file is kept beside it, numbered. In one transaction, which
+            // takes the write lock as it begins: a second new version of the same note at once
+            // waits, and reads the number this one took (NEW-2, 07-4).
             if !q.replaces.trim().is_empty() {
-                let old = records::find_str(c, q.replaces.trim(), Some(&project.slug))?;
+                let tx = c.transaction()?;
+                let old = records::find_str(&tx, q.replaces.trim(), Some(&project.slug))?;
                 if old.kind != Kind::Note || old.project_id != project.id {
                     anyhow::bail!("{} isn't a note of {}", old.short_id(), project.slug);
                 }
-                if old.str("ext").is_empty() {
+                let old_ext = old.str("ext").to_owned();
+                if old_ext.is_empty() {
                     anyhow::bail!("{} is a text note; change it with update_note", old.short_id());
                 }
-                let version = old.data.get("versions").and_then(Value::as_i64).unwrap_or(0) + 1;
-                let (from, to) = (
-                    notes::path(&dd, &project.slug, old.number, old.str("ext"), 0),
-                    notes::path(&dd, &project.slug, old.number, old.str("ext"), version),
-                );
-                std::fs::rename(&from, &to)?;
+                let current = notes::path(&dd, &project.slug, old.number, &old_ext, 0);
+                // The file now gets the version's name as a hard link, which never replaces a file
+                // that is there (one kept by an upload that broke off): then the next number.
+                let mut version = old.data.get("versions").and_then(Value::as_i64).unwrap_or(0) + 1;
+                let kept = loop {
+                    let to = notes::path(&dd, &project.slug, old.number, &old_ext, version);
+                    match std::fs::hard_link(&current, &to) {
+                        Ok(()) => break to,
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && version < 1000 => version += 1,
+                        Err(e) => return Err(anyhow::Error::from(e).context("keeping the file it replaces")),
+                    }
+                };
+                // Each version keeps its extension and name, so it opens after a new file with
+                // another extension (T-177).
+                let mut older = old.data.get("older").and_then(Value::as_object).cloned().unwrap_or_default();
+                older.insert(version.to_string(), json!({"ext": old_ext, "filename": old.str("filename")}));
+                data.insert("older".into(), older.into());
                 data.insert("versions".into(), version.into());
                 let new_path = notes::path(&dd, &project.slug, old.number, &ext, 0);
-                std::fs::rename(&tmp2, &new_path)?;
                 let title = if name.is_empty() { None } else { Some(name.clone()) };
-                let (r, _) = records::update(
-                    c,
-                    &old,
-                    &a.name(),
-                    Patch { title, data, note: format!("new version of the file ({filename})"), ..Default::default() },
-                )?;
+                let patch =
+                    Patch { title, data, note: format!("new version of the file ({filename})"), ..Default::default() };
+                // The record first, then the file: a refused update leaves both as they were.
+                let updated = records::update(&tx, &old, &a.name(), patch).and_then(|(r, _)| {
+                    std::fs::rename(&tmp2, &new_path)?;
+                    Ok(r)
+                });
+                let r = match updated {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&kept);
+                        return Err(e);
+                    }
+                };
+                if let Err(e) = tx.commit() {
+                    // Back as it was: the old file in its place, the new one gone.
+                    if new_path == current {
+                        let _ = std::fs::rename(&kept, &current);
+                    } else {
+                        let _ = std::fs::remove_file(&new_path);
+                        let _ = std::fs::remove_file(&kept);
+                    }
+                    return Err(e.into());
+                }
+                if new_path != current {
+                    // Kept as the version now.
+                    let _ = std::fs::remove_file(&current);
+                }
                 return Ok(r);
             }
             // A record (T-12) or a step (P9.R): a note can belong to either.
@@ -214,11 +250,21 @@ async fn file(
         (r.body.clone().into_bytes(), "md".to_owned(), format!("N-{}.md", r.number))
     } else {
         let v = q.v.unwrap_or(0).max(0);
-        let path = notes::path(&state.config.data_dir(), &slug, r.number, &ext, v);
+        let dd = state.config.data_dir();
+        // An older version opens with its own extension and name, which may not be the note's now.
+        let found = if v == 0 {
+            Some((notes::path(&dd, &slug, r.number, &ext, 0), ext, r.str("filename").to_owned()))
+        } else {
+            notes::version_file(&dd, &slug, r.number, &r.data, v)
+        };
+        let Some((path, ext, name)) = found else { return StatusCode::NOT_FOUND.into_response() };
         let Ok(bytes) = tokio::fs::read(&path).await else { return StatusCode::NOT_FOUND.into_response() };
-        let name: String =
-            r.str("filename").chars().filter(|c| c.is_ascii_alphanumeric() || "-_. ".contains(*c)).collect();
-        let name = if name.trim().is_empty() { format!("N-{}.{ext}", r.number) } else { name };
+        let name: String = name.chars().filter(|c| c.is_ascii_alphanumeric() || "-_. ".contains(*c)).collect();
+        let name = match (name.trim().is_empty(), v) {
+            (false, _) => name,
+            (true, 0) => format!("N-{}.{ext}", r.number),
+            (true, v) => format!("N-{}.v{v}.{ext}", r.number),
+        };
         (bytes, ext, name)
     };
     let mime = if notes::readable(&ext) { "text/plain; charset=utf-8" } else { "application/octet-stream" };
