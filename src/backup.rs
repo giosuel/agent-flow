@@ -692,6 +692,8 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         assert!(refuse_if_running(addr).is_err());
         drop(listener);
-        assert!(refuse_if_running(addr).is_ok());
+        // Nothing answers on port 1. (Not the port just freed: in a parallel test run another
+        // test's server can take it at once.)
+        assert!(refuse_if_running("127.0.0.1:1".parse().unwrap()).is_ok());
     }
 }
