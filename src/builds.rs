@@ -319,10 +319,21 @@ pub fn manifest_path(builds_dir: &Path, product: &str, name: &str) -> PathBuf {
     builds_dir.join(product).join(format!("{name}.json"))
 }
 
-/// Uploads that never finished (AgentFlow stopped mid-upload): removed at start.
-pub fn sweep_incoming(builds_dir: &Path) -> usize {
-    let Ok(list) = std::fs::read_dir(builds_dir.join(".incoming")) else { return 0 };
+/// Uploads that never finished (AgentFlow stopped mid-upload): removed at start. Builds, notes and
+/// screenshots keep theirs in `<folder>/.incoming`.
+pub fn sweep_incoming(dir: &Path) -> usize {
+    let Ok(list) = std::fs::read_dir(dir.join(".incoming")) else { return 0 };
     list.filter_map(Result::ok).filter(|e| std::fs::remove_file(e.path()).is_ok()).count()
+}
+
+/// `flow remote` packs spooled into the blob store's folder (tempfile's `.tmp…` files) when
+/// AgentFlow stopped before unpacking them: removed at start, like unfinished uploads (07-11).
+pub fn sweep_spools(store: &Path) -> usize {
+    let Ok(list) = std::fs::read_dir(store) else { return 0 };
+    list.filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".tmp") && e.file_type().is_ok_and(|t| t.is_file()))
+        .filter(|e| std::fs::remove_file(e.path()).is_ok())
+        .count()
 }
 
 /// Packs a file or folder into a tar archive (the CLI's side of publishing). A single file is
@@ -468,6 +479,20 @@ mod tests {
         let mut tampered = m.clone();
         tampered.files[0].sha256 = "00".into();
         assert!(unpack_verified(ar.as_slice(), tempfile::tempdir().unwrap().path(), &tampered).is_err());
+    }
+
+    /// 07-11: what uploads left when AgentFlow stopped goes at the next start; what they finished
+    /// stays.
+    #[test]
+    fn unfinished_uploads_and_spools_are_swept() {
+        let d = tempfile::tempdir().unwrap();
+        for f in ["notes/.incoming/a.md", "notes/vinculum/N-1.md", "blobs/.tmpAbC12", "blobs/ab/cdef"] {
+            std::fs::create_dir_all(d.path().join(f).parent().unwrap()).unwrap();
+            std::fs::write(d.path().join(f), "x").unwrap();
+        }
+        assert_eq!(sweep_incoming(&d.path().join("notes")) + sweep_spools(&d.path().join("blobs")), 2);
+        assert!(d.path().join("notes/vinculum/N-1.md").exists() && d.path().join("blobs/ab/cdef").exists());
+        assert!(!d.path().join("notes/.incoming/a.md").exists() && !d.path().join("blobs/.tmpAbC12").exists());
     }
 
     /// Cargo can leave a release binary as a sparse file; packing it must still give plain
