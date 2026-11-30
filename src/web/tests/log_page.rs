@@ -1,0 +1,247 @@
+//! The Log and conversations.
+
+use super::*;
+
+/// The owner, 2026-11-12: conversations log what sessions send each other with Claude Code's
+/// SendMessage and what subagents are told and report, read from the transcripts.
+#[tokio::test]
+async fn conversations_log_sessions_and_subagents_from_the_transcripts() {
+    let s = TestServer::start().await;
+    let root = tempfile::tempdir().unwrap();
+    let mine = root.path().join("-home-viber-agent-flow");
+    let theirs = root.path().join("-home-viber-office");
+    std::fs::create_dir_all(mine.join("s1/subagents")).unwrap();
+    std::fs::create_dir_all(&theirs).unwrap();
+    let line = |v: Value| format!("{v}\n");
+    // Sent here, received there: logged once.
+    std::fs::write(
+        mine.join("s1.jsonl"),
+        [
+            line(json!({"type": "user", "cwd": "/home/viber/agent-flow", "timestamp": "2026-11-12T10:00:00Z", "message": {"content": "hi"}})),
+            line(json!({"type": "assistant", "timestamp": "2026-11-12T10:01:00Z", "message": {"content": [
+                {"type": "tool_use", "name": "SendMessage", "input": {"to": "Imaginarium", "message": "Scopes are live."}}]}})),
+        ]
+        .concat(),
+    )
+    .unwrap();
+    std::fs::write(
+        theirs.join("s2.jsonl"),
+        [
+            line(json!({"type": "custom-title", "customTitle": "Imaginarium", "sessionId": "s2"})),
+            line(json!({"type": "queue-operation", "operation": "enqueue", "cwd": "/home/viber/office", "timestamp": "2026-11-12T10:01:01Z",
+                "content": "<cross-session-message from=\"uds:/run/a.sock\" from-name=\"agent-flow-22\" from-mode=\"prompting\">\nScopes are live.\n</cross-session-message>"})),
+            line(json!({"type": "assistant", "timestamp": "2026-11-12T10:05:00Z", "message": {"content": [
+                {"type": "tool_use", "name": "SendMessage", "input": {"to": "uds:/run/a.sock", "message": "Done, **thanks**."}}]}})),
+        ]
+        .concat(),
+    )
+    .unwrap();
+    // A subagent: its brief and its report; its tool calls stay out.
+    std::fs::write(
+        mine.join("s1/subagents/agent-a0ca2a7e879b8b08a.meta.json"),
+        json!({"agentType": "general-purpose", "description": "Review 1: security"}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        mine.join("s1/subagents/agent-a0ca2a7e879b8b08a.jsonl"),
+        [
+            line(json!({"type": "user", "parentUuid": null, "cwd": "/home/viber/agent-flow", "timestamp": "2026-11-12T11:00:00Z", "message": {"content": "Review the diff for security."}})),
+            line(json!({"type": "user", "timestamp": "2026-11-12T11:00:05Z", "message": {"content": [{"type": "tool_result", "content": "secret file contents"}]}})),
+            line(json!({"type": "assistant", "timestamp": "2026-11-12T11:20:00Z", "message": {"content": [
+                {"type": "tool_use", "name": "SubagentHandback", "input": {"message": "No findings worth fixing."}}]}})),
+        ]
+        .concat(),
+    )
+    .unwrap();
+    let path = root.path().to_owned();
+    s.db.call(move |c| {
+        crate::usage::ingest(c, &path)?;
+        // Read again: nothing twice.
+        crate::usage::ingest(c, &path)?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let cookie = s.owner_cookie().await;
+    let page = s.http.get(s.url("/conversations")).header(COOKIE, &cookie).send().await.unwrap().text().await.unwrap();
+    assert!(
+        page.contains("Between sessions") && page.contains("Subagents") && page.contains("Scopes are live."),
+        "{page}"
+    );
+    // Subagents, by their session (2026-11-18): one run at a time.
+    let subs = s
+        .http
+        .get(s.url("/conversations?kind=sub"))
+        .header(COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        subs.contains("Subagents, by session") && subs.contains("Review 1: security") && subs.contains("Run 1 of 1"),
+        "{subs}"
+    );
+    assert!(subs.contains(">told<") && subs.contains(">reported<") && subs.contains("Worked 20 min"), "{subs}");
+    // Participant and search narrow the list.
+    let get = |path: &'static str| {
+        let (s, cookie) = (&s, cookie.clone());
+        async move { s.http.get(s.url(path)).header(COOKIE, &cookie).send().await.unwrap().text().await.unwrap() }
+    };
+    let p = get("/conversations?who=agent-flow").await;
+    assert!(p.contains("With agent-flow") && p.contains("1 pair · 2 messages"), "{p}");
+    assert!(get("/conversations?who=nobody").await.contains("Nothing matches."));
+    assert!(get("/conversations?q=thanks").await.contains("Conversation 1 of 1"));
+    assert!(get("/conversations?q=from:nobody").await.contains("Nothing matches."));
+    // Three panes (2026-11-18): the pair's conversations by day in the middle; on the phone, the
+    // pair's list is the second level and a conversation the third.
+    let mid = get("/conversations?t=pair%3Aagent-flow%7Cimaginarium").await;
+    assert!(
+        mid.contains("cv-mid")
+            && mid.contains("class=\"cv-dh\"")
+            && mid.contains("12 Nov")
+            && mid.contains("1 conversation<"),
+        "{mid}"
+    );
+    assert!(mid.contains("cv3 picked\"") && !mid.contains("opened"), "the middle level on the phone");
+    assert!(mid.contains("data-find=\"scopes are live."), "{mid}");
+    let one = get("/conversations?t=pair%3Aagent-flow%7Cimaginarium&c=1").await;
+    assert!(one.contains("cv3 picked opened") && one.contains("Conversation 1 of 1"), "{one}");
+    assert!(get("/conversations?q=nothing-like-this").await.contains("Nothing matches."));
+    let pair = s
+        .http
+        .get(s.url("/conversations?t=pair%3Aagent-flow%7Cimaginarium"))
+        .header(COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(pair.matches("<p>Scopes are live.</p>").count(), 1, "kept once: {pair}");
+    assert!(pair.contains("<strong>thanks</strong>") && pair.contains("› agent-flow"), "{pair}");
+    assert!(pair.contains("Conversation 1 of 1") && pair.contains("This is the newest conversation"), "{pair}");
+    let sub = s
+        .http
+        .get(s.url("/conversations?t=sub%3Aa0ca2a7e879b8b08a"))
+        .header(COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(sub.contains("Review the diff for security.") && sub.contains("No findings worth fixing."), "{sub}");
+    assert!(!sub.contains("secret file contents"), "tool results stay out");
+    assert!(!page.contains("<textarea"), "no reply box");
+    // Reload wakes the reader; tokens can't use the page or the button.
+    let res = s
+        .http
+        .post(s.url("/transcripts/read"))
+        .header(COOKIE, &cookie)
+        .header(ORIGIN, &s.base)
+        .form(&[("next", "/conversations")])
+        .send()
+        .await
+        .unwrap();
+    assert!(res.status().is_redirection(), "{}", res.status());
+    let v = s.token(TokenKind::Project, Some("vinculum")).await;
+    assert_eq!(
+        s.http.get(s.url("/conversations")).bearer_auth(&v).send().await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    assert!(!s.http.post(s.url("/transcripts/read")).bearer_auth(&v).send().await.unwrap().status().is_success());
+}
+
+#[tokio::test]
+async fn the_log_page_filters_and_streams() {
+    let s = TestServer::start().await;
+    let token = s.token(TokenKind::Project, Some("vinculum")).await;
+    s.http.get(s.url("/api/whoami")).bearer_auth(&token).send().await.unwrap();
+    let cookie = s.owner_cookie().await;
+    let html = s
+        .http
+        .get(s.url("/log?q=actor:vinculum&range=1h"))
+        .header(COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(html.contains("GET /api/whoami"), "the agent's request is listed");
+    assert!(!html.contains("owner signed in with a one-time link"), "filtered to the agent");
+    let html =
+        s.http.get(s.url("/log?q=-actor:vinculum")).header(COOKIE, &cookie).send().await.unwrap().text().await.unwrap();
+    assert!(!html.contains("GET /api/whoami"));
+    // Owner only, page and stream.
+    assert_eq!(s.http.get(s.url("/log")).bearer_auth(&token).send().await.unwrap().status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        s.http.get(s.url("/log/stream?after=0")).bearer_auth(&token).send().await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    let res = s.http.get(s.url("/log/stream?after=0")).header(COOKIE, &cookie).send().await.unwrap();
+    assert_eq!(res.headers()["content-type"], "text/event-stream");
+}
+
+#[tokio::test]
+async fn archived_reads_take_their_place_among_older_entries() {
+    use crate::activity::Action;
+    let s = TestServer::start().await;
+    let cookie = s.owner_cookie().await;
+    // A change, thirty reads, a change: the reads go to the archive, the changes stay.
+    log_entry(&s, Action::Write, "probe first").await;
+    for i in 0..30 {
+        log_entry(&s, Action::Read, &format!("probe read {i}")).await;
+    }
+    log_entry(&s, Action::Write, "probe last").await;
+    let data = s.state.config.data_dir();
+    s.db.call(move |c| {
+        c.execute("UPDATE log SET at = at - 100 * 86400000 WHERE summary LIKE 'probe %'", [])?;
+        crate::logview::archive_old_reads(c, &data, crate::util::now_ms())
+    })
+    .await
+    .unwrap();
+    let html = s
+        .http
+        .get(s.url("/log/rows?q=probe&range=all"))
+        .header(COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(html.matches("data-seq=").count(), 32, "{html}");
+    assert_eq!(html.matches("<span class=\"tag\">archived</span>").count(), 30);
+    // Newest first, the archived reads between the two changes.
+    let first = html.find("probe first").unwrap();
+    assert!(html.find("probe last").unwrap() < html.find("probe read 29").unwrap());
+    assert!(html.find("probe read 0").unwrap() < first);
+}
+
+#[tokio::test]
+async fn the_live_log_picks_up_where_it_left_off() {
+    use crate::activity::Action;
+    let s = TestServer::start().await;
+    let cookie = s.owner_cookie().await;
+    let seen = log_entry(&s, Action::Write, "probe shown before").await;
+    // EventSource reconnects to the URL it opened, and says which event it got last.
+    let mut res = s
+        .http
+        .get(s.url("/log/stream?after=0"))
+        .header(COOKIE, &cookie)
+        .header("last-event-id", seen.to_string())
+        .send()
+        .await
+        .unwrap();
+    log_entry(&s, Action::Write, "probe new").await;
+    let mut got = String::new();
+    while !got.contains("probe new") {
+        let chunk = tokio::time::timeout(std::time::Duration::from_secs(10), res.chunk()).await.expect("an event");
+        got.push_str(&String::from_utf8_lossy(&chunk.unwrap().expect("still open")));
+    }
+    assert!(!got.contains("probe shown before"), "{got}");
+    assert!(got.contains("\nid: ") || got.starts_with("id: "), "events carry their seq: {got}");
+}

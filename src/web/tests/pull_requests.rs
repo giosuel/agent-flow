@@ -1,0 +1,463 @@
+//! Pull requests, tags, buttons and contributions.
+
+use super::*;
+
+/// PRs are merged on GitHub (the owner, 2026-11-26, Q-37, D-294): the Pull requests tab lists them
+/// read-only in merge order, with the next release and the repository's tags beside them; agents
+/// can't add Merge buttons, and a release's Push tag still runs once its PRs are merged.
+#[tokio::test]
+async fn prs_are_listed_read_only_and_merged_on_github() {
+    use crate::github::{RepoTag, fake::pr};
+    let s = TestServer::start().await;
+    let token = s.token(TokenKind::Project, Some("vinculum")).await;
+    let sess = mcp_session(&s, &token).await;
+    let call = |name: &'static str, args: Value| {
+        let (s, token, sess) = (&s, token.clone(), sess.clone());
+        async move { mcp_tool(s, &token, &sess, name, args).await }
+    };
+    assert!(!call("update_pr", json!({"number": 48})).await.0, "no repo yet");
+    call("update_project", json!({"repo": "giosuel/vinculum"})).await;
+    assert!(call("add_milestone", json!({"name": "M3", "title": "Network"})).await.0);
+    assert!(call("update_milestone", json!({"milestone": "M3", "state": "closed", "tag": "v0.0.4-m3"})).await.0);
+    let mut draft = pr(50, "main", "b50");
+    draft.draft = true;
+    let mut conflicting = pr(51, "main", "b51");
+    conflicting.mergeable = "conflicting".into();
+    for p in [pr(48, "main", "b48"), pr(49, "b48", "b49"), draft, conflicting] {
+        s.github.set("giosuel/vinculum", p);
+    }
+    s.github.tag_list.lock().unwrap().insert(
+        "giosuel/vinculum".into(),
+        vec![
+            RepoTag { name: "v0.0.5-m4".into(), at: 1_795_000_000_000, title: "M4: Keybinds".into() },
+            RepoTag { name: "v0.0.4-m3".into(), at: 1_794_000_000_000, title: String::new() },
+        ],
+    );
+    crate::poller::poll_once(&s.state).await.unwrap();
+
+    // Readiness is GitHub's draft flag (D-233): the old field is refused with the gh command.
+    let (ok, r) = call("update_pr", json!({"number": 48, "ready": false})).await;
+    assert!(!ok && r.to_string().contains("gh pr ready --undo"), "{r}");
+    let (ok, r) =
+        call("add_button", json!({"record": "PR-48", "label": "Merge", "kind": "merge", "command": "echo merged"}))
+            .await;
+    assert!(!ok && r.to_string().contains("merges PRs on GitHub"), "no Merge buttons: {r}");
+    let dir = tempfile::tempdir().unwrap();
+    let wd = dir.path().display().to_string();
+    let (ok, r) = call(
+        "add_release",
+        json!({"tag": "v0.0.6-m5", "title": "M5: Lituus rename", "waits_for": ["PR-48", "PR-49"], "tag_button": false}),
+    )
+    .await;
+    assert!(ok, "{r}");
+    call("add_button", json!({"record": "R-1", "label": "Push tag v0.0.6-m5", "kind": "tag", "command": "echo tagged > tagged", "workdir": wd, "requires": ["PR-49"]})).await;
+
+    let (_, order) = call("pull_requests", json!({})).await;
+    assert_eq!(order["merge_order"][0]["mergeable_now"], true);
+    assert_eq!(order["merge_order"][1]["after"], "PR-48");
+    assert!(order["merge_order"][0].get("buttons").is_none(), "{order}");
+    assert_eq!(order["releases"][0]["buttons"][0]["label"], "Push tag v0.0.6-m5");
+
+    let cookie = s.owner_cookie().await;
+    let html = owner_page(&s, &cookie, "/p/vinculum?tab=prs").await;
+    assert!(!html.contains(">Merge</button>") && !html.contains("merge-up-to"), "nothing merges here");
+    assert!(html.contains(r#"<a class="mono pr-num" href="https://github.com/o/r/pull/48">#48</a>"#), "{html}");
+    assert!(html.contains(r#"after <a class="mono" href="https://github.com/o/r/pull/48">#48</a>"#), "#49 is stacked");
+    assert!(html.contains(r#"<span class="chip bad">conflicts</span><span class="sub">· the agent was told</span>"#));
+    assert!(html.contains("<span>1 draft</span>"), "drafts fold away");
+    assert!(html.contains("3 · merge them on GitHub, from the top"));
+    assert!(html.contains(r#"href="https://github.com/giosuel/vinculum/pulls""#));
+    // Releases: the next one with its button, the repository's tags; a tag without a message of
+    // its own takes its milestone's title.
+    assert!(html.contains(">v0.0.6-m5</a><span class=\"chip warn\">waiting</span>"), "{html}");
+    assert!(html.contains("Push tag v0.0.6-m5"));
+    assert!(html.contains(r#"href="https://github.com/giosuel/vinculum/releases/tag/v0.0.5-m4">v0.0.5-m4</a><span class="ttl"><span>M4: Keybinds</span>"#));
+    assert!(html.contains(r#">v0.0.4-m3</a><span class="ttl"><span>Network</span>"#), "{html}");
+    assert!(!html.contains("All 2 tags"), "all of them are shown");
+    // The overview counts them on the tab; the old route is gone.
+    let overview = owner_page(&s, &cookie, "/p/vinculum").await;
+    assert!(overview.contains(r#"<span class="only-phone">PRs</span> <span class="count">4</span>"#), "the count");
+    let res = s
+        .http
+        .post(s.url("/p/vinculum/merge-up-to/49"))
+        .header(COOKIE, &cookie)
+        .header(ORIGIN, &s.base)
+        .form(&[("actions", "1:x")])
+        .send()
+        .await
+        .unwrap();
+    assert!(!res.status().is_success() && !res.status().is_redirection(), "{}", res.status());
+
+    // Merged on GitHub: the release unlocks; its tag button runs and marks it tagged; the agent
+    // hears about all of it.
+    for n in [48, 49] {
+        s.github.prs.lock().unwrap().get_mut(&("giosuel/vinculum".to_owned(), n)).unwrap().state = "merged".into();
+    }
+    crate::poller::poll_once(&s.state).await.unwrap();
+    wait_for_records(&s, "vinculum", &[48, 49], "merged").await;
+    let html = owner_page(&s, &cookie, "/p/vinculum/R-1").await;
+    let hstart = html.find(r#"name="hash" value=""#).unwrap() + r#"name="hash" value=""#.len();
+    let hash = html[hstart..].split('"').next().unwrap().to_owned();
+    let tag_id = {
+        let i = html.find("/actions/").unwrap() + "/actions/".len();
+        html[i..].split('/').next().unwrap().to_owned()
+    };
+    let res = s
+        .http
+        .post(s.url(&format!("/actions/{tag_id}/run")))
+        .header(COOKIE, &cookie)
+        .header(ORIGIN, &s.base)
+        .form(&[("hash", hash.as_str()), ("next", "/p/vinculum/R-1")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.headers()[LOCATION], format!("/p/vinculum/R-1?ran={tag_id}&ok=1"));
+    assert!(dir.path().join("tagged").exists());
+    let (_, rel) = call("get_record", json!({"id": "R-1"})).await;
+    assert_eq!(rel["state"], "tagged");
+    let (_, news) = call("since_last_check", json!({})).await;
+    let what = news.to_string();
+    assert!(what.contains("#48 merged") && what.contains("Push tag v0.0.6-m5") && what.contains("done"), "{what}");
+}
+
+/// A release's tag pushed by hand, outside AgentFlow: the poller sees it on GitHub, marks the
+/// release tagged, closes its milestone and withdraws the Push tag button, which would collide
+/// (the consultant, 2026-11-19: Imaginarium's R-1).
+#[tokio::test]
+async fn a_tag_pushed_by_hand_marks_its_release_tagged() {
+    let s = TestServer::start().await;
+    let token = s.token(TokenKind::Project, Some("vinculum")).await;
+    let sess = mcp_session(&s, &token).await;
+    let call = |tool: &'static str, args: Value| {
+        let (s, token, sess) = (&s, &token, &sess);
+        async move { mcp_tool(s, token, sess, tool, args).await }
+    };
+    assert!(call("update_project", json!({"repo": "giosuel/vinculum"})).await.0);
+    assert!(call("add_milestone", json!({"name": "M4", "title": "Keybinds"})).await.0);
+    let (ok, r) = call("add_release", json!({"tag": "v0.0.10-m4", "title": "M4", "milestone": "M4"})).await;
+    assert!(ok, "{r}");
+    let (id, button) = (r["id"].as_str().unwrap().to_owned(), r["tag_button"]["id"].as_i64().unwrap());
+
+    // Not on GitHub yet: it waits.
+    s.github.tags.lock().unwrap().insert(("giosuel/vinculum".into(), "v0.0.9-m3".into()));
+    crate::poller::check_pushed_tags(&s.state).await.unwrap();
+    assert_eq!(call("get_record", json!({"id": id})).await.1["state"], "waiting");
+
+    s.github.tags.lock().unwrap().insert(("giosuel/vinculum".into(), "v0.0.10-m4".into()));
+    crate::poller::check_pushed_tags(&s.state).await.unwrap();
+    let (_, got) = call("get_record", json!({"id": id})).await;
+    assert_eq!(got["state"], "tagged", "{got}");
+    let (_, m) = call("get_milestone", json!({"milestone": "M4"})).await;
+    assert_eq!(m["state"], "closed", "{m}");
+    let row = s.state.db.call(move |c| crate::actions::get(c, button)).await.unwrap().unwrap();
+    assert_eq!(row.state, "withdrawn");
+}
+
+/// D-263: a button's confirmation says a command runs. AgentFlow's own Push tag says what it does
+/// (the same command every time), with the agent's message.
+#[tokio::test]
+async fn confirmations_say_what_runs() {
+    use crate::github::fake::pr;
+    let s = TestServer::start().await;
+    let token = s.token(TokenKind::Project, Some("vinculum")).await;
+    let sess = mcp_session(&s, &token).await;
+    let call = |name: &'static str, args: Value| {
+        let (s, token, sess) = (&s, token.clone(), sess.clone());
+        async move { mcp_tool(s, &token, &sess, name, args).await }
+    };
+    call("update_project", json!({"repo": "giosuel/vinculum"})).await;
+    s.github.set("giosuel/vinculum", pr(48, "main", "b48"));
+    s.github.set("giosuel/vinculum", pr(49, "b48", "b49"));
+    crate::poller::poll_once(&s.state).await.unwrap();
+    let (ok, r) = call(
+        "add_release",
+        json!({"tag": "v0.1.0", "title": "Vinculum 0.1.0", "body": "Keybinds.\n\n- Saved per app"}),
+    )
+    .await;
+    assert!(ok, "{r}");
+    let cookie = s.owner_cookie().await;
+    let html =
+        s.http.get(s.url("/p/vinculum?tab=prs")).header(COOKIE, &cookie).send().await.unwrap().text().await.unwrap();
+    assert!(html.contains(r#"data-confirm="Push tag v0.1.0?" data-confirm-body>"#));
+    assert!(html.contains("Message, written by vinculum"));
+    assert!(
+        html.contains("<pre class=\"cmd wrap msg\">Vinculum 0.1.0\n\nKeybinds.\n\n- Saved per app</pre>"),
+        "{html}"
+    );
+    assert!(html.contains("<summary class=\"sub\">The exact command</summary>"));
+}
+
+#[tokio::test]
+async fn one_broken_pr_doesnt_stop_the_poll() {
+    use crate::github::fake::pr;
+    let s = TestServer::start().await;
+    let token = s.token(TokenKind::Project, Some("vinculum")).await;
+    let sess = mcp_session(&s, &token).await;
+    mcp_tool(&s, &token, &sess, "update_project", json!({"repo": "giosuel/vinculum"})).await;
+    s.github.set("giosuel/vinculum", pr(70, "main", "b70"));
+    s.github.set("giosuel/vinculum", pr(71, "main", "b71"));
+    crate::poller::poll_once(&s.state).await.unwrap();
+    // #70 vanishes from GitHub entirely (the fake can't answer for it); #71 gets merged.
+    s.github.prs.lock().unwrap().remove(&("giosuel/vinculum".to_owned(), 70));
+    let mut merged = pr(71, "main", "b71");
+    merged.state = "merged".into();
+    s.github.set("giosuel/vinculum", merged);
+    crate::poller::poll_once(&s.state).await.unwrap();
+    let (_, r) = mcp_tool(&s, &token, &sess, "get_record", json!({"id": "PR-71"})).await;
+    assert_eq!(r["state"], "merged", "the other PR was still synced");
+    assert!(s.log_summaries().await.iter().any(|l| l.contains("giosuel/vinculum#70 failed")));
+}
+
+#[tokio::test]
+async fn contributions_are_watched_for_their_project() {
+    use crate::github::ItemInfo;
+    let s = TestServer::start().await;
+    let token = s.token(TokenKind::Project, Some("imaginarium")).await;
+    let consultant = s.token(TokenKind::Admin, None).await;
+    let item = |state: &str, comments| ItemInfo {
+        title: "Undo leaves content behind".into(),
+        url: "https://github.com/loro-dev/loro/issues/1255".into(),
+        is_pr: false,
+        state: state.into(),
+        comments,
+        ..Default::default()
+    };
+    s.github.items.lock().unwrap().insert(("loro-dev/loro".into(), 1255), item("open", 0));
+    let cs = mcp_session(&s, &consultant).await;
+    let (ok, r) = mcp_tool(
+        &s,
+        &consultant,
+        &cs,
+        "track_contribution",
+        json!({"project": "imaginarium", "repo": "loro-dev/loro", "number": 1255}),
+    )
+    .await;
+    assert!(ok, "{r}");
+    assert_eq!(r["id"], "imaginarium/C-1");
+    let (ok, _) = mcp_tool(
+        &s,
+        &consultant,
+        &cs,
+        "track_contribution",
+        json!({"project": "imaginarium", "repo": "bad repo", "number": 1}),
+    )
+    .await;
+    assert!(!ok);
+
+    s.github.items.lock().unwrap().insert(("loro-dev/loro".into(), 1255), item("open", 1));
+    crate::poller::poll_contributions(&s.state).await.unwrap();
+    let ts = mcp_session(&s, &token).await;
+    let (_, news) = mcp_tool(&s, &token, &ts, "since_last_check", json!({})).await;
+    assert!(news.to_string().contains("1 new comment"), "{news}");
+}
+
+#[tokio::test]
+async fn drafts_for_other_repositories_go_out_only_when_the_owner_sends_them() {
+    let s = TestServer::start().await;
+    let agent = s.token(TokenKind::Project, Some("imaginarium")).await;
+    let other = s.token(TokenKind::Project, Some("vinculum")).await;
+    let cookie = s.owner_cookie().await;
+
+    // "GitHub": their repository (with a PR template) and the owner's fork, as bare repositories.
+    let gh = s.state.config.data_dir().join("gh");
+    let theirs = gh.join("ophymx/formulary.git");
+    let fork = gh.join("giosuel/formulary.git");
+    for dir in [&theirs, &fork] {
+        std::fs::create_dir_all(dir).unwrap();
+        git_in(dir, &["init", "-q", "--bare"]);
+    }
+    let up = s.state.config.data_dir().join("upstream-work");
+    std::fs::create_dir_all(up.join(".github")).unwrap();
+    git_in(&up, &["init", "-q"]);
+    std::fs::write(up.join(".github/pull_request_template.md"), "## Summary\n\n## Testing\n").unwrap();
+    std::fs::write(up.join("fence.rs"), "let shift = h / 2.0;\n").unwrap();
+    git_in(&up, &["add", "."]);
+    git_in(&up, &["commit", "-q", "-m", "init"]);
+    git_in(&up, &["push", "-q", theirs.to_str().unwrap(), "HEAD:refs/heads/main"]);
+    let base = git_in(&up, &["rev-parse", "HEAD"]);
+    // The agent's commit on top.
+    std::fs::write(up.join("fence.rs"), "let shift = center - axis;\n").unwrap();
+    git_in(&up, &["commit", "-q", "-am", "Center fences on the math axis"]);
+
+    let post_draft = |token: String, body: Value| {
+        let s = &s;
+        async move { s.http.post(s.url("/api/contributions")).bearer_auth(token).json(&body).send().await.unwrap() }
+    };
+    let pr = |revise: &str, text: &str| {
+        json!({"type": "pr", "repo": "ophymx/formulary", "base": "main", "branch": "center-fences",
+               "title": "Center fence delimiters", "body": text, "why": "Tall parentheses sat low.",
+               "revise": revise, "bundle": bundle_b64(&up, &base)})
+    };
+    let res = post_draft(agent.clone(), pr("", "## Summary\nCenters them.")).await;
+    assert_eq!(res.status(), StatusCode::OK, "{}", res.text().await.unwrap());
+    // Nothing went out; the owner has something waiting.
+    assert!(s.poster.posted.lock().unwrap().is_empty());
+    assert_eq!(git_in(&fork, &["for-each-ref"]), "", "nothing pushed");
+    let count = s.db.call(|c| crate::waiting::count(c)).await.unwrap();
+    assert_eq!(count, 1);
+
+    // The page shows what AgentFlow read from the bundle, and the checks.
+    let page =
+        s.http.get(s.url("/p/imaginarium/C-1")).header(COOKIE, &cookie).send().await.unwrap().text().await.unwrap();
+    assert!(page.contains("Send the PR") && page.contains("+let shift = center - axis;"), "{page}");
+    assert!(page.contains("has headings the text doesn") && page.contains("t: Testing"), "the template check");
+    assert!(page.contains("No decision of yours is linked"));
+    let fp = page.split("name=\"fp\" value=\"").nth(1).unwrap().split('"').next().unwrap().to_owned();
+    let form = |title: &str, note: &str, fp: &str| {
+        vec![
+            ("title", title.to_owned()),
+            ("body", "## Summary\nCenters them.\n\n## Testing\nA test.".to_owned()),
+            ("note", note.to_owned()),
+            ("fp", fp.to_owned()),
+        ]
+    };
+    let owner_post = |path: &str, f: Vec<(&'static str, String)>| {
+        let s = &s;
+        let (path, cookie) = (path.to_owned(), cookie.clone());
+        async move {
+            let res = s
+                .http
+                .post(s.url(&path))
+                .header(COOKIE, &cookie)
+                .header(ORIGIN, &s.base)
+                .form(&f)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::SEE_OTHER);
+            res.headers()[LOCATION].to_str().unwrap().to_owned()
+        }
+    };
+
+    // Only the owner presses the buttons; another project can't touch the draft.
+    let res = s
+        .http
+        .post(s.url("/p/imaginarium/C-1/send"))
+        .bearer_auth(&agent)
+        .form(&form("x", "", &fp))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    let res = post_draft(other.clone(), pr("C-1", "mine now")).await;
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+    // Ask for changes: the note and the owner's edits reach the agent.
+    assert_eq!(
+        owner_post("/p/imaginarium/C-1/changes", form("Center fences", "", &fp)).await,
+        "/p/imaginarium/C-1?draft=nonote"
+    );
+    assert_eq!(
+        owner_post("/p/imaginarium/C-1/changes", form("Center fences", "add a test", &fp)).await,
+        "/p/imaginarium/C-1?draft=asked"
+    );
+    let ts = mcp_session(&s, &agent).await;
+    let (_, news) = mcp_tool(&s, &agent, &ts, "since_last_check", json!({})).await;
+    assert!(news.to_string().contains("add a test"), "{news}");
+    assert_eq!(s.db.call(|c| crate::waiting::count(c)).await.unwrap(), 0, "back with the agent");
+    let r =
+        s.db.call(|c| {
+            Ok(crate::records::try_find(c, &crate::records::RecordRef::parse("imaginarium/C-1")?, None)?.unwrap())
+        })
+        .await
+        .unwrap();
+    assert_eq!(r.title, "Center fences", "the owner's edit is kept");
+
+    // A new version; the old page's fingerprint no longer sends anything.
+    let res = post_draft(agent.clone(), pr("C-1", "## Summary\nCenters them.\n\n## Testing\nA test.")).await;
+    assert_eq!(res.status(), StatusCode::OK, "{}", res.text().await.unwrap());
+    assert_eq!(
+        owner_post("/p/imaginarium/C-1/send", form("Center fences", "", &fp)).await,
+        "/p/imaginarium/C-1?draft=changed"
+    );
+    assert!(s.poster.posted.lock().unwrap().is_empty());
+
+    // Send: pushed to the fork, the PR opened with the owner's words, watched from now on.
+    let page =
+        s.http.get(s.url("/p/imaginarium/C-1")).header(COOKIE, &cookie).send().await.unwrap().text().await.unwrap();
+    let fp2 = page.split("name=\"fp\" value=\"").nth(1).unwrap().split('"').next().unwrap().to_owned();
+    assert_eq!(
+        owner_post("/p/imaginarium/C-1/send", form("Center fence delimiters on the axis", "", &fp2)).await,
+        "/p/imaginarium/C-1?draft=sent"
+    );
+    let head = git_in(&up, &["rev-parse", "HEAD"]);
+    assert_eq!(git_in(&fork, &["rev-parse", "refs/heads/center-fences"]), head);
+    match &s.poster.posted.lock().unwrap()[0] {
+        crate::outgoing::Post::Pr { repo, base, head, title, body } => {
+            assert_eq!(
+                (repo.as_str(), base.as_str(), head.as_str()),
+                ("ophymx/formulary", "main", "giosuel:center-fences")
+            );
+            assert_eq!(title, "Center fence delimiters on the axis");
+            assert!(body.contains("## Testing"));
+        }
+        p => panic!("{p:?}"),
+    }
+    let r =
+        s.db.call(|c| {
+            Ok(crate::records::try_find(c, &crate::records::RecordRef::parse("imaginarium/C-1")?, None)?.unwrap())
+        })
+        .await
+        .unwrap();
+    assert_eq!(r.state, "sent");
+    assert_eq!(r.title, "ophymx/formulary#41: Center fence delimiters on the axis");
+    assert_eq!(r.str("fork"), "giosuel/formulary");
+    // A second press sends nothing more.
+    assert_eq!(owner_post("/p/imaginarium/C-1/send", form("x", "", &fp2)).await, "/p/imaginarium/C-1?draft=changed");
+    assert_eq!(s.poster.posted.lock().unwrap().len(), 1);
+
+    // A reply to a maintainer, through MCP; then new commits on top of the PR's branch.
+    let (ok, r) = mcp_tool(
+        &s,
+        &agent,
+        &ts,
+        "draft_contribution",
+        json!({"type": "comment", "on": "C-1", "body": "Yes, still on 1.17."}),
+    )
+    .await;
+    assert!(ok, "{r}");
+    let page =
+        s.http.get(s.url("/p/imaginarium/C-1")).header(COOKIE, &cookie).send().await.unwrap().text().await.unwrap();
+    assert!(page.contains("Post the comment"));
+    let fp3 = page.split("name=\"fp\" value=\"").nth(1).unwrap().split('"').next().unwrap().to_owned();
+    owner_post("/p/imaginarium/C-1/send", vec![("body", "Yes, still on 1.17.0.".into()), ("fp", fp3)]).await;
+    assert_eq!(
+        s.poster.posted.lock().unwrap()[1],
+        crate::outgoing::Post::Comment {
+            repo: "ophymx/formulary".into(),
+            number: 41,
+            body: "Yes, still on 1.17.0.".into()
+        }
+    );
+    std::fs::write(up.join("fence.rs"), "let shift = center - axis; // rule 19\n").unwrap();
+    git_in(&up, &["commit", "-q", "-am", "Cite the rule"]);
+    let res = post_draft(
+        agent.clone(),
+        json!({"type": "commits", "on": "C-1", "body": "", "bundle": bundle_b64(&up, &head)}),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK, "{}", res.text().await.unwrap());
+    let page =
+        s.http.get(s.url("/p/imaginarium/C-1")).header(COOKIE, &cookie).send().await.unwrap().text().await.unwrap();
+    assert!(page.contains("Push the commits") && page.contains("Cite the rule"));
+    let fp4 = page.split("name=\"fp\" value=\"").nth(1).unwrap().split('"').next().unwrap().to_owned();
+    owner_post("/p/imaginarium/C-1/send", vec![("body", String::new()), ("fp", fp4)]).await;
+    assert_eq!(git_in(&fork, &["rev-parse", "refs/heads/center-fences"]), git_in(&up, &["rev-parse", "HEAD"]));
+    assert_eq!(s.poster.posted.lock().unwrap().len(), 2, "no note, no comment");
+
+    // An issue the owner drops: nothing is posted, the agent hears it.
+    let (ok, r) = mcp_tool(
+        &s,
+        &agent,
+        &ts,
+        "draft_contribution",
+        json!({"type": "issue", "repo": "loro-dev/loro", "title": "Slow redo", "body": "Redo gets slower."}),
+    )
+    .await;
+    assert!(ok, "{r}");
+    let id = r["id"].as_str().unwrap().split('/').nth(1).unwrap().to_owned();
+    owner_post(&format!("/p/imaginarium/{id}/drop"), vec![("note", "not yet".into())]).await;
+    let (_, news) = mcp_tool(&s, &agent, &ts, "since_last_check", json!({})).await;
+    assert!(news.to_string().contains("not yet"), "{news}");
+    assert_eq!(s.poster.posted.lock().unwrap().len(), 2);
+}
