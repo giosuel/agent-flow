@@ -72,8 +72,42 @@ pub async fn poll_project(state: &AppState, p: &projects::Project) -> anyhow::Re
             Err(e) => refused.push(format!("{e:#}")),
         }
     }
-    if !refused.is_empty() {
-        warn(state, &p.slug, format!("GitHub poll of {}: {}", p.repo, refused.join("; "))).await;
+    // A PR that isn't followed (T-157) is refused every round for as long as it's open, but it's
+    // news once: an event for the agent and a line in the Log the first time, not a warning every
+    // three minutes (480 a day). The Pull requests tab shows what this round found. Any other
+    // failure is logged as it comes.
+    let (unfollowed, failed): (Vec<String>, Vec<String>) =
+        refused.into_iter().partition(|why| why.contains(prs::NOT_FOLLOWED));
+    let (pid, lines) = (p.id, unfollowed.clone());
+    let mut news: Vec<String> = state
+        .db
+        .write(move |c| {
+            let mut new = Vec::new();
+            for line in lines {
+                let told: bool = c.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM events WHERE project_id = ?1 AND kind = 'pr.not_followed' AND summary = ?2)",
+                    rusqlite::params![pid, line],
+                    |r| r.get(0),
+                )?;
+                if !told {
+                    records::event(c, Some(pid), None, "pr.not_followed", &line, prs::GITHUB)?;
+                    new.push(line);
+                }
+            }
+            Ok(new)
+        })
+        .await?;
+    news.extend(failed);
+    if !news.is_empty() {
+        warn(state, &p.slug, format!("GitHub poll of {}: {}", p.repo, news.join("; "))).await;
+    }
+    {
+        let mut all = state.unfollowed.lock().unwrap_or_else(|e| e.into_inner());
+        if unfollowed.is_empty() {
+            all.remove(&p.slug);
+        } else {
+            all.insert(p.slug.clone(), unfollowed);
+        }
     }
     // PRs still open here that GitHub no longer lists (or whose number is another repository's PR
     // now): fetch each from its own repository to learn merged or closed. One that fails is logged
@@ -129,6 +163,11 @@ pub async fn apply(state: &AppState, p: &projects::Project, repo: &str, info: Pr
         notify_ready(state, &p.name, &r);
     }
     Ok(())
+}
+
+/// The repository's PRs a project's last poll couldn't follow, each with its reason.
+pub fn unfollowed(state: &AppState, slug: &str) -> Vec<String> {
+    state.unfollowed.lock().unwrap_or_else(|e| e.into_inner()).get(slug).cloned().unwrap_or_default()
 }
 
 pub fn notify_ready(state: &AppState, project_name: &str, pr: &records::Record) {

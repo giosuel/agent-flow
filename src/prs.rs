@@ -25,6 +25,10 @@ pub struct SyncResult {
     pub became_mergeable: bool,
 }
 
+/// In the refusal of a PR whose number is another repository's record here (T-157): the poller
+/// tells these apart from a failure.
+pub const NOT_FOLLOWED: &str = "isn't followed here";
+
 /// Creates or updates the PR record for `info`. Fields the agent sets (ready, notes, links) stay.
 pub fn sync(
     conn: &Connection,
@@ -50,7 +54,7 @@ pub fn sync(
         let was = old.str("repo");
         if !was.is_empty() && !was.eq_ignore_ascii_case(repo) && !same_pr(old, info) {
             anyhow::bail!(
-                "PR-{n} is {was}#{n}, so {repo}#{n} isn't followed here (PR numbers are per repository)",
+                "PR-{n} is {was}#{n}, so {repo}#{n} {NOT_FOLLOWED} (PR numbers are per repository)",
                 n = info.number
             );
         }
@@ -102,11 +106,15 @@ pub fn sync(
         return Ok((r, SyncResult { created: true, merged: state == "merged", ..first }));
     };
     let was_ready = merge_ready(&old).is_ok();
+    // A draft made ready (or a PR opened again) is seen as for the first time: the problems it
+    // has already were no news while it was a draft, so they are now (03-5).
+    let was_draft = old.data.get("draft").and_then(Value::as_bool).unwrap_or(false);
+    let anew = state == "open" && !info.draft && (was_draft || old.state != "open");
     let mut result = SyncResult {
         merged: state == "merged" && old.state != "merged",
         closed: state == "closed" && old.state != "closed",
-        ci_failed: info.ci == "failing" && old.str("ci") != "failing",
-        conflicted: state == "open" && mergeable == "conflicting" && old.str("mergeable") != "conflicting",
+        ci_failed: info.ci == "failing" && (anew || old.str("ci") != "failing"),
+        conflicted: state == "open" && mergeable == "conflicting" && (anew || old.str("mergeable") != "conflicting"),
         ..Default::default()
     };
     // The revision keeps what changed; the events below say what matters (merged, closed, CI).

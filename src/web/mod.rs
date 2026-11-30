@@ -83,6 +83,9 @@ pub struct AppState {
     two_places: Arc<std::sync::Mutex<std::collections::HashMap<i64, i64>>>,
     /// The background loops' health, for `/api/status`.
     pub loops: crate::background::Loops,
+    /// Per project (its slug), the repository's PRs the poller's last round couldn't follow
+    /// (T-157), for the Pull requests tab.
+    pub unfollowed: Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<String>>>>,
 }
 
 impl AppState {
@@ -103,6 +106,7 @@ impl AppState {
             uploads: Arc::default(),
             two_places: Arc::default(),
             loops: crate::background::Loops::default(),
+            unfollowed: Arc::default(),
         }
     }
 
