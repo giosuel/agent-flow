@@ -981,7 +981,7 @@ async fn a_job_cancelled_while_copying_doesnt_run() {
     let (base, t2, w2) = (s.base.clone(), agent.clone(), work.clone());
     let up = tokio::task::spawn_blocking(move || {
         let client = crate::cli::Client::with_token(&base, &t2);
-        let (_, _, base) = crate::snapshot::target(&client, None).unwrap();
+        let (_, _, base) = crate::snapshot::target(&client, None).unwrap().expect("a build server for the project");
         crate::snapshot::upload(&client, &w2, &base).unwrap()
     })
     .await
