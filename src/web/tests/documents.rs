@@ -390,6 +390,26 @@ async fn notes_are_files_or_text_and_come_back() {
     assert!(old.contains("T-4") && !old.contains("T-5"));
 }
 
+/// 05-4: a file note's description (`flow note --description`) is on the note's page, beside the
+/// file it describes.
+#[tokio::test]
+async fn a_file_notes_description_shows_on_its_page() {
+    let s = TestServer::start().await;
+    let token = s.token(TokenKind::Project, Some("vinculum")).await;
+    let res = s
+        .http
+        .post(s.url("/api/notes?name=Benchmarks&category=report&filename=r.csv&description=Look%20at%20**row%203**"))
+        .bearer_auth(&token)
+        .body(&b"a,b\n1,2\n"[..])
+        .send()
+        .await
+        .unwrap();
+    assert!(res.status().is_success(), "{}", res.text().await.unwrap());
+    let cookie = s.owner_cookie().await;
+    let page = owner_page(&s, &cookie, "/p/vinculum/N-1").await;
+    assert!(page.contains("Look at <strong>row 3</strong>"), "{page}");
+}
+
 #[tokio::test]
 async fn screenshots_are_uploaded_shown_and_linked() {
     let s = TestServer::start().await;

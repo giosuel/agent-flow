@@ -41,7 +41,8 @@
   <aside class="nside">
     <section class="card" aria-labelledby="about-h">
       <div class="card-head"><h2 id="about-h">About</h2></div>
-      <div class="card-body">
+      <div class="card-body stack">
+        {% if !note.description_html.is_empty() %}<div class="prose">{{ note.description_html|safe }}</div>{% endif %}
         <dl class="kv nkv">
           {% if !note.category.is_empty() %}<dt>Category</dt><dd><span class="chip">{{ note.category }}</span></dd>{% endif %}
           <dt>State</dt><dd>{% if state == "resolved" %}<span class="chip ok">resolved</span>{% else %}{{ state }}{% endif %}</dd>

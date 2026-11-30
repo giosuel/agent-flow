@@ -687,6 +687,9 @@ pub struct NotePage {
     pub subagent: String,
     /// A Markdown file's text, or a text note's (shown like a Markdown file, D-267).
     pub text_html: String,
+    /// A file note's description (`flow note --description`), as Markdown; a text note's text is
+    /// `text_html` instead.
+    pub description_html: String,
     /// A plain text file's lines, numbered, a log's level picked out.
     pub lines: Vec<CodeLine>,
     /// Lines past `lines` (the rest is in the download).
@@ -798,6 +801,11 @@ pub fn page(r: &records::Record, text: Option<(String, bool)>, mentions: &crate:
     NotePage {
         subagent: subagent_line(r),
         text_html,
+        description_html: if text_note || r.body.trim().is_empty() {
+            String::new()
+        } else {
+            crate::markdown::to_html(&r.body)
+        },
         lines,
         more,
         raw: text.map(|(t, _)| t).unwrap_or_default(),
