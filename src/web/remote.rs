@@ -325,7 +325,7 @@ async fn set_paused(state: &AppState, actor: &Actor, name: &str, paused: bool, b
     if !remote::servers(state).iter().any(|b| b.name == name) {
         return Err(AppError::NotFound);
     }
-    state.remote.lock().unwrap_or_else(|e| e.into_inner()).servers.entry(name.to_owned()).or_default().paused = paused;
+    remote::set_paused(state, name, paused).await?;
     let what = if paused { format!("paused builds on {name}") } else { format!("resumed builds on {name}") };
     activity::write(&state.db, Entry::new(actor, Via::Page, Action::Run, what)).await;
     Ok(Redirect::to(back.to()).into_response())

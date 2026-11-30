@@ -463,8 +463,9 @@ async fn pause(
     let Some(server) = crate::remote::servers(&state).into_iter().find(|s| s.name.eq_ignore_ascii_case(&name)) else {
         return json_error(StatusCode::NOT_FOUND, format!("no builder called {name}"));
     };
-    state.remote.lock().unwrap_or_else(|e| e.into_inner()).servers.entry(server.name.clone()).or_default().paused =
-        b.paused;
+    if let Err(e) = crate::remote::set_paused(&state, &server.name, b.paused).await {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"));
+    }
     let what = if b.paused {
         format!("paused builds on {}", server.name)
     } else {

@@ -49,12 +49,16 @@ impl Config {
         Ok(c)
     }
 
-    fn token(&self) -> anyhow::Result<String> {
-        let path = if self.token_file.is_empty() {
+    fn token_path(&self) -> PathBuf {
+        if self.token_file.is_empty() {
             expand_home("~/.config/agentflow/builder.token")
         } else {
             expand_home(&self.token_file)
-        };
+        }
+    }
+
+    fn token(&self) -> anyhow::Result<String> {
+        let path = self.token_path();
         let t = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
         Ok(t.trim().to_owned())
     }
@@ -287,10 +291,20 @@ async fn sh(me: &Arc<Builder>, id: u64, script: &str, stream: bool, timeout_s: u
     cmd.arg("-s")
         .current_dir(me.cfg.home())
         .env("HOME", me.cfg.home())
+        // For the server's job script, which hides the token from a job's unit
+        // (`remote::job_script`): where it is, when that isn't its usual place.
+        .env("AGENTFLOW_BUILDER_TOKEN_FILE", me.cfg.token_path())
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
+    // In a test's home, its stand-ins for systemd come first. (Not in a real one: scripts run
+    // with the builder's token in reach, and jobs write to the home's folders.)
+    if let Some(home) = &me.cfg.home {
+        let mut path = vec![home.join(".local/bin")];
+        path.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
+        cmd.env("PATH", std::env::join_paths(path)?);
+    }
     let mut child = cmd.spawn().context("starting sh")?;
     let mut stdin = child.stdin.take().context("stdin")?;
     stdin.write_all(script.as_bytes()).await?;

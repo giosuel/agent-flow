@@ -20,8 +20,8 @@ async fn jobs_run_on_a_builder_and_bring_back_what_was_asked() {
         std::fs::write(&p, text).unwrap();
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
     };
-    write("systemd-run", "#!/bin/sh\nwhile [ \"$1\" != \"--\" ]; do shift; done\nshift\nexec \"$@\"\n");
-    write("systemctl", "#!/bin/sh\nexit 0\n");
+    write("systemd-run", SYSTEMD_RUN);
+    write("systemctl", SYSTEMCTL);
     write("nvidia-smi", "#!/bin/sh\nexit 1\n");
     let secret =
         s.db.call(move |c| {
@@ -757,4 +757,443 @@ async fn blob_uploads_keep_the_free_space_floor() {
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::INSUFFICIENT_STORAGE, "{}", res.text().await.unwrap());
+}
+
+/// Stands in for `systemd-run` on a test's builder: it runs the command. The unit that checks
+/// whether a job's unit can be kept from the builder's token (the one without `--pipe`) says yes.
+const SYSTEMD_RUN: &str = r#"#!/bin/sh
+case " $* " in *" --pipe "*) ;; *) exit 0 ;; esac
+while [ "$1" != "--" ]; do shift; done
+shift
+exec "$@"
+"#;
+
+/// A `systemd-run` that also does what `InaccessiblePaths=` asks for, as far as a test can: what
+/// it names can't be read while the command runs. Only in the test builder's own home: the user's
+/// real service manager, which the job script names too, is never touched.
+const SYSTEMD_RUN_HIDING: &str = r#"#!/bin/sh
+hide=
+while [ "$1" != "--" ]; do
+  case "$1" in InaccessiblePaths=*)
+    p=${1#InaccessiblePaths=}; p=${p#-}
+    case "$p" in "$HOME"/*) [ -e "$p" ] && hide="$hide $p" ;; esac ;;
+  esac
+  shift
+done
+shift
+[ -n "$hide" ] && chmod 000 $hide 2>/dev/null
+"$@"
+code=$?
+for p in $hide; do if [ -d "$p" ]; then chmod 700 "$p"; else chmod 600 "$p"; fi; done
+exit $code
+"#;
+
+/// A `systemd-run` on a machine where a user's unit can't be kept from anything (no user
+/// namespaces): it runs every command, the check included, which then reads the token.
+const SYSTEMD_RUN_OPEN: &str = "#!/bin/sh\nwhile [ \"$1\" != \"--\" ]; do shift; done\nshift\nexec \"$@\"\n";
+
+/// Stands in for `systemctl`: writes down what it was asked, and knows no unit that's active.
+const SYSTEMCTL: &str = r#"#!/bin/sh
+echo "$@" >> "$HOME/systemctl.log"
+case " $* " in *" is-active "*) exit 3 ;; esac
+exit 0
+"#;
+
+/// A builder's setup for a test, as in `jobs_run_on_a_builder_and_bring_back_what_was_asked`: a
+/// home of its own with stand-ins for systemd, its token where `flow builder add` puts it, and
+/// `project` building on it. Returns its home, its config (for `crate::builder::run`) and its
+/// token. The name is the test's alone: the hub is the process's.
+async fn builder_home(
+    s: &TestServer,
+    name: &'static str,
+    project: &'static str,
+    systemd_run: &str,
+) -> (std::path::PathBuf, crate::builder::Config, String) {
+    use std::os::unix::fs::PermissionsExt;
+    let home = s.state.config.data_dir().join(format!("{name}-home"));
+    let bin = home.join(".local/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let write = |file: &str, text: &str| {
+        let p = bin.join(file);
+        std::fs::write(&p, text).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    write("systemd-run", systemd_run);
+    write("systemctl", SYSTEMCTL);
+    write("nvidia-smi", "#!/bin/sh\nexit 1\n");
+    let secret =
+        s.db.call(move |c| {
+            let tx = c.transaction()?;
+            let b = crate::config::BuildServer {
+                name: name.into(),
+                min_threads: 0.0,
+                min_memory_gb: 0.0,
+                reserve_memory_gb: 0.0,
+                ..Default::default()
+            };
+            crate::remote::add_daemon(&tx, &b)?;
+            let (_, secret) = crate::auth::create_token(&tx, TokenKind::Builder, name, None)?;
+            let p = crate::projects::get(&tx, project)?.unwrap();
+            crate::remote::set_project_server(&tx, p.id, name)?;
+            tx.commit()?;
+            Ok(secret)
+        })
+        .await
+        .unwrap();
+    crate::remote::reload(&s.state).await;
+    let token_file = home.join(".config/agentflow/builder.token");
+    std::fs::create_dir_all(token_file.parent().unwrap()).unwrap();
+    std::fs::write(&token_file, format!("{secret}\n")).unwrap();
+    std::fs::set_permissions(&token_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let cfg = crate::builder::Config {
+        url: s.base.clone(),
+        name: name.into(),
+        token_file: token_file.display().to_string(),
+        home: Some(home.clone()),
+    };
+    (home, cfg, secret)
+}
+
+async fn wait_online(name: &str, want: bool) {
+    for _ in 0..200 {
+        if crate::builders::hub().is_online(name) == want {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("{name} online: expected {want}");
+}
+
+/// Starts a job in the builder's home (`flow remote --setup`): it needs no snapshot.
+async fn start_setup_job(s: &TestServer, agent: &str, script: &str) -> i64 {
+    let res = s
+        .http
+        .post(s.url("/api/remote/jobs"))
+        .bearer_auth(agent)
+        .json(&json!({"name": "Probe", "dir": "/x", "command": ["sh", "-c", script], "setup": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK, "{}", res.text().await.unwrap());
+    res.json::<Value>().await.unwrap()["id"].as_i64().unwrap()
+}
+
+/// A job's output so far, and its state.
+async fn job_output(s: &TestServer, agent: &str, id: i64) -> (String, Value) {
+    let o: Value = s
+        .http
+        .get(s.url(&format!("/api/remote/jobs/{id}/output?after=0")))
+        .bearer_auth(agent)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    (o["text"].as_str().unwrap().to_owned(), o)
+}
+
+/// A job's state, and whether its unit on the builder has yet to be stopped.
+async fn stop_pending(s: &TestServer, id: i64) -> (String, bool) {
+    s.db.call(move |c| {
+        Ok(c.query_row("SELECT state, stop_pending FROM remote_jobs WHERE id = ?1", [id], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?)
+    })
+    .await
+    .unwrap()
+}
+
+/// What the builder's `systemctl` was asked for a job's unit, e.g. "stop".
+fn systemctl_asked(home: &std::path::Path, verb: &str, id: i64) -> usize {
+    let log = std::fs::read_to_string(home.join("systemctl.log")).unwrap_or_default();
+    log.lines().filter(|l| l.contains(&format!("{verb} af-job-{id}.service"))).count()
+}
+
+/// T-168: a job's command can't read the builder's own token, with which it could act as the
+/// builder (take its jobs, answer for it, remove it), from anywhere and after the job.
+#[tokio::test]
+async fn a_job_cant_read_its_builders_token() {
+    let s = TestServer::start().await;
+    crate::remote::spawn(s.state.clone());
+    let agent = s.token(TokenKind::Project, Some("imaginarium")).await;
+    let name = "hq-token";
+    let (_home, cfg, secret) = builder_home(&s, name, "imaginarium", SYSTEMD_RUN_HIDING).await;
+    let _builder = tokio::spawn(crate::builder::run(cfg));
+    wait_online(name, true).await;
+    let id = start_setup_job(&s, &agent, "cat \"$HOME/.config/agentflow/builder.token\"; echo read: $?").await;
+    let mut out = (String::new(), Value::Null);
+    for _ in 0..300 {
+        out = job_output(&s, &agent, id).await;
+        if out.1["finished"].as_bool().unwrap() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let (text, state) = out;
+    assert!(state["finished"].as_bool().unwrap(), "the job ended: {state}\n{text}");
+    assert!(!text.contains(&secret), "the job's output is the builder's token:\n{text}");
+    assert!(text.lines().any(|l| l == "read: 1"), "the job ran, and couldn't read it:\n{text}");
+    assert!(!text.contains("can read its AgentFlow token"), "no warning where hiding it works:\n{text}");
+
+    // Where a unit can't be kept from it (no user namespaces), the job runs and says so.
+    let name = "hq-token-open";
+    let agent = s.token(TokenKind::Project, Some("vinculum")).await;
+    let (_home, cfg, secret) = builder_home(&s, name, "vinculum", SYSTEMD_RUN_OPEN).await;
+    let _builder = tokio::spawn(crate::builder::run(cfg));
+    wait_online(name, true).await;
+    let id = start_setup_job(&s, &agent, "echo ran").await;
+    let mut out = (String::new(), Value::Null);
+    for _ in 0..300 {
+        out = job_output(&s, &agent, id).await;
+        if out.1["finished"].as_bool().unwrap() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let (text, state) = out;
+    assert_eq!(state["state"], "done", "{state}\n{text}");
+    assert!(text.lines().any(|l| l == "ran"), "{text}");
+    assert!(
+        text.lines().any(|l| l.starts_with("warning: jobs on this builder can read its AgentFlow token")),
+        "{text}"
+    );
+    assert!(!text.contains(&secret), "{text}");
+}
+
+/// T-165: a job cancelled while its files are still being copied never runs its command.
+#[tokio::test]
+async fn a_job_cancelled_while_copying_doesnt_run() {
+    let s = TestServer::start().await;
+    crate::remote::spawn(s.state.clone());
+    let agent = s.token(TokenKind::Project, Some("imaginarium")).await;
+    let name = "hq-copy";
+    let (home, cfg, _) = builder_home(&s, name, "imaginarium", SYSTEMD_RUN).await;
+    let _builder = tokio::spawn(crate::builder::run(cfg));
+    wait_online(name, true).await;
+    // A checkout whose copy takes a moment: 48 MB to fetch, check and write.
+    let work = s.state.config.data_dir().join("copy-checkout");
+    std::fs::create_dir_all(&work).unwrap();
+    git_in(&work, &["init", "-q"]);
+    std::fs::write(work.join("big.bin"), vec![7u8; 48 << 20]).unwrap();
+    git_in(&work, &["add", "."]);
+    git_in(&work, &["commit", "-q", "-m", "init"]);
+    let (base, t2, w2) = (s.base.clone(), agent.clone(), work.clone());
+    let up = tokio::task::spawn_blocking(move || {
+        let client = crate::cli::Client::with_token(&base, &t2);
+        let (_, _, base) = crate::snapshot::target(&client, None).unwrap();
+        crate::snapshot::upload(&client, &w2, &base).unwrap()
+    })
+    .await
+    .unwrap();
+    let res = s
+        .http
+        .post(s.url("/api/remote/jobs"))
+        .bearer_auth(&agent)
+        .json(&json!({"name": "Cancelled early", "dir": work, "command": ["sh", "-c", "echo ran > \"$HOME/ran\""],
+            "manifest": up.manifest, "bundle": up.bundle}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK, "{}", res.text().await.unwrap());
+    let id = res.json::<Value>().await.unwrap()["id"].as_i64().unwrap();
+    // The moment it's copying: cancel, as Ctrl-C in flow remote does.
+    for _ in 0..30_000 {
+        let j = s.db.call(move |c| crate::remote::get(c, id)).await.unwrap().unwrap();
+        if j.state == "running" {
+            assert_eq!(j.reason, "copying the changes", "the copy was over already: nothing to check");
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    crate::remote::cancel(&s.state, id, "imaginarium").await.unwrap();
+    let j = s.db.call(move |c| crate::remote::get(c, id)).await.unwrap().unwrap();
+    assert_eq!((j.state.as_str(), j.reason.as_str()), ("cancelled", "cancelled by imaginarium"));
+    // Its task winds up: the copy ends, the command never starts, and the Log has its end.
+    let mut text = String::new();
+    for _ in 0..300 {
+        text = job_output(&s, &agent, id).await.0;
+        if text.lines().any(|l| l.ends_with(" cancelled")) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(text.lines().any(|l| l.ends_with(" cancelled")), "{text}");
+    assert!(!text.contains("echo ran"), "its command was never started:\n{text}");
+    assert!(!home.join("ran").exists(), "the cancelled job's command ran on the builder anyway:\n{text}");
+    let j = s.db.call(move |c| crate::remote::get(c, id)).await.unwrap().unwrap();
+    assert_eq!((j.state.as_str(), j.reason.as_str()), ("cancelled", "cancelled by imaginarium"), "it stays so");
+}
+
+/// T-166: a job cancelled while its builder is away is stopped there once the builder is back,
+/// and keeps its slot until then.
+#[tokio::test]
+async fn a_job_cancelled_while_its_builder_is_away_is_stopped_when_its_back() {
+    let s = TestServer::start().await;
+    crate::remote::spawn(s.state.clone());
+    let agent = s.token(TokenKind::Project, Some("imaginarium")).await;
+    let name = "hq-away";
+    let (home, cfg, _) = builder_home(&s, name, "imaginarium", SYSTEMD_RUN).await;
+    let builder = tokio::spawn(crate::builder::run(cfg.clone()));
+    wait_online(name, true).await;
+    let id = start_setup_job(&s, &agent, "echo started; sleep 8").await;
+    for _ in 0..300 {
+        if job_output(&s, &agent, id).await.0.contains("started") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(job_output(&s, &agent, id).await.0.contains("started"), "the job runs");
+    // The connection goes; the job's process there runs on.
+    builder.abort();
+    wait_online(name, false).await;
+    let res = s.http.post(s.url(&format!("/api/remote/jobs/{id}/cancel"))).bearer_auth(&agent).send().await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(systemctl_asked(&home, "stop", id), 0, "nothing reached the builder while it was away");
+    assert_eq!(stop_pending(&s, id).await, ("cancelled".to_owned(), true), "over here, still to stop there");
+    // Back: the unit there is stopped now, and the project's next job, which waited for that (its
+    // work folder was still in use there), gets its turn.
+    let _builder = tokio::spawn(crate::builder::run(cfg));
+    wait_online(name, true).await;
+    let next = start_setup_job(&s, &agent, "true").await;
+    for _ in 0..200 {
+        if systemctl_asked(&home, "stop", id) > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(systemctl_asked(&home, "stop", id) > 0, "the builder is back, and nothing stopped the job's unit there");
+    let mut state = String::new();
+    for _ in 0..300 {
+        let j = s.db.call(move |c| crate::remote::get(c, next)).await.unwrap().unwrap();
+        state = j.state.clone();
+        if j.is_finished() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(state, "done", "the next job ran once the slot was free");
+    assert_eq!(stop_pending(&s, id).await, ("cancelled".to_owned(), false), "stopped there, nothing left to do");
+}
+
+/// 02-8: a job that ran on while AgentFlow restarted, on a builder that was back before the job
+/// was followed again (its end went to nobody), is asked about once and ends: it used to stay
+/// "running" and hold its project's slot for good.
+#[tokio::test]
+async fn a_job_whose_end_was_missed_in_a_restart_ends() {
+    let s = TestServer::start().await;
+    s.token(TokenKind::Project, Some("imaginarium")).await;
+    let name = "hq-restart";
+    let (_home, cfg, _) = builder_home(&s, name, "imaginarium", SYSTEMD_RUN).await;
+    // The builder is connected already when the scheduler starts, and has said hello: the server
+    // has written down that it connected by then. (The tests' database fails a write at once when
+    // another is under way, and the scheduler's first one decides whether the job is followed.)
+    let _builder = tokio::spawn(crate::builder::run(cfg));
+    wait_online(name, true).await;
+    for _ in 0..200 {
+        if crate::builders::hub().since(name).is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let id =
+        s.db.call(move |c| {
+            let p = crate::projects::get(c, "imaginarium")?.unwrap();
+            let id = crate::remote::create(
+                c,
+                &crate::remote::NewJob {
+                    name: "Ran through a restart".into(),
+                    server: name.into(),
+                    project_id: p.id,
+                    actor: "imaginarium".into(),
+                    command: vec!["true".into()],
+                    setup: true,
+                    ..Default::default()
+                },
+            )?;
+            c.execute(
+                "UPDATE remote_jobs SET state = 'running', reason = '', started_at = created_at, req_id = 4242 WHERE id = ?1",
+                [id],
+            )?;
+            Ok(id)
+        })
+        .await
+        .unwrap();
+    // Its output so far is there, as after any restart.
+    let log = crate::remote::log_path(&s.state.config.data_dir(), id);
+    std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+    std::fs::write(&log, "building\n").unwrap();
+    crate::remote::spawn(s.state.clone());
+    let mut job = None;
+    for _ in 0..200 {
+        let j = s.db.call(move |c| crate::remote::get(c, id)).await.unwrap().unwrap();
+        if j.is_finished() {
+            job = Some(j);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let Some(job) = job else {
+        let text = std::fs::read_to_string(&log).unwrap();
+        panic!("the job stayed \"running\": nobody asked the builder about it\n{text}");
+    };
+    assert_eq!((job.state.as_str(), job.reason.as_str()), ("failed", "lost the connection to hq-restart"));
+    let text = std::fs::read_to_string(&log).unwrap();
+    assert!(text.starts_with("building\n") && text.contains("hq-restart came back without this job"), "{text}");
+}
+
+/// 02-9: builds the owner paused stay paused over an AgentFlow restart, and after Resume a job
+/// that's still frozen says what it waits for now.
+#[tokio::test]
+async fn pausing_builds_survives_a_restart() {
+    let s = TestServer::start().await;
+    s.token(TokenKind::Project, Some("imaginarium")).await;
+    let name = "hq-pause";
+    let (_home, _cfg, _) = builder_home(&s, name, "imaginarium", SYSTEMD_RUN).await;
+    let cookie = s.owner_cookie().await;
+    let post = |path: String| {
+        let (http, url, cookie, base) = (s.http.clone(), s.url(&path), cookie.clone(), s.base.clone());
+        async move {
+            let res =
+                http.post(url).header(COOKIE, cookie).header(ORIGIN, base).form(&[("next", "/machines")]).send().await;
+            assert_eq!(res.unwrap().status(), StatusCode::SEE_OTHER);
+        }
+    };
+    let paused = || s.state.remote.lock().unwrap().servers.get(name).is_some_and(|l| l.paused);
+    post(format!("/machines/{name}/pause")).await;
+    assert!(paused());
+    // A restart: the live state is new, and read from the database.
+    s.state.remote.lock().unwrap().servers.clear();
+    assert!(!paused());
+    crate::remote::load_paused(&s.state).await;
+    assert!(paused(), "still paused after a restart");
+
+    // A job frozen by the pause; after Resume it's memory it waits for, until it's thawed.
+    let id =
+        s.db.call(move |c| {
+            let p = crate::projects::get(c, "imaginarium")?.unwrap();
+            let id = crate::remote::create(
+                c,
+                &crate::remote::NewJob {
+                    name: "Frozen".into(),
+                    server: name.into(),
+                    project_id: p.id,
+                    actor: "imaginarium".into(),
+                    command: vec!["true".into()],
+                    setup: true,
+                    ..Default::default()
+                },
+            )?;
+            c.execute("UPDATE remote_jobs SET state = 'paused', reason = 'builds are paused' WHERE id = ?1", [id])?;
+            Ok(id)
+        })
+        .await
+        .unwrap();
+    post(format!("/machines/{name}/resume")).await;
+    assert!(!paused());
+    s.state.remote.lock().unwrap().servers.clear();
+    crate::remote::load_paused(&s.state).await;
+    assert!(!paused(), "and resumed after one");
+    let j = s.db.call(move |c| crate::remote::get(c, id)).await.unwrap().unwrap();
+    assert_eq!((j.state.as_str(), j.reason.as_str()), ("paused", "memory is short: you're using it"));
 }
