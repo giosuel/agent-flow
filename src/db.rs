@@ -62,6 +62,9 @@ struct Inner {
     path: PathBuf,
     idle: Mutex<Vec<Connection>>,
     permits: Semaphore,
+    /// A test's in-memory database lives while this connection is open; never handed out.
+    #[cfg(test)]
+    _keep: Option<Mutex<Connection>>,
 }
 
 impl Db {
@@ -79,6 +82,8 @@ impl Db {
                 path: path.to_owned(),
                 idle: Mutex::new(vec![first]),
                 permits: Semaphore::new(POOL_SIZE),
+                #[cfg(test)]
+                _keep: None,
             }),
         })
     }
@@ -96,13 +101,16 @@ impl Db {
         let mut first = open_connection(Path::new(&name)).unwrap();
         migrate(&mut first).unwrap();
         // Keep one connection open for the database's lifetime: a shared in-memory database
-        // disappears when its last connection closes.
+        // disappears when its last connection closes. Outside the pool: a call whose request was
+        // dropped (a test's client gave up) closes the connection it had, and the pool only opens
+        // one when it's empty, so the one kept there went the same way and the tables with it.
         let keep = open_connection(Path::new(&name)).unwrap();
         Self {
             inner: Arc::new(Inner {
                 path: name.into(),
-                idle: Mutex::new(vec![first, keep]),
+                idle: Mutex::new(vec![first]),
                 permits: Semaphore::new(POOL_SIZE),
+                _keep: Some(Mutex::new(keep)),
             }),
         }
     }
