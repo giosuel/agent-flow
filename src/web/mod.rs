@@ -81,6 +81,8 @@ pub struct AppState {
     pub uploads: Arc<tokio::sync::Mutex<()>>,
     /// Tokens already reported as used from two places, with the day: one alert a day each.
     two_places: Arc<std::sync::Mutex<std::collections::HashMap<i64, i64>>>,
+    /// The background loops' health, for `/api/status`.
+    pub loops: crate::background::Loops,
 }
 
 impl AppState {
@@ -100,6 +102,7 @@ impl AppState {
             waits: Arc::default(),
             uploads: Arc::default(),
             two_places: Arc::default(),
+            loops: crate::background::Loops::default(),
         }
     }
 
@@ -400,8 +403,11 @@ pub static LAST_READ: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI6
 /// Reads new token usage from the transcripts: at start, then every five minutes. Files are read
 /// outside the database's lock, one at a time, so a first read of gigabytes doesn't hold up pages.
 fn spawn_usage(state: AppState) {
-    tokio::spawn(async move {
-        let mut tick = tokio::time::interval(std::time::Duration::from_secs(300));
+    let every = std::time::Duration::from_secs(300);
+    crate::background::supervise(state, "transcript reader", Some(every), move |state, beat| async move {
+        // A round that panicked left it set: Reload would say "reading" for good.
+        READING.store(false, std::sync::atomic::Ordering::Relaxed);
+        let mut tick = tokio::time::interval(every);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
@@ -423,6 +429,7 @@ fn spawn_usage(state: AppState) {
                 Ok(_) => {}
                 Err(e) => tracing::warn!("token usage: {e:#}"),
             }
+            beat.round();
         }
     });
 }
@@ -466,8 +473,9 @@ async fn usage_round(state: &AppState) -> anyhow::Result<crate::usage::Stats> {
 /// Moves reads older than 90 days to the monthly archive and cleans up builders' old files: at
 /// start, then every six hours.
 fn spawn_archiver(state: AppState) {
-    tokio::spawn(async move {
-        let mut tick = tokio::time::interval(std::time::Duration::from_secs(6 * 3600));
+    let every = std::time::Duration::from_secs(6 * 3600);
+    crate::background::supervise(state, "archiver", Some(every), move |state, beat| async move {
+        let mut tick = tokio::time::interval(every);
         loop {
             tick.tick().await;
             let data = state.config.data_dir();
@@ -491,6 +499,7 @@ fn spawn_archiver(state: AppState) {
             {
                 tracing::info!("removed {n} unused blobs ({} MB) and {results} old jobs' results", bytes >> 20);
             }
+            beat.round();
         }
     });
 }

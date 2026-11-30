@@ -807,27 +807,32 @@ pub fn spawn(state: crate::web::AppState) {
             Err(e) => tracing::warn!("build servers: {e:#}"),
         }
         reload(&state).await;
-        let mut last_probe: HashMap<String, i64> = HashMap::new();
-        let mut last_cleanup = 0;
-        loop {
-            tokio::time::sleep(Duration::from_secs(3)).await;
-            for server in servers(&state) {
-                if let Err(e) = round(&state, &server, &mut last_probe).await {
-                    tracing::warn!("build server {}: {e:#}", server.name);
+        // The rounds start afresh after a panic; what came before them runs once.
+        let every = Duration::from_secs(3);
+        crate::background::supervise(state, "build scheduler", Some(every), move |state, beat| async move {
+            let mut last_probe: HashMap<String, i64> = HashMap::new();
+            let mut last_cleanup = 0;
+            loop {
+                tokio::time::sleep(every).await;
+                for server in servers(&state) {
+                    if let Err(e) = round(&state, &server, &mut last_probe).await {
+                        tracing::warn!("build server {}: {e:#}", server.name);
+                    }
                 }
-            }
-            if now_ms() - last_cleanup > 24 * 3600 * 1000 {
-                last_cleanup = now_ms();
-                for server in servers(&state).into_iter().filter(|s| crate::builders::hub().is_online(&s.name)) {
-                    let st = state.clone();
-                    tokio::spawn(async move {
-                        if let Err(e) = cleanup(&st, &server).await {
-                            tracing::warn!("build server {} cleanup: {e:#}", server.name);
-                        }
-                    });
+                if now_ms() - last_cleanup > 24 * 3600 * 1000 {
+                    last_cleanup = now_ms();
+                    for server in servers(&state).into_iter().filter(|s| crate::builders::hub().is_online(&s.name)) {
+                        let st = state.clone();
+                        tokio::spawn(async move {
+                            if let Err(e) = cleanup(&st, &server).await {
+                                tracing::warn!("build server {} cleanup: {e:#}", server.name);
+                            }
+                        });
+                    }
                 }
+                beat.round();
             }
-        }
+        });
     });
 }
 

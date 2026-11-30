@@ -1105,3 +1105,32 @@ async fn every_route_refuses_who_it_should() {
     println!("method route: nobody, builder, other project, own project, device, admin token\n{seen}");
     assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
 }
+
+/// `/api/status` says how the background loops are (A-15): when each last finished a round, and
+/// one that ended for good shows as stopped.
+#[tokio::test]
+async fn the_status_shows_the_background_loops() {
+    let s = TestServer::start().await;
+    let token = s.token(TokenKind::Project, Some("vinculum")).await;
+    let every = Some(std::time::Duration::from_secs(180));
+    crate::background::supervise(s.state.clone(), "GitHub poller", every, |_, beat| async move {
+        beat.round();
+        std::future::pending::<()>().await
+    });
+    crate::background::supervise(s.state.clone(), "admin socket", None, |_, _| async {});
+    let (mut socket, mut poller) = (Value::Null, Value::Null);
+    for _ in 0..100 {
+        let st: Value =
+            s.http.get(s.url("/api/status")).bearer_auth(&token).send().await.unwrap().json().await.unwrap();
+        let named = |n: &str| st["loops"].as_array().unwrap().iter().find(|l| l["name"] == n).cloned();
+        (socket, poller) = (named("admin socket").unwrap(), named("GitHub poller").unwrap());
+        if socket["stopped"] == true && poller["last_round"].is_i64() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!((socket["stopped"].as_bool(), socket["every_s"].is_null()), (Some(true), true), "{socket}");
+    assert_eq!((poller["every_s"].as_i64(), poller["late"].as_bool()), (Some(180), Some(false)), "{poller}");
+    assert!(poller["last_round"].is_i64(), "{poller}");
+    assert_eq!(poller["panics"], 0);
+}

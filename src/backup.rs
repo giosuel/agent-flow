@@ -455,8 +455,9 @@ pub fn export(conn: &Connection, data_dir: &Path) -> anyhow::Result<usize> {
 
 /// Checks every hour whether today's backup exists, and makes it (with the export) if not.
 pub fn spawn(state: crate::web::AppState) {
-    tokio::spawn(async move {
-        let mut tick = tokio::time::interval(std::time::Duration::from_secs(3600));
+    let every = std::time::Duration::from_secs(3600);
+    crate::background::supervise(state, "backup", Some(every), move |state, beat| async move {
+        let mut tick = tokio::time::interval(every);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
@@ -484,6 +485,7 @@ pub fn spawn(state: crate::web::AppState) {
                 Ok((None, _)) => {}
                 Err(e) => tracing::warn!("backup: {e:#}"),
             }
+            beat.round();
         }
     });
 }

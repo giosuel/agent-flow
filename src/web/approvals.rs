@@ -330,8 +330,8 @@ async fn set_up(
     }
 }
 
-/// `flow status`: the server's version, and who the token belongs to.
-async fn status(Extension(actor): Extension<Actor>) -> Response {
+/// `flow status`: the server's version, who the token belongs to, and how its loops are.
+async fn status(State(state): State<AppState>, Extension(actor): Extension<Actor>) -> Response {
     if matches!(actor, Actor::Anonymous) {
         return json_error(StatusCode::UNAUTHORIZED, "sign in or send a token");
     }
@@ -342,7 +342,9 @@ async fn status(Extension(actor): Extension<Actor>) -> Response {
         // A person in a browser: their own name (it said "owner" for everyone).
         _ => json!({"kind": "owner", "name": actor.name()}),
     };
-    Json(json!({"version": env!("APP_VERSION"), "who": who})).into_response()
+    // The background loops, so one that stopped or hangs shows (A-15).
+    let loops = state.loops.status(crate::util::now_ms());
+    Json(json!({"version": env!("APP_VERSION"), "who": who, "loops": loops})).into_response()
 }
 
 /// `flow token list`: every token without its secret. For the owner's machines and the page.
