@@ -436,11 +436,27 @@ fn read_object(path: &Path) -> anyhow::Result<serde_json::Map<String, serde_json
 }
 
 fn write_json(path: &Path, v: serde_json::Map<String, serde_json::Value>) -> anyhow::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
+    // The file keeps its mode: other MCP servers' keys or personal env in it may be kept private
+    // (08-12). A new one gets the usual mode.
+    let mode = std::fs::metadata(path).ok().map(|m| m.permissions().mode() & 0o777);
     let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_string_pretty(&serde_json::Value::Object(v))? + "\n")?;
+    let _ = std::fs::remove_file(&tmp);
+    let mut open = std::fs::OpenOptions::new();
+    open.write(true).create_new(true);
+    if let Some(m) = mode {
+        open.mode(m);
+    }
+    let mut f = open.open(&tmp)?;
+    f.write_all((serde_json::to_string_pretty(&serde_json::Value::Object(v))? + "\n").as_bytes())?;
+    if let Some(m) = mode {
+        f.set_permissions(std::fs::Permissions::from_mode(m))?;
+    }
+    drop(f);
     std::fs::rename(&tmp, path)?;
     Ok(())
 }
@@ -919,6 +935,24 @@ mod tests {
         assert!(step.contains("is committed in the repository"), "{step}");
         assert_eq!(std::fs::read_to_string(other.join(".mcp.json")).unwrap(), "{}\n");
         assert!(!setup_present(&other, &token, "Other", url));
+    }
+
+    /// 08-12: rewriting the files keeps their mode.
+    #[test]
+    fn rewritten_settings_keep_their_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let folder = home.path().join("x");
+        std::fs::create_dir_all(folder.join(".claude")).unwrap();
+        let files = [folder.join(".mcp.json"), settings_path(&folder)];
+        for f in &files {
+            std::fs::write(f, "{}").unwrap();
+            std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        write_setup(&folder, &home.path().join("t.token"), "X", "https://f").unwrap();
+        for f in &files {
+            assert_eq!(std::fs::metadata(f).unwrap().permissions().mode() & 0o777, 0o600, "{}", f.display());
+        }
     }
 
     /// 08-5: a status line the owner set in their user settings, or the repository in its shared
