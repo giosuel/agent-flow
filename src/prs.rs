@@ -43,6 +43,18 @@ pub fn sync(
         &records::RecordRef { project: Some(project.slug.clone()), kind: Kind::Pr, number: info.number },
         None,
     )?;
+    // PR numbers are per repository (T-157): after the project moved to another repository, its
+    // #12 is another PR, and the old one's record keeps its history, links and releases. A
+    // repository renamed on GitHub keeps its PRs: the same one is taken under the new name.
+    if let Some(old) = &existing {
+        let was = old.str("repo");
+        if !was.is_empty() && !was.eq_ignore_ascii_case(repo) && !same_pr(old, info) {
+            anyhow::bail!(
+                "PR-{n} is {was}#{n}, so {repo}#{n} isn't followed here (PR numbers are per repository)",
+                n = info.number
+            );
+        }
+    }
     // GitHub answers "unknown" while it works out whether a PR conflicts, which it does again for
     // every open PR after each merge: what it said last stays until it knows (03-8).
     let mergeable = match &existing {
@@ -168,6 +180,15 @@ fn tell_stacked(conn: &Connection, project: &Project, merged: &Record, author: &
         )?;
     }
     Ok(())
+}
+
+/// Whether `info`, from another repository than the record's, is the record's PR under the
+/// repository's new name: the same branch, at the same commit or with the same title.
+fn same_pr(old: &Record, info: &PrInfo) -> bool {
+    let head = old.str("head");
+    !head.is_empty()
+        && head == info.head
+        && (old.title == info.title || (!info.head_sha.is_empty() && old.str("head_sha") == info.head_sha))
 }
 
 /// A repository's main line: where a PR that isn't stacked on another open PR must point.
@@ -512,30 +533,43 @@ pub fn merge_order(conn: &Connection, project_id: i64) -> anyhow::Result<Vec<Ord
     Ok(out)
 }
 
-/// A repository's tags as GitHub has them now, in place of those kept before.
-pub fn set_repo_tags(c: &Connection, project_id: i64, tags: &[crate::github::RepoTag]) -> anyhow::Result<()> {
+/// A repository's tags as GitHub has them now, in place of those kept before. Each is kept with
+/// its repository: only the project's current one's are listed (03-4).
+pub fn set_repo_tags(
+    c: &Connection,
+    project_id: i64,
+    repo: &str,
+    tags: &[crate::github::RepoTag],
+) -> anyhow::Result<()> {
     let tx = c.unchecked_transaction()?;
     tx.execute("DELETE FROM repo_tags WHERE project_id = ?1", [project_id])?;
     for t in tags {
         tx.execute(
-            "INSERT OR IGNORE INTO repo_tags (project_id, name, at, title) VALUES (?1, ?2, ?3, ?4)",
-            rusqlite::params![project_id, t.name, t.at, t.title],
+            "INSERT OR IGNORE INTO repo_tags (project_id, repo, name, at, title) VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![project_id, repo.trim(), t.name, t.at, t.title],
         )?;
     }
     tx.commit()?;
     Ok(())
 }
 
-/// The project repository's newest tags (at most `limit`), and how many it has in all. A tag
-/// without a message of its own takes the title of the release or milestone it closed.
+/// The project repository's newest tags (at most `limit`), and how many it has in all (up to
+/// [`crate::github::TAGS_READ`]). A tag without a message of its own takes the title of the
+/// release or milestone it closed. Tags of a repository the project had before aren't its own.
 pub fn repo_tags(c: &Connection, project_id: i64, limit: i64) -> anyhow::Result<(Vec<crate::github::RepoTag>, i64)> {
-    let total: i64 = c.query_row("SELECT count(*) FROM repo_tags WHERE project_id = ?1", [project_id], |r| r.get(0))?;
+    let total: i64 = c.query_row(
+        "SELECT count(*) FROM repo_tags t JOIN projects p ON p.id = t.project_id
+         WHERE t.project_id = ?1 AND lower(t.repo) = lower(trim(p.repo))",
+        [project_id],
+        |r| r.get(0),
+    )?;
     let mut stmt = c.prepare(
         "SELECT t.name, t.at, CASE WHEN t.title != '' AND t.title != t.name THEN t.title ELSE coalesce(
              (SELECT r.title FROM records r WHERE r.project_id = t.project_id AND r.kind = 'release'
                AND json_extract(r.data, '$.tag') = t.name ORDER BY r.id DESC LIMIT 1),
              (SELECT m.title FROM milestones m WHERE m.project_id = t.project_id AND m.tag = t.name LIMIT 1), '') END
-         FROM repo_tags t WHERE t.project_id = ?1 ORDER BY t.at DESC, t.name DESC LIMIT ?2",
+         FROM repo_tags t JOIN projects p ON p.id = t.project_id
+         WHERE t.project_id = ?1 AND lower(t.repo) = lower(trim(p.repo)) ORDER BY t.at DESC, t.name DESC LIMIT ?2",
     )?;
     let tags = stmt
         .query_map(rusqlite::params![project_id, limit], |r| {
@@ -808,6 +842,32 @@ mod tests {
             // Resolved: GitHub says so, and it's ready.
             let (_, res) = sync(c, &p, "o/r", &at("mergeable"), "poller")?;
             assert!(res.became_mergeable);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// PR numbers are per repository (T-157): after the project moved, the new repository's #12 is
+    /// another PR, and the old record keeps its state and history. A repository renamed on GitHub
+    /// keeps its PRs: the same branch with the same title (or commit) is the same PR.
+    #[test]
+    fn a_pr_of_another_repository_doesnt_overwrite_the_record() {
+        let db = Db::open_memory();
+        db.call_blocking(|c| {
+            let p = crate::projects::create(c, "v", "V", "t")?;
+            let mut old = pr(12, "main", "undo");
+            (old.title, old.state) = ("Undo".into(), "merged".into());
+            let (was, _) = sync(c, &p, "giosuel/old", &old, "poller")?;
+            let mut new = pr(12, "main", "redo");
+            new.title = "Redo".into();
+            let err = sync(c, &p, "giosuel/new", &new, "poller").unwrap_err().to_string();
+            assert!(err.contains("giosuel/new#12 isn't followed"), "{err}");
+            let now = records::get(c, was.id)?;
+            assert_eq!((now.title.as_str(), now.state.as_str(), now.str("repo")), ("Undo", "merged", "giosuel/old"));
+
+            sync(c, &p, "giosuel/old", &pr(13, "main", "b13"), "poller")?;
+            let (renamed, _) = sync(c, &p, "giosuel/new", &pr(13, "main", "b13"), "poller")?;
+            assert_eq!(renamed.str("repo"), "giosuel/new");
             Ok(())
         })
         .unwrap();

@@ -61,12 +61,22 @@ pub async fn poll_once(state: &AppState) -> anyhow::Result<()> {
 
 pub async fn poll_project(state: &AppState, p: &projects::Project) -> anyhow::Result<()> {
     let infos = state.github.open_prs(&p.repo).await?;
-    let listed: Vec<i64> = infos.iter().map(|i| i.number).collect();
+    // A PR that can't be stored doesn't stop the others: one whose number is the record of another
+    // repository's PR (T-157), say. The round's refusals go to the Log in one line.
+    let (mut listed, mut refused) = (Vec::new(), Vec::new());
     for info in infos {
-        apply(state, p, &p.repo, info).await?;
+        let n = info.number;
+        match apply(state, p, &p.repo, info).await {
+            Ok(()) => listed.push(n),
+            Err(e) => refused.push(format!("{e:#}")),
+        }
     }
-    // PRs still open here that GitHub no longer lists: fetch each from its own repository to learn
-    // merged or closed. One that fails is logged and retried next round; the others go on.
+    if !refused.is_empty() {
+        warn(state, &p.slug, format!("GitHub poll of {}: {}", p.repo, refused.join("; "))).await;
+    }
+    // PRs still open here that GitHub no longer lists (or whose number is another repository's PR
+    // now): fetch each from its own repository to learn merged or closed. One that fails is logged
+    // and retried next round; the others go on.
     let pid = p.id;
     let known_open: Vec<(i64, String)> = state
         .db
@@ -93,7 +103,10 @@ pub async fn poll_project(state: &AppState, p: &projects::Project) -> anyhow::Re
     }
     // The repository's tags, for the Pull requests tab; kept as they were when GitHub doesn't answer.
     match state.github.tags(&p.repo).await {
-        Ok(tags) => state.db.call(move |c| prs::set_repo_tags(c, pid, &tags)).await?,
+        Ok(tags) => {
+            let repo = p.repo.clone();
+            state.db.call(move |c| prs::set_repo_tags(c, pid, &repo, &tags)).await?
+        }
         Err(e) => warn(state, &p.slug, format!("reading the tags of {} failed: {e:#}", p.repo)).await,
     }
     Ok(())

@@ -235,6 +235,38 @@ async fn confirmations_say_what_runs() {
     assert!(html.contains("<summary class=\"sub\">The exact command</summary>"));
 }
 
+/// PR numbers are per repository (T-157): after the project moved to another repository, the new
+/// one's #12 doesn't take over PR-12, the round goes on with its other PRs, and the Log says why
+/// #12 isn't followed. The old repository's tags aren't listed as the new one's (03-4).
+#[tokio::test]
+async fn a_new_repository_doesnt_take_over_the_old_ones_prs() {
+    use crate::github::{RepoTag, fake::pr};
+    let s = TestServer::start().await;
+    let token = s.token(TokenKind::Project, Some("vinculum")).await;
+    let sess = mcp_session(&s, &token).await;
+    assert!(mcp_tool(&s, &token, &sess, "update_project", json!({"repo": "giosuel/vinculum"})).await.0);
+    s.github.set("giosuel/vinculum", pr(12, "main", "undo"));
+    let tag = RepoTag { name: "v0.1.0".into(), at: 1_795_000_000_000, title: "Vinculum 0.1.0".into() };
+    s.github.tag_list.lock().unwrap().insert("giosuel/vinculum".into(), vec![tag]);
+    crate::poller::poll_once(&s.state).await.unwrap();
+    let cookie = s.owner_cookie().await;
+    assert!(owner_page(&s, &cookie, "/p/vinculum?tab=prs").await.contains("Vinculum 0.1.0"));
+
+    assert!(mcp_tool(&s, &token, &sess, "update_project", json!({"repo": "giosuel/lituus"})).await.0);
+    let html = owner_page(&s, &cookie, "/p/vinculum?tab=prs").await;
+    assert!(!html.contains("v0.1.0") && html.contains("No tags in giosuel/lituus yet."), "{html}");
+    let mut other = pr(12, "main", "redo");
+    other.title = "Redo".into();
+    s.github.set("giosuel/lituus", other);
+    s.github.set("giosuel/lituus", pr(13, "main", "b13"));
+    crate::poller::poll_once(&s.state).await.unwrap();
+    let get = |id: &'static str| s.state.db.call(move |c| crate::records::find_str(c, id, None));
+    let (twelve, thirteen) = (get("vinculum/PR-12").await.unwrap(), get("vinculum/PR-13").await.unwrap());
+    assert_eq!((twelve.title.as_str(), twelve.str("repo")), ("PR 12", "giosuel/vinculum"));
+    assert_eq!(thirteen.str("repo"), "giosuel/lituus", "the round went on");
+    assert!(s.log_summaries().await.iter().any(|l| l.contains("giosuel/lituus#12 isn't followed")));
+}
+
 #[tokio::test]
 async fn one_broken_pr_doesnt_stop_the_poll() {
     use crate::github::fake::pr;

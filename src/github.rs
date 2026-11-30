@@ -102,6 +102,9 @@ pub struct RepoTag {
     pub title: String,
 }
 
+/// How many of a repository's tags AgentFlow reads: [`TAGS_QUERY`]'s `first`.
+pub const TAGS_READ: i64 = 100;
+
 /// The newest tags, by the date of the commit they point at; the dates of annotated tags are
 /// their tagger's.
 const TAGS_QUERY: &str = "query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { \
