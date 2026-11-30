@@ -207,19 +207,52 @@ pub struct TokenInfo {
     pub revoked_at: Option<i64>,
     /// Its last four characters ("" for tokens made before they were kept).
     pub hint: String,
+    /// The person who approved it, by name; None for tokens from before that was kept, and for
+    /// those made on the server itself.
+    pub approved_by: Option<String>,
 }
 
-/// Creates a token and returns `(id, secret)`. The secret is shown once and never stored.
-/// A project token needs its project to exist.
+impl TokenInfo {
+    /// "the machine viber@mothman", "the project vinculum": what stops working with it.
+    pub fn whose(&self) -> String {
+        match (self.kind.as_str(), &self.project) {
+            ("project", Some(slug)) => format!("the project {slug}"),
+            ("device", _) => format!("the machine {}", self.name),
+            ("builder", _) => format!("the builder {}", self.name),
+            (kind, _) => format!("the {kind} token \"{}\"", self.name),
+        }
+    }
+}
+
+/// Creates a token nobody approved in a browser: on the server itself, or in tests. See
+/// [`create_token_by`].
 pub fn create_token(
     conn: &Connection,
     kind: TokenKind,
     name: &str,
     project: Option<&str>,
 ) -> anyhow::Result<(i64, String)> {
+    create_token_by(conn, kind, name, project, None)
+}
+
+/// Creates a token and returns `(id, secret)`. The secret is shown once and never stored.
+/// A project token needs its project to exist. `approved_by` is the person who approved it: the
+/// token goes when they're removed (see `people::remove`).
+pub fn create_token_by(
+    conn: &Connection,
+    kind: TokenKind,
+    name: &str,
+    project: Option<&str>,
+    approved_by: Option<i64>,
+) -> anyhow::Result<(i64, String)> {
     let name = name.trim();
     if name.is_empty() {
         bail!("a token needs a name, e.g. the machine or project it's for");
+    }
+    // A machine and the consultant write under their token's name: one named like a person would
+    // write as that person (the second review).
+    if matches!(kind, TokenKind::Device | TokenKind::Admin) && crate::people::name_owner(conn, name)?.is_some() {
+        bail!("{name:?} is a person's name here; give the token another name");
     }
     let project_id = match (kind, project) {
         (TokenKind::Project, Some(slug)) => Some(
@@ -233,16 +266,28 @@ pub fn create_token(
     };
     let secret = new_secret(kind.prefix());
     conn.execute(
-        "INSERT INTO tokens (kind, name, project_id, hash, created_at, hint) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![kind.as_str(), name, project_id, hash_secret(&secret), now_ms(), &secret[secret.len() - 4..]],
+        "INSERT INTO tokens (kind, name, project_id, hash, created_at, hint, approved_by)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            kind.as_str(),
+            name,
+            project_id,
+            hash_secret(&secret),
+            now_ms(),
+            &secret[secret.len() - 4..],
+            approved_by
+        ],
     )?;
     Ok((conn.last_insert_rowid(), secret))
 }
 
 pub fn list_tokens(conn: &Connection) -> anyhow::Result<Vec<TokenInfo>> {
     let mut stmt = conn.prepare(
-        "SELECT t.id, t.kind, t.name, p.slug, t.created_at, t.last_used_at, t.last_used_from, t.revoked_at, t.hint
-         FROM tokens t LEFT JOIN projects p ON p.id = t.project_id ORDER BY t.id",
+        "SELECT t.id, t.kind, t.name, p.slug, t.created_at, t.last_used_at, t.last_used_from, t.revoked_at, t.hint,
+                CASE WHEN a.id IS NULL THEN NULL
+                     ELSE COALESCE(a.username, CASE WHEN a.admin THEN 'the admin' ELSE 'person ' || a.id END) END
+         FROM tokens t LEFT JOIN projects p ON p.id = t.project_id LEFT JOIN people a ON a.id = t.approved_by
+         ORDER BY t.id",
     )?;
     let rows = stmt.query_map([], |r| {
         Ok(TokenInfo {
@@ -255,6 +300,7 @@ pub fn list_tokens(conn: &Connection) -> anyhow::Result<Vec<TokenInfo>> {
             last_used_from: r.get(6)?,
             revoked_at: r.get(7)?,
             hint: r.get(8)?,
+            approved_by: r.get(9)?,
         })
     })?;
     Ok(rows.collect::<Result<_, _>>()?)
@@ -453,6 +499,17 @@ pub fn session_actor(conn: &Connection, secret: &str, limits: &SessionLimits) ->
         conn.execute("UPDATE web_sessions SET last_seen_at = ?1 WHERE id = ?2", params![now, id])?;
     }
     Ok(Some(Actor::Owner { session_id: id, method, person, admin: admin != 0, ready, name }))
+}
+
+/// Whether a session still stands: not signed out, not expired, its person not removed. For what
+/// outlives the request that checked the cookie (the Log's live stream).
+pub fn session_alive(conn: &Connection, session_id: i64) -> anyhow::Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM web_sessions s JOIN people p ON p.id = s.person_id AND p.removed_at IS NULL
+                        WHERE s.id = ?1 AND s.revoked_at IS NULL AND s.expires_at > ?2)",
+        params![session_id, now_ms()],
+        |r| r.get(0),
+    )?)
 }
 
 pub fn end_session(conn: &Connection, session_id: i64) -> anyhow::Result<()> {

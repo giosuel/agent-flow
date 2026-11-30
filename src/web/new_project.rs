@@ -116,6 +116,7 @@ async fn create(
         model: f.model.trim().into(),
         effort: f.effort.trim().into(),
     };
+    let by = actor.clone();
     let created = state
         .db
         // The project and its setup code together: no project without the code its page shows.
@@ -124,8 +125,8 @@ async fn create(
             if crate::projects::get(c, &p.slug)?.is_some() {
                 anyhow::bail!("a project {} exists already; pick another name", p.slug);
             }
-            let (id, _) = onboard::create_records(c, &p, None, None, false)?;
-            onboard::new_setup_code(c, id)
+            let (id, _) = onboard::create_records(c, &p, None, None, false, &by)?;
+            onboard::new_setup_code(c, id, by.person())
         })
         .await;
     let code = match created {

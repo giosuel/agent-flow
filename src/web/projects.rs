@@ -87,13 +87,13 @@ async fn save_settings(
         merge_method: if f.merge_method.is_empty() { None } else { Some(f.merge_method.clone()) },
         ..Default::default()
     };
-    let s = slug.clone();
+    let (s, who) = (slug.clone(), actor.name());
     let server = f.build_server.trim().to_owned();
     let result = state
         .db
         .call(move |c| {
             let p = projects::require(c, &s)?;
-            let mut changed = projects::update(c, p.id, &patch, "owner")?;
+            let mut changed = projects::update(c, p.id, &patch, &who)?;
             if crate::remote::project_server(c, p.id)?.unwrap_or_default() != server {
                 crate::remote::set_project_server(c, p.id, &server)?;
                 changed.push("build server");
@@ -137,12 +137,12 @@ async fn set_status(
     if !matches!(f.status.as_str(), "active" | "archived") {
         return Err(AppError::BadRequest("status is active or archived".into()));
     }
-    let (s, st) = (slug.clone(), f.status.clone());
+    let (s, st, who) = (slug.clone(), f.status.clone(), actor.name());
     let name = state
         .db
         .call(move |c| {
             let p = projects::require(c, &s)?;
-            projects::update(c, p.id, &projects::ProjectPatch { status: Some(st), ..Default::default() }, "owner")?;
+            projects::update(c, p.id, &projects::ProjectPatch { status: Some(st), ..Default::default() }, &who)?;
             Ok(p.name)
         })
         .await?;
@@ -255,11 +255,12 @@ async fn setup_code(
 ) -> AppResult<Response> {
     actor.require_owner()?;
     let s = slug.clone();
+    let me = actor.person();
     let (p, code) = state
         .db
         .call(move |c| {
             let p = projects::require(c, &s)?;
-            let code = crate::onboard::new_setup_code(c, p.id)?;
+            let code = crate::onboard::new_setup_code(c, p.id, me)?;
             Ok((p, code))
         })
         .await?;
@@ -1097,12 +1098,13 @@ async fn project(
             q.dpage.as_deref(),
         );
         let tz2 = tz_d;
+        let me = actor.person();
         page.dview = Some(
             state
                 .db
                 .call(move |c| {
                     let p = projects::require(c, &slug)?;
-                    super::decisions::view(c, &slug, p.id, &filter, now, &tz2)
+                    super::decisions::view(c, &slug, p.id, &filter, now, &tz2, me)
                 })
                 .await?,
         );
@@ -2283,7 +2285,9 @@ async fn load_record_page(
             .find(|l| l.relation == "answers" && l.outgoing)
             .map(|l| format!(" · answer to {}", l.other.ref_id))
             .unwrap_or_default();
-        format!("{}{answers} · {} · recorded by {}", said.get(..16).unwrap_or(&said), r.str("source"), r.author)
+        // A person who recorded it (an answer on the page) reads as "you" to themselves.
+        let by = if names.is_person(&r.author) { names.who(&r.author) } else { r.author.clone() };
+        format!("{}{answers} · {} · recorded by {by}", said.get(..16).unwrap_or(&said), r.str("source"))
     } else {
         String::new()
     };

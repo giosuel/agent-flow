@@ -68,7 +68,8 @@ pub fn rotates_here(kind: TokenKind, machine: Option<&str>) -> bool {
 
 /// Replaces a project or admin token with a new one, writes it to its file and revokes the old
 /// one. Tokens that live on other machines (see [`rotates_here`]) are replaced from there instead.
-pub fn rotate(conn: &mut Connection, id: i64, dir: &Path) -> anyhow::Result<(i64, PathBuf)> {
+/// The new one counts as approved by `by`, the person who pressed Rotate.
+pub fn rotate(conn: &mut Connection, id: i64, dir: &Path, by: Option<i64>) -> anyhow::Result<(i64, PathBuf)> {
     let tx = conn.transaction()?;
     let row = tx
         .query_row(
@@ -107,7 +108,7 @@ pub fn rotate(conn: &mut Connection, id: i64, dir: &Path) -> anyhow::Result<(i64
             bail!("its file would be the project {stem}'s token file; revoke it and create one with another name");
         }
     }
-    let (new_id, secret) = auth::create_token(&tx, kind, &name, project.as_deref())?;
+    let (new_id, secret) = auth::create_token_by(&tx, kind, &name, project.as_deref(), by)?;
     auth::revoke_token(&tx, id)?;
     // Write the file before committing: if writing fails, the old token stays valid.
     write_token_file(&path, &secret)?;
@@ -127,7 +128,7 @@ mod tests {
         db.call_blocking(|c| {
             c.execute("INSERT INTO projects (slug, name, created_at) VALUES ('vinculum', 'Vinculum', 0)", [])?;
             let (old, old_secret) = auth::create_token(c, TokenKind::Project, "Vinculum agent", Some("vinculum"))?;
-            let (new, path) = rotate(c, old, dir.path())?;
+            let (new, path) = rotate(c, old, dir.path(), None)?;
             assert_ne!(old, new);
             assert_eq!(path, dir.path().join("vinculum.token"));
             let secret = std::fs::read_to_string(&path)?.trim().to_owned();
@@ -137,9 +138,9 @@ mod tests {
             assert_eq!(std::fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
 
             let (dev, _) = auth::create_token(c, TokenKind::Device, "laptop", None)?;
-            assert!(rotate(c, dev, dir.path()).is_err());
+            assert!(rotate(c, dev, dir.path(), None).is_err());
             let (adm, _) = auth::create_token(c, TokenKind::Admin, "Viber Consultant", None)?;
-            assert_eq!(rotate(c, adm, dir.path())?.1, dir.path().join("viber-consultant.token"));
+            assert_eq!(rotate(c, adm, dir.path(), None)?.1, dir.path().join("viber-consultant.token"));
             Ok(())
         })
         .unwrap();
@@ -152,7 +153,7 @@ mod tests {
         db.call_blocking(|c| {
             // A builder keeps its token on its own machine.
             let (b, b_secret) = auth::create_token(c, TokenKind::Builder, "headquarters", None)?;
-            assert!(rotate(c, b, dir.path()).is_err(), "a builder's token");
+            assert!(rotate(c, b, dir.path(), None).is_err(), "a builder's token");
             assert!(auth::token_actor(c, &b_secret, "x")?.is_some(), "the builder's token still works");
             assert!(!dir.path().join("headquarters.token").exists());
             // So does a project set up on another machine.
@@ -161,12 +162,12 @@ mod tests {
                 [],
             )?;
             let (p, p_secret) = auth::create_token(c, TokenKind::Project, "Faraway agent", Some("faraway"))?;
-            assert!(rotate(c, p, dir.path()).is_err(), "a project on another machine");
+            assert!(rotate(c, p, dir.path(), None).is_err(), "a project on another machine");
             assert!(auth::token_actor(c, &p_secret, "x")?.is_some());
             assert!(!dir.path().join("faraway.token").exists());
             // An admin token named like a project would overwrite that project's file.
             let (a, _) = auth::create_token(c, TokenKind::Admin, "Faraway", None)?;
-            assert!(rotate(c, a, dir.path()).is_err(), "an admin token named like a project");
+            assert!(rotate(c, a, dir.path(), None).is_err(), "an admin token named like a project");
             assert!(!dir.path().join("faraway.token").exists());
             Ok(())
         })

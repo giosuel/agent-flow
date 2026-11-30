@@ -62,7 +62,7 @@
     <p class="sub set-lead">Everyone who can sign in to this AgentFlow. Everyone can do the same things; {% if admin %}only you, the admin, can invite someone.{% else %}only the admin, {{ admin_name }}, invites people.{% endif %}</p>
     {% for p in people %}
     <div class="set-row"><div class="row person-row">{% call ui::avatar(p.icon, "") %}{% endcall %}<div class="set-txt"><strong>{{ p.name }}{% if p.admin %} <span class="chip accent">admin</span>{% endif %}{% if p.you %} <span class="chip">you</span>{% endif %}</strong><span class="sub">{% if !p.email.is_empty() %}{{ p.email }} · {% endif %}{{ p.since }} · {{ p.passkeys }}</span></div></div>
-      {% if admin && !p.you %}<div class="row"><form method="post" action="/settings/people/{{ p.id }}/link"><button class="btn sm secondary" type="submit" title="A link that adds a passkey to {{ p.name }}'s account, for 15 minutes">Sign-in link</button></form><form method="post" action="/settings/people/{{ p.id }}/remove"><button class="btn sm danger" type="submit" data-confirm="Remove {{ p.name }}? They're signed out everywhere and can't sign in again; what they did keeps their name.">Remove</button></form></div>{% endif %}</div>
+      {% if admin && !p.you %}<div class="row"><form method="post" action="/settings/people/{{ p.id }}/link"><button class="btn sm secondary" type="submit" title="A link that adds a passkey to {{ p.name }}'s account, for 15 minutes">Sign-in link</button></form><form method="post" action="/settings/people/{{ p.id }}/remove"><button class="btn sm danger" type="submit" data-confirm="Remove {{ p.name }}? They're signed out everywhere and can't sign in again; what they did keeps their name.{% if !p.cuts.is_empty() %} {{ p.cuts }}{% endif %}">Remove</button></form></div>{% endif %}</div>
     {% if let Some(m) = made %}{% if m.what == "person" && m.person == p.id %}<div class="card pad linkbox">{% if !m.qr.is_empty() %}<div class="qr-box">{{ m.qr|safe }}</div>{% endif %}<div class="stack-sm linkbox-txt"><strong>A sign-in link for {{ p.name }}</strong><div class="row copyrow"><label class="vh" for="made-link">The link</label><input class="mono" id="made-link" value="{{ m.url }}" readonly><button type="button" class="ibtn flat" data-copy-from="made-link" title="Copy the link" aria-label="Copy the link">{{ crate::web::icons::icon("copy")|safe }}</button></div><span class="sub">Send it to them; it adds a passkey to their account and works once, until {{ m.until }}.</span><form method="post" action="/settings/links/{{ m.id }}/withdraw"><button class="btn sm secondary" type="submit">Cancel the link</button></form></div></div>{% endif %}{% endif %}
     {% endfor %}
     {% if admin %}
@@ -144,7 +144,7 @@
             <h3 class="label">This client</h3>
             <dl class="kv sl-facts">
               <dt>Machine</dt><dd>{{ c.token.holder }}</dd>
-              <dt>Added</dt><dd>{{ c.token.added }}</dd>
+              <dt>Added</dt><dd>{{ c.token.added }}{% if !c.token.by.is_empty() %} <span class="sub">· approved by {{ c.token.by }}</span>{% endif %}</dd>
               <dt>Last used</dt><dd>{{ c.token.used }}{% if !c.token.from.is_empty() %} <span class="sub">· from {{ c.token.from }}</span>{% endif %}</dd>
               {% if !c.token.hint.is_empty() %}<dt>Token</dt><dd><span class="mono">{{ c.token.hint }}</span> <span class="sub">· <span class="mono">flow status</span> shows a machine's</span></dd>{% endif %}
             </dl>
@@ -184,7 +184,7 @@
     <p class="sub set-lead">Each project's agent has one; Claude Code reads it from its file in <code>~/.config/agentflow/tokens/</code> when it connects.</p>
     {% if agent_tokens.is_empty() %}<div class="set-row"><div class="set-txt"><strong>None yet</strong><span class="sub">Projects get theirs when they're added.</span></div></div>{% endif %}
     {% for t in agent_tokens %}
-    <div class="set-row"><div class="set-txt"><strong>{{ t.holder }}{% if !t.hint.is_empty() %} <span class="mono sub">{{ t.hint }}</span>{% endif %}</strong><span class="sub">{{ t.can }} · added {{ t.added }} · used {{ t.used }}{% if !t.from.is_empty() %} from {{ t.from }}{% endif %}</span></div>
+    <div class="set-row"><div class="set-txt"><strong>{{ t.holder }} <span class="mono sub">{{ t.mark }}</span></strong><span class="sub">{{ t.can }} · added {{ t.added }}{% if !t.by.is_empty() %}, approved by {{ t.by }}{% endif %} · used {{ t.used }}{% if !t.from.is_empty() %} from {{ t.from }}{% endif %}</span></div>
       {% if t.rotate %}<form method="post" action="/settings/tokens/{{ t.id }}/rotate"><button class="btn sm secondary" type="submit" data-danger data-confirm="Rotate {{ t.holder }}'s token? A new one goes to its file and the old one stops working; the agent picks it up when it reconnects.">Rotate</button></form>{% endif %}</div>
     {% endfor %}
   </section>

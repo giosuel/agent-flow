@@ -113,19 +113,69 @@ pub fn webauthn_id(conn: &Connection, id: i64) -> anyhow::Result<Uuid> {
 
 /// Setting AgentFlow up again when the admin lost their passkeys (D-274): the admin's passkeys go,
 /// their browsers are signed out, and whatever someone holding one of those browsers could have
-/// left behind goes too: their unused links (device links, invites) and their devices' push
-/// subscriptions (the security review). Their profile, projects, records and the other people
-/// stay. Returns how many passkeys and browsers went.
+/// left behind goes too: their unused links (device links, invites), their devices' push
+/// subscriptions (the security review) and the tokens they approved (the second review). Their
+/// profile, projects, records and the other people stay. Returns how many passkeys and browsers
+/// went.
 pub fn reset_admin(conn: &Connection, admin_id: i64) -> anyhow::Result<(usize, usize)> {
     let keys = conn.execute("DELETE FROM passkeys WHERE person_id = ?1", [admin_id])?;
     let browsers = cut_off(conn, admin_id)?;
     Ok((keys, browsers))
 }
 
+/// Which of the tokens a person approved go with them. All of them, until the owner answers
+/// Q-46; the other choice there is `&["device", "admin"]`, with project and builder tokens only
+/// listed for the admin to revoke.
+pub const CUT_OFF_KINDS: &[&str] = &["device", "admin", "project", "builder"];
+
+/// The working tokens a person approved that stop when they're removed or set up again: what the
+/// Remove confirmation and `flow server setup` name.
+pub fn tokens_to_cut(conn: &Connection, id: i64) -> anyhow::Result<Vec<crate::auth::TokenInfo>> {
+    let ids: Vec<i64> = conn
+        .prepare("SELECT id FROM tokens WHERE approved_by = ?1 AND revoked_at IS NULL")?
+        .query_map([id], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    let all = crate::auth::list_tokens(conn)?;
+    Ok(all.into_iter().filter(|t| ids.contains(&t.id) && CUT_OFF_KINDS.contains(&t.kind.as_str())).collect())
+}
+
+/// [`tokens_to_cut`] as a sentence for a confirmation ("" when there are none).
+pub fn cut_line(tokens: &[crate::auth::TokenInfo]) -> String {
+    if tokens.is_empty() {
+        return String::new();
+    }
+    let names: Vec<String> = tokens.iter().map(|t| t.whose()).collect();
+    format!("What they approved stops working and has to be connected again: {}.", names.join(", "))
+}
+
 /// Signs a person out everywhere and voids what could bring them back without a passkey: their
-/// sessions, their unused links (for them or made by them) and their push subscriptions.
+/// sessions, their unused links (for them or made by them), their push subscriptions, and what
+/// they approved (the second review): the tokens, the requests still waiting from the machines
+/// they connected, results not fetched yet, and their unused setup codes.
 fn cut_off(conn: &Connection, id: i64) -> anyhow::Result<usize> {
     let now = now_ms();
+    let tokens = tokens_to_cut(conn, id)?;
+    for t in &tokens {
+        // Through revoke_token: a builder's open connection ends with its token.
+        crate::auth::revoke_token(conn, t.id)?;
+    }
+    let why = "the person who approved it was removed or set up again";
+    for t in tokens.iter().filter(|t| t.kind == "device") {
+        conn.execute(
+            "UPDATE approvals SET state = 'denied', error = ?1, decided_at = ?2
+             WHERE state = 'pending' AND requested_by = ?3",
+            params![why, now, t.name],
+        )?;
+    }
+    conn.execute(
+        "UPDATE approvals SET state = 'failed', error = ?1, result = NULL WHERE decided_by = ?2 AND result IS NOT NULL",
+        params![why, id],
+    )?;
+    conn.execute(
+        "UPDATE setup_codes SET used_at = ?1, used_by = 'nobody: its maker was removed'
+         WHERE made_by = ?2 AND used_at IS NULL",
+        params![now, id],
+    )?;
     let browsers = conn.execute(
         "UPDATE web_sessions SET revoked_at = ?1 WHERE person_id = ?2 AND revoked_at IS NULL",
         params![now, id],
@@ -163,25 +213,48 @@ pub fn counts(conn: &Connection, id: i64) -> anyhow::Result<(i64, i64)> {
     Ok((keys, browsers))
 }
 
+/// Whose name this is or was: every username a person ever had stays theirs, renamed or removed
+/// (the second review), since authors are kept as text.
+pub fn name_owner(conn: &Connection, name: &str) -> anyhow::Result<Option<i64>> {
+    Ok(conn
+        .query_row(
+            "SELECT person_id FROM people_names WHERE name = ?1
+             UNION SELECT id FROM people WHERE username = ?1 COLLATE NOCASE LIMIT 1",
+            [name.trim()],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
 /// How authors read for the person looking (D-269, D-272): "you" for themselves, a person's
-/// username otherwise; "owner", written before there were people, is the admin.
+/// username otherwise; "owner", written before there were people, is the admin. A name someone
+/// had before they renamed themselves or were removed is still theirs.
 pub struct Names {
-    me: Option<String>,
+    me: Option<i64>,
     admin: String,
-    icons: std::collections::HashMap<String, String>,
+    /// Every name a person has or had: whose it is, and their icon.
+    people: std::collections::HashMap<String, (i64, String)>,
 }
 
 impl Names {
     pub fn load(conn: &Connection, me: Option<i64>) -> anyhow::Result<Names> {
         let everyone = list(conn)?;
         let admin = everyone.iter().find(|p| p.admin).map(|p| p.name()).unwrap_or_else(|| "the admin".into());
-        let me = me.and_then(|id| everyone.iter().find(|p| p.id == id)).map(|p| p.name());
-        let mut icons: std::collections::HashMap<String, String> =
-            everyone.iter().map(|p| (p.name(), p.icon.clone())).collect();
-        if let Some(i) = icons.get(&admin).cloned() {
-            icons.insert("owner".into(), i);
+        let mut people: std::collections::HashMap<String, (i64, String)> = conn
+            .prepare(
+                "SELECT n.name, p.id, p.icon FROM people_names n JOIN people p ON p.id = n.person_id
+                 UNION SELECT username, id, icon FROM people WHERE username IS NOT NULL",
+            )?
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, (r.get(1)?, r.get(2)?))))?
+            .collect::<Result<_, _>>()?;
+        // The stand-ins of people who haven't picked a name yet.
+        for p in everyone {
+            people.entry(p.name()).or_insert((p.id, p.icon));
         }
-        Ok(Names { me, admin, icons })
+        if let Some(a) = people.get(&admin).cloned() {
+            people.insert("owner".into(), a);
+        }
+        Ok(Names { me, admin, people })
     }
 
     /// The person an author names: "owner" is the admin.
@@ -191,18 +264,21 @@ impl Names {
 
     /// Whether the author is a person (not an agent or AgentFlow).
     pub fn is_person(&self, author: &str) -> bool {
-        self.icons.contains_key(author) || author == "owner"
+        self.people.contains_key(author) || author == "owner"
     }
 
     /// "you" for the person looking, their name for anyone else.
     pub fn who(&self, author: &str) -> String {
         let p = self.person(author);
-        if self.me.as_deref() == Some(p) { "you".into() } else { p.to_owned() }
+        match self.people.get(p) {
+            Some((id, _)) if self.me == Some(*id) => "you".into(),
+            _ => p.to_owned(),
+        }
     }
 
     /// A person's icon ("" for anyone else).
     pub fn icon(&self, author: &str) -> String {
-        self.icons.get(author).cloned().unwrap_or_default()
+        self.people.get(author).map(|(_, icon)| icon.clone()).unwrap_or_default()
     }
 }
 
@@ -280,10 +356,28 @@ pub fn set_profile(conn: &Connection, id: i64, username: &str, email: &str, icon
     if by_username(conn, &username)?.is_some_and(|p| p.id != id) {
         bail!("someone here is already called {username:?}");
     }
-    conn.execute(
+    // A name someone had before (they renamed themselves, or were removed) is on what they did:
+    // only they take it again.
+    if name_owner(conn, &username)?.is_some_and(|p| p != id) {
+        bail!("{username:?} was someone's name here before; pick another");
+    }
+    // A machine and the consultant write under their token's name.
+    let token: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM tokens WHERE kind IN ('device', 'admin') AND revoked_at IS NULL
+                        AND name = ?1 COLLATE NOCASE)",
+        [&username],
+        |r| r.get(0),
+    )?;
+    if token {
+        bail!("{username:?} is a token's name; pick another");
+    }
+    let n = conn.execute(
         "UPDATE people SET username = ?1, email = ?2, icon = ?3 WHERE id = ?4 AND removed_at IS NULL",
         params![username, email, icon, id],
     )?;
+    if n == 1 {
+        conn.execute("INSERT OR IGNORE INTO people_names (name, person_id) VALUES (?1, ?2)", params![username, id])?;
+    }
     Ok(())
 }
 
@@ -319,6 +413,32 @@ mod tests {
             c.execute("INSERT INTO projects (slug, name, created_at) VALUES ('lituus', 'Lituus', 0)", [])?;
             assert!(set_profile(c, m, "lituus", "m@x.org", "fox").is_err(), "a project's name");
             set_profile(c, m, "mira", "m@x.org", "fox")?;
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// Setting the admin up again cuts off what they approved, like removing someone does (the
+    /// second review); tokens nobody approved in a browser stay.
+    #[test]
+    fn the_admin_set_up_again_loses_the_tokens_they_approved() {
+        use crate::auth::{TokenKind, create_token, create_token_by, token_actor};
+        let db = Db::open_memory();
+        db.call_blocking(|c| {
+            let a = create(c, true, None, Uuid::new_v4())?;
+            c.execute("INSERT INTO projects (slug, name, created_at) VALUES ('lituus', 'Lituus', 0)", [])?;
+            let (_, machine) = create_token_by(c, TokenKind::Device, "viber@mothman", None, Some(a))?;
+            let (_, agent) = create_token_by(c, TokenKind::Project, "Lituus", Some("lituus"), Some(a))?;
+            let (_, old) = create_token(c, TokenKind::Device, "viber@old", None)?;
+            let cut: Vec<String> = tokens_to_cut(c, a)?.iter().map(|t| t.whose()).collect();
+            assert_eq!(cut, vec!["the machine viber@mothman", "the project lituus"]);
+            // A request waiting from the machine they connected is void too.
+            let (_, poll) = crate::approvals::create(c, "backup", &serde_json::json!({}), "m", "viber@mothman", None)?;
+            reset_admin(c, a)?;
+            assert!(token_actor(c, &machine, "x")?.is_none() && token_actor(c, &agent, "x")?.is_none());
+            assert!(token_actor(c, &old, "x")?.is_some(), "from before approvers were kept");
+            assert_eq!(crate::approvals::poll(c, &poll)?.unwrap()["state"], "denied");
+            assert!(tokens_to_cut(c, a)?.is_empty());
             Ok(())
         })
         .unwrap();

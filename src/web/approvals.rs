@@ -201,7 +201,8 @@ async fn decide(
         _ => return Err(AppError::BadRequest("approve or deny".into())),
     };
     let c2 = code.clone();
-    let a = match state.db.call(move |c| approvals::decide(c, &c2, approve)).await {
+    let me = actor.person();
+    let a = match state.db.call(move |c| approvals::decide(c, &c2, approve, me)).await {
         Ok(a) => a,
         Err(e) => return Err(AppError::BadRequest(format!("{e:#}"))),
     };
@@ -209,7 +210,7 @@ async fn decide(
     let outcome = if !approve {
         (true, "Denied. Nothing was done.".to_owned())
     } else {
-        let done = carry_out(&state, &a).await;
+        let done = carry_out(&state, &a, &actor).await;
         let line = match &done {
             Ok(_) => "Approved and done. The terminal that asked has it now.".to_owned(),
             Err(e) => format!("Approved, but it failed: {e:#}"),
@@ -246,8 +247,8 @@ async fn decide(
     })
 }
 
-/// Does what the owner approved. Importing PRs asks GitHub first, outside the database.
-async fn carry_out(state: &AppState, a: &Approval) -> anyhow::Result<Value> {
+/// Does what `by` approved, in their name. Importing PRs asks GitHub first, outside the database.
+async fn carry_out(state: &AppState, a: &Approval, by: &Actor) -> anyhow::Result<Value> {
     if a.action == "import_prs" {
         let s = |k: &str| a.args.get(k).and_then(Value::as_str).unwrap_or("").to_owned();
         let n = |k: &str| a.args.get(k).and_then(Value::as_i64).unwrap_or(0);
@@ -257,12 +258,13 @@ async fn carry_out(state: &AppState, a: &Approval) -> anyhow::Result<Value> {
         let r2 = repo.clone();
         let all = tokio::task::spawn_blocking(move || crate::github::all_prs_blocking(&r2, 1000)).await??;
         let wanted: Vec<_> = all.into_iter().filter(|i| (from..=to).contains(&i.number)).collect();
-        let (added, linked) = state.db.call(move |c| crate::prs::import(c, &p, &repo, &wanted, "owner")).await?;
+        let who = by.name();
+        let (added, linked) = state.db.call(move |c| crate::prs::import(c, &p, &repo, &wanted, &who)).await?;
         return Ok(json!({"imported": added, "linked": linked}));
     }
     let data = state.config.data_dir();
-    let a = a.clone();
-    state.db.call(move |c| approvals::execute(c, &a, &data)).await
+    let (a, by) = (a.clone(), by.clone());
+    state.db.call(move |c| approvals::execute(c, &a, &data, &by)).await
 }
 
 #[derive(Deserialize)]
@@ -338,7 +340,8 @@ async fn status(Extension(actor): Extension<Actor>) -> Response {
         Actor::Device { name, .. } => json!({"kind": "device", "name": name}),
         Actor::Project { slug, .. } => json!({"kind": "project", "name": slug}),
         Actor::Admin { name, .. } => json!({"kind": "consultant", "name": name}),
-        _ => json!({"kind": "owner", "name": "owner"}),
+        // A person in a browser: their own name (it said "owner" for everyone).
+        _ => json!({"kind": "owner", "name": actor.name()}),
     };
     Json(json!({"version": env!("APP_VERSION"), "who": who})).into_response()
 }

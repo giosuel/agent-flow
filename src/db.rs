@@ -46,6 +46,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/033_job_names.sql"),
     include_str!("../migrations/034_people.sql"),
     include_str!("../migrations/035_repo_tags.sql"),
+    include_str!("../migrations/036_people.sql"),
 ];
 
 const POOL_SIZE: usize = 6;

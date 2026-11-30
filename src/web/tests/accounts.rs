@@ -373,3 +373,295 @@ async fn the_review_of_people_holds() {
         .unwrap();
     assert_eq!(res.headers()["location"], "/");
 }
+
+/// The admin with a profile, and mira, a second person. Returns (admin, mira).
+pub(super) async fn two_people(s: &TestServer) -> (i64, i64) {
+    let admin = s.admin().await;
+    let mira =
+        s.db.call(move |c| {
+            let m = crate::people::create(c, false, Some(admin), webauthn_rs::prelude::Uuid::new_v4())?;
+            crate::people::set_profile(c, m, "mira", "m@x.org", "frog")?;
+            Ok(m)
+        })
+        .await
+        .unwrap();
+    (admin, mira)
+}
+
+/// The tokens a person approved stop working when the admin removes that person (the second
+/// review), and the Remove confirmation names them first.
+#[tokio::test]
+async fn a_removed_persons_tokens_stop_working() {
+    let s = TestServer::start().await;
+    let (admin, mira) = two_people(&s).await;
+    let mira_cookie = s.cookie_for(mira).await;
+    let admin_cookie = s.cookie_for(admin).await;
+    // Asks (with a token or without), mira approves in her browser, and flow fetches the token.
+    let approved = |body: Value, bearer: Option<String>| {
+        let (s, cookie) = (&s, mira_cookie.clone());
+        async move {
+            let mut req = s.http.post(s.url("/api/approvals")).json(&body);
+            if let Some(b) = &bearer {
+                req = req.bearer_auth(b);
+            }
+            let asked: Value = req.send().await.unwrap().json().await.unwrap();
+            let code = asked["code"].as_str().unwrap_or_else(|| panic!("{asked}")).to_owned();
+            let res = s
+                .http
+                .post(s.url(&format!("/approve/{code}")))
+                .header(COOKIE, &cookie)
+                .header(ORIGIN, &s.base)
+                .form(&[("decision", "approve")])
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK, "mira, not the admin, approves");
+            let polled: Value = s
+                .http
+                .post(s.url("/api/approvals/poll"))
+                .json(&json!({"poll": asked["poll"]}))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            polled["result"]["token"].as_str().unwrap_or_else(|| panic!("{polled}")).to_owned()
+        }
+    };
+    let device = approved(json!({"action": "connect", "machine": "mira@laptop"}), None).await;
+    let consultant = approved(
+        json!({"action": "token_create", "machine": "mira@laptop", "args": {"kind": "admin", "name": "helper"}}),
+        Some(device.clone()),
+    )
+    .await;
+    let status = |token: String| {
+        let s = &s;
+        async move { s.http.get(s.url("/api/status")).bearer_auth(token).send().await.unwrap().status() }
+    };
+    assert_eq!(status(device.clone()).await, StatusCode::OK);
+    assert_eq!(status(consultant.clone()).await, StatusCode::OK);
+    // A token nobody approved in a browser (from before approvers were kept) stays.
+    let old = s.token(TokenKind::Device, None).await;
+    // A setup code mira made and nobody used yet goes with her.
+    s.token(TokenKind::Project, Some("vinculum")).await;
+    let code =
+        s.db.call(move |c| {
+            let p = crate::projects::require(c, "vinculum")?;
+            crate::onboard::new_setup_code(c, p.id, Some(mira))
+        })
+        .await
+        .unwrap();
+    let people = owner_page(&s, &admin_cookie, "/settings?s=people").await;
+    let cut = "What they approved stops working and has to be connected again: the machine mira@laptop, the admin \
+               token &#34;helper&#34;.";
+    assert!(people.contains(cut), "{people}");
+    let tokens = owner_page(&s, &admin_cookie, "/settings?s=agents").await;
+    assert!(tokens.contains("approved by mira"), "{tokens}");
+
+    let res = s
+        .http
+        .post(s.url(&format!("/settings/people/{mira}/remove")))
+        .header(COOKIE, &admin_cookie)
+        .header(ORIGIN, &s.base)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::SEE_OTHER);
+    assert_eq!(status(device).await, StatusCode::UNAUTHORIZED, "the machine mira connected is cut off with her");
+    assert_eq!(status(consultant).await, StatusCode::UNAUTHORIZED, "and the admin token she approved");
+    assert_eq!(status(old).await, StatusCode::OK, "a token without an approver stays");
+    let redeemed = s.db.call(move |c| crate::onboard::redeem_setup_code(c, &code, "x@y").map(|_| ())).await;
+    assert!(redeemed.is_err(), "her unused setup code is void");
+}
+
+/// What a person does on the pages is recorded with their name, not as "owner" (the second
+/// review).
+#[tokio::test]
+async fn what_a_person_does_carries_their_name() {
+    let s = TestServer::start().await;
+    let (_, mira) = two_people(&s).await;
+    let cookie = s.cookie_for(mira).await;
+    s.token(TokenKind::Project, Some("vinculum")).await;
+    let post = |path: String, form: Vec<(&'static str, String)>| {
+        let (s, cookie) = (&s, cookie.clone());
+        async move {
+            let res =
+                s.http.post(s.url(&path)).header(COOKIE, &cookie).header(ORIGIN, &s.base).form(&form).send().await;
+            let res = res.unwrap();
+            assert_eq!(res.status(), StatusCode::SEE_OTHER, "{path}");
+        }
+    };
+
+    // The handbook.
+    let text = "# MACHINE\n\nThe server.\n\n## Ports\n\nUse 10.0.8.1 or 127.0.0.1.\n";
+    post("/handbook".into(), vec![("f", "MACHINE.md".into()), ("base_rev", "1".into()), ("text", text.into())]).await;
+    let author: String =
+        s.db.call(|c| Ok(c.query_row("SELECT author FROM handbook_revs ORDER BY id DESC LIMIT 1", [], |r| r.get(0))?))
+            .await
+            .unwrap();
+    assert_eq!(author, "mira", "the handbook's revision");
+
+    // Archiving a project.
+    post("/p/vinculum/status".into(), vec![("status", "archived".into())]).await;
+    let actor: String =
+        s.db.call(|c| Ok(c.query_row("SELECT actor FROM events ORDER BY seq DESC LIMIT 1", [], |r| r.get(0))?))
+            .await
+            .unwrap();
+    assert_eq!(actor, "mira", "the project's event");
+
+    // Cancelling a job from its page (02-6).
+    let job =
+        s.db.call(|c| {
+            let b = crate::config::BuildServer { name: "hq-v-people".into(), ..Default::default() };
+            crate::remote::add_daemon(c, &b)?;
+            let p = crate::projects::require(c, "vinculum")?;
+            crate::remote::create(
+                c,
+                &crate::remote::NewJob {
+                    name: "Tests".into(),
+                    server: "hq-v-people".into(),
+                    project_id: p.id,
+                    actor: "vinculum".into(),
+                    command: vec!["true".into()],
+                    ..Default::default()
+                },
+            )
+        })
+        .await
+        .unwrap();
+    crate::remote::reload(&s.state).await;
+    post(format!("/machines/jobs/{job}/cancel"), vec![]).await;
+    let reason = s.db.call(move |c| Ok(crate::remote::get(c, job)?.unwrap().reason)).await.unwrap();
+    assert_eq!(reason, "cancelled by mira", "the job's reason");
+}
+
+/// A pressed button's news is by whoever pressed it.
+#[tokio::test]
+async fn a_button_press_names_who_pressed() {
+    let s = TestServer::start().await;
+    let (_, mira) = two_people(&s).await;
+    let cookie = s.cookie_for(mira).await;
+    let token = s.token(TokenKind::Project, Some("vinculum")).await;
+    let sess = mcp_session(&s, &token).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (ok, r) =
+        mcp_tool(&s, &token, &sess, "add_release", json!({"tag": "v0.1.0", "title": "First", "tag_button": false}))
+            .await;
+    assert!(ok, "{r}");
+    let button = json!({"record": "R-1", "label": "Say hi", "kind": "other", "command": "true", "workdir": dir.path().display().to_string()});
+    let (ok, b) = mcp_tool(&s, &token, &sess, "add_button", button).await;
+    assert!(ok, "{b}");
+    let (aid, hash): (i64, String) =
+        s.db.call(|c| {
+            let id: i64 = c.query_row("SELECT id FROM actions ORDER BY id DESC LIMIT 1", [], |r| r.get(0))?;
+            Ok((id, crate::actions::get(c, id)?.unwrap().hash()))
+        })
+        .await
+        .unwrap();
+    let res = s
+        .http
+        .post(s.url(&format!("/actions/{aid}/run")))
+        .header(COOKIE, &cookie)
+        .header(ORIGIN, &s.base)
+        .form(&[("hash", hash.as_str())])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::SEE_OTHER);
+    let (summary, actor): (String, String) =
+        s.db.call(|c| {
+            Ok(c.query_row(
+                "SELECT summary, actor FROM events WHERE kind LIKE 'action.%' AND kind != 'action.added' ORDER BY seq DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(actor, "mira", "{summary}");
+}
+
+/// A username that was someone's stays theirs (the second review): what they did carries it.
+#[tokio::test]
+async fn a_used_username_isnt_given_to_someone_else() {
+    let s = TestServer::start().await;
+    let (admin, mira) = two_people(&s).await;
+    s.db.call(move |c| {
+        use crate::people::{create, remove, set_profile};
+        // mira renames herself: what she wrote before still says "mira".
+        set_profile(c, mira, "mira-k", "m@x.org", "frog")?;
+        let x = create(c, false, Some(admin), webauthn_rs::prelude::Uuid::new_v4())?;
+        assert!(set_profile(c, x, "mira", "x@x.org", "fox").is_err(), "her old name went to someone else");
+        assert!(crate::projects::create(c, "mira", "Mira", "t").is_err(), "or to a project's agent");
+        // She may take her own old name back.
+        assert!(set_profile(c, mira, "mira", "m@x.org", "frog").is_ok(), "her own old name");
+        // Removed, her name isn't free either, and the refusal is in plain words.
+        remove(c, mira)?;
+        let e = set_profile(c, x, "mira", "x@x.org", "fox").expect_err("a removed person's name");
+        assert!(format!("{e:#}").contains("was someone's name here before"), "{e:#}");
+        assert!(crate::projects::create(c, "mira", "Mira", "t").is_err(), "a project named like her");
+        // Old names still read as hers.
+        let names = crate::people::Names::load(c, Some(admin))?;
+        assert!(names.is_person("mira") && names.is_person("mira-k"));
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+/// A token can't be named like a person: its writes would read as theirs (the second review).
+/// And nobody takes the name of a machine's or the consultant's token.
+#[tokio::test]
+async fn a_token_cant_take_a_persons_name() {
+    let s = TestServer::start().await;
+    let admin = s.admin().await;
+    s.db.call(move |c| {
+        use crate::approvals::create;
+        let asked = create(c, "token_create", &json!({"kind": "admin", "name": "Giosuel"}), "viber@pc", "pc", None);
+        assert!(asked.is_err(), "an admin token named like the admin was accepted for approval");
+        assert!(create(c, "connect", &json!({}), "giosuel", "", None).is_err(), "a machine named like them");
+        assert!(auth::create_token(c, TokenKind::Admin, "GIOSUEL", None).is_err());
+        assert!(auth::create_token(c, TokenKind::Device, "giosuel", None).is_err());
+        // The other way round.
+        auth::create_token(c, TokenKind::Admin, "helper", None)?;
+        let x = crate::people::create(c, false, Some(admin), webauthn_rs::prelude::Uuid::new_v4())?;
+        let e = crate::people::set_profile(c, x, "Helper", "x@x.org", "fox").expect_err("a token's name");
+        assert!(format!("{e:#}").contains("is a token's name"), "{e:#}");
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+/// A link made on the server for someone (`flow server setup` again, `add-device`) can't be
+/// withdrawn from their browsers (the second review): it's for when one is in other hands.
+#[tokio::test]
+async fn links_made_on_the_server_arent_withdrawn_in_the_browser() {
+    let s = TestServer::start().await;
+    let (admin, mira) = two_people(&s).await;
+    let rows =
+        s.db.call(move |c| {
+            use auth::{LINK_MINUTES, create_login_link, purpose};
+            create_login_link(c, purpose::SETUP, Some(admin), None, LINK_MINUTES)?;
+            let setup = c.last_insert_rowid();
+            create_login_link(c, purpose::DEVICE, Some(admin), None, LINK_MINUTES)?;
+            let device = c.last_insert_rowid();
+            // One the admin made for mira in Settings: hers to withdraw.
+            create_login_link(c, purpose::DEVICE, Some(mira), Some(admin), LINK_MINUTES)?;
+            Ok((setup, device, c.last_insert_rowid()))
+        })
+        .await
+        .unwrap();
+    let withdraw = |id: i64, cookie: String| {
+        let s = &s;
+        async move {
+            let res = s.http.post(s.url(&format!("/settings/links/{id}/withdraw"))).header(COOKIE, &cookie);
+            res.header(ORIGIN, &s.base).send().await.unwrap().status()
+        }
+    };
+    let admin_cookie = s.cookie_for(admin).await;
+    assert_eq!(withdraw(rows.0, admin_cookie.clone()).await, StatusCode::NOT_FOUND, "the setup-again link");
+    assert_eq!(withdraw(rows.1, admin_cookie).await, StatusCode::NOT_FOUND, "the server's device link");
+    assert_eq!(withdraw(rows.2, s.cookie_for(mira).await).await, StatusCode::SEE_OTHER, "the admin's link for her");
+}
