@@ -541,3 +541,75 @@ async fn drafts_for_other_repositories_go_out_only_when_the_owner_sends_them() {
     assert!(news.to_string().contains("not yet"), "{news}");
     assert_eq!(s.poster.posted.lock().unwrap().len(), 2);
 }
+
+/// The owner presses Send on the phone and the connection drops while GitHub is still answering:
+/// the send finishes anyway and is recorded, like a button press (A-8, T-172). Before, the
+/// request's future was dropped with the connection, and the draft said "being sent" for good.
+/// A second press meanwhile posts nothing (NEW-1).
+#[tokio::test]
+async fn a_send_finishes_when_the_browser_goes_away() {
+    let s = TestServer::start().await;
+    let agent = s.token(TokenKind::Project, Some("imaginarium")).await;
+    let cookie = s.owner_cookie().await;
+    let ts = mcp_session(&s, &agent).await;
+    let (ok, r) = mcp_tool(
+        &s,
+        &agent,
+        &ts,
+        "draft_contribution",
+        json!({"type": "issue", "repo": "loro-dev/loro", "title": "Slow redo", "body": "Redo gets slower."}),
+    )
+    .await;
+    assert!(ok, "{r}");
+    let page =
+        s.http.get(s.url("/p/imaginarium/C-1")).header(COOKIE, &cookie).send().await.unwrap().text().await.unwrap();
+    let fp = page.split("name=\"fp\" value=\"").nth(1).unwrap().split('"').next().unwrap().to_owned();
+    let form = [("title", "Slow redo"), ("body", "Redo gets slower."), ("fp", fp.as_str())];
+
+    // GitHub is slow to answer; the phone gives up first and closes the connection.
+    let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    *s.poster.gate.lock().unwrap() = Some(gate.clone());
+    let phone = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
+    let press =
+        phone.post(s.url("/p/imaginarium/C-1/send")).header(COOKIE, &cookie).header(ORIGIN, &s.base).form(&form).send();
+    assert!(tokio::time::timeout(std::time::Duration::from_millis(500), press).await.is_err(), "still sending");
+    drop(phone);
+    assert_eq!(s.poster.posted.lock().unwrap().len(), 1, "the issue was handed to GitHub");
+
+    // Another tab presses Send meanwhile: nothing more is posted, and the page says why.
+    let res = s
+        .http
+        .post(s.url("/p/imaginarium/C-1/send"))
+        .header(COOKIE, &cookie)
+        .header(ORIGIN, &s.base)
+        .form(&form)
+        .send();
+    let res = res.await.unwrap();
+    assert_eq!(res.headers()[LOCATION].to_str().unwrap(), "/p/imaginarium/C-1?draft=sending");
+    assert_eq!(s.poster.posted.lock().unwrap().len(), 1);
+    let page = s
+        .http
+        .get(s.url("/p/imaginarium/C-1?draft=sending"))
+        .header(COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(page.contains("being sent already: a press a moment ago did it"), "{page}");
+
+    // GitHub answers: the issue is open there, and the draft and the Log say so.
+    gate.add_permits(1);
+    let state =
+        || async { s.db.call(|c| Ok(crate::records::find_str(c, "imaginarium/C-1", None)?.state)).await.unwrap() };
+    let logged = || async { s.log_summaries().await.iter().any(|l| l.starts_with("sent C-1: https://github.com/")) };
+    for _ in 0..100 {
+        if state().await == "sent" && logged().await {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(state().await, "sent", "the issue is on GitHub, but the draft still says it's being sent");
+    assert!(logged().await, "{:?}", s.log_summaries().await);
+}

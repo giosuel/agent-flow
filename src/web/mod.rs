@@ -332,6 +332,12 @@ pub async fn serve(state: AppState) -> anyhow::Result<()> {
     if recovered > 0 {
         tracing::warn!("{recovered} button(s) were running when AgentFlow stopped; marked failed");
     }
+    // Drafts that were being sent: back with the owner, who looks on GitHub first (T-172).
+    match state.db.call(crate::outgoing::recover_interrupted).await {
+        Ok(0) => {}
+        Ok(n) => tracing::warn!("{n} draft(s) were being sent when AgentFlow stopped; back with the owner"),
+        Err(e) => tracing::warn!("drafts being sent when AgentFlow stopped: {e:#}"),
+    }
     let data = state.config.data_dir();
     let swept = [crate::builds::dir(&data), crate::notes::dir(&data), crate::screenshots::dir(&data)]
         .iter()
