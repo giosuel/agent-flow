@@ -316,12 +316,7 @@ async fn save(
                 w => w,
             };
             match handbook::save(c, &form.f, &cur.version(), &text, "owner", &what) {
-                Ok(rev) => {
-                    if let Err(e) = handbook::mirror(c, &data) {
-                        tracing::warn!("writing out the handbook: {e:#}");
-                    }
-                    Ok(Saved::Done(rev, what, taken.join(", ")))
-                }
+                Ok(rev) => Ok(Saved::Done(rev, what, taken.join(", "))),
                 Err(handbook::SaveError::Unchanged) => Ok(Saved::Same),
                 Err(e) => Err(anyhow::Error::from(e)),
             }
@@ -329,6 +324,11 @@ async fn save(
         .await;
     match res {
         Ok(Saved::Done(rev, what, taken)) => {
+            // The files on disk follow the committed text, written after the commit: never ahead of
+            // the database, and not while every other writer waits on the write lock.
+            if let Err(e) = state.db.call(move |c| handbook::mirror(c, &data)).await {
+                tracing::warn!("writing out the handbook: {e:#}");
+            }
             let e = Entry::new(&actor, Via::Page, Action::Write, format!("handbook: edited {f}, {what} (rev {rev})"))
                 .ip(Some(ip.0));
             activity::write(&state.db, e).await;
