@@ -9,10 +9,9 @@ on:
     branches: [main]
   workflow_dispatch:
 
+# Only the deploy job may publish: the build runs npm packages' code (npm ci, astro build).
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 concurrency:
   group: pages
@@ -21,11 +20,15 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pages: read # configure-pages reads the site's address
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: 22
+          # The version Astro needs at least (its engines), the same in CI.
+          node-version-file: site/.nvmrc
           cache: npm
           cache-dependency-path: site/package-lock.json
       - id: pages
@@ -44,6 +47,9 @@ jobs:
   deploy:
     needs: build
     runs-on: ubuntu-24.04
+    permissions:
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}

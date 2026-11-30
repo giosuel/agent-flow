@@ -56,6 +56,8 @@ they need no particular OpenSSL on the machine they run on.
 
 ## This website
 
+It needs Node 22.23.4 or newer (`site/.nvmrc`).
+
 ```sh
 cd site
 npm ci
@@ -64,4 +66,5 @@ npm run build     # into site/dist
 ```
 
 `SITE_URL` and `SITE_BASE` say where it's served (default: `https://giosuel.github.io/agent-flow/`).
-The Pages workflow builds and deploys it on every push to `main`.
+CI builds it for every pull request, since it reads the app's icons and stylesheet; the Pages
+workflow builds and deploys it on every push to `main`.
