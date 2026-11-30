@@ -478,6 +478,12 @@ pub async fn execute(a: &ActionRow) -> RunResult {
 
 /// Stores the result and tells the project's agent.
 pub fn finish(conn: &Connection, a: &ActionRow, r: &RunResult) -> anyhow::Result<()> {
+    // One unit: a pushed tag whose release stayed "waiting" with its milestone open (an error
+    // after the first statement) would offer Push tag again.
+    crate::db::atomic(conn, |conn| finish_in(conn, a, r))
+}
+
+fn finish_in(conn: &Connection, a: &ActionRow, r: &RunResult) -> anyhow::Result<()> {
     conn.execute(
         "UPDATE actions SET state = ?1, finished_at = ?2, exit_code = ?3, output = ?4 WHERE id = ?5",
         params![if r.ok { "done" } else { "failed" }, now_ms(), r.exit_code, r.output, a.id],
@@ -497,7 +503,8 @@ pub fn finish(conn: &Connection, a: &ActionRow, r: &RunResult) -> anyhow::Result
         )
     };
     records::event(conn, Some(record.project_id), Some(record.id), kind, &what, "owner")?;
-    if r.ok && record.kind == Kind::Release && a.kind == ButtonKind::Tag {
+    // Still waiting: the poller may have seen the tag on GitHub and marked it first.
+    if r.ok && record.kind == Kind::Release && a.kind == ButtonKind::Tag && record.state == "waiting" {
         mark_tagged(conn, &record, "owner")?;
     }
     Ok(())
@@ -507,6 +514,10 @@ pub fn finish(conn: &Connection, a: &ActionRow, r: &RunResult) -> anyhow::Result
 /// (Imaginarium's agent, 2026-11-12). Its tag buttons still waiting are withdrawn: pressed, they
 /// would only collide with the tag (the consultant, 2026-11-19, Imaginarium's R-1).
 pub fn mark_tagged(conn: &Connection, record: &Record, by: &str) -> anyhow::Result<()> {
+    crate::db::atomic(conn, |conn| mark_tagged_in(conn, record, by))
+}
+
+fn mark_tagged_in(conn: &Connection, record: &Record, by: &str) -> anyhow::Result<()> {
     records::update(
         conn,
         record,
@@ -582,6 +593,19 @@ mod tests {
             let m = crate::projects::get_milestone(c, m.id)?;
             assert_eq!((m.state.as_str(), m.tag.as_str()), ("closed", "v0.0.5-m4"));
             assert_eq!(records::get(c, rel.id)?.state, "tagged");
+            // The poller saw the tag first and marked the release: a press that finishes after
+            // it records its result and leaves the release alone.
+            let revs = records::revisions(c, rel.id)?.len();
+            finish(c, &row, &RunResult { ok: true, exit_code: Some(0), output: String::new() })?;
+            assert_eq!(records::revisions(c, rel.id)?.len(), revs);
+            // And all of `finish` is one unit: inside a write that fails, nothing of it stays.
+            c.execute("UPDATE actions SET state = 'running' WHERE id = ?1", [id])?;
+            let undone: anyhow::Result<()> = crate::db::atomic(c, |c| {
+                finish(c, &row, &RunResult { ok: false, exit_code: Some(1), output: String::new() })?;
+                anyhow::bail!("the connection went away")
+            });
+            assert!(undone.is_err());
+            assert_eq!(get(c, id)?.unwrap().state, "running");
             Ok(())
         })
         .unwrap();

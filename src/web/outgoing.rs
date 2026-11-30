@@ -188,7 +188,9 @@ async fn changes(
     let (rid, fp) = (r.id, f.fp.clone());
     let done = state
         .db
-        .call(move |c| {
+        // One write: the state check, the owner's edits and the new state. As separate
+        // statements, this racing a Send wrote "draft" over "approved".
+        .write(move |c| {
             let r = records::get(c, rid)?;
             if outgoing::fingerprint(&r) != fp {
                 anyhow::bail!("changed");
@@ -220,7 +222,8 @@ async fn drop_it(
     actor.require_owner()?;
     let r = find(&state, slug, id).await?;
     let rid = r.id;
-    let done = state.db.call(move |c| outgoing::drop_draft(c, &records::get(c, rid)?, &f.note)).await;
+    // One write, as in `changes`.
+    let done = state.db.write(move |c| outgoing::drop_draft(c, &records::get(c, rid)?, &f.note)).await;
     match done {
         Ok(_) => {
             activity::write(&state.db, log(&actor, &ip, &r, format!("dropped the draft {}", r.short_id()))).await;

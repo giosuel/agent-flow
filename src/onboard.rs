@@ -126,14 +126,24 @@ impl Taken {
 /// (created on the page, set up later with `flow project setup`), the folder and machine come
 /// when it's set up.
 pub fn create_records(
-    c: &mut Connection,
+    c: &Connection,
     p: &NewProject,
     folder: Option<&Path>,
     machine: Option<&str>,
     with_token: bool,
 ) -> anyhow::Result<(i64, Option<String>)> {
-    let tx = c.transaction()?;
-    let project = projects::create(&tx, &p.slug, p.name.trim(), "owner")?;
+    // All of it or none; inside a caller's transaction, what the caller adds belongs to it too.
+    crate::db::atomic(c, |tx| create_records_in(tx, p, folder, machine, with_token))
+}
+
+fn create_records_in(
+    tx: &Connection,
+    p: &NewProject,
+    folder: Option<&Path>,
+    machine: Option<&str>,
+    with_token: bool,
+) -> anyhow::Result<(i64, Option<String>)> {
+    let project = projects::create(tx, &p.slug, p.name.trim(), "owner")?;
     let patch = ProjectPatch {
         description: Some(p.description.clone()),
         checkout: folder.map(|f| f.display().to_string()),
@@ -142,7 +152,7 @@ pub fn create_records(
         effort: Some(p.effort.clone()),
         ..Default::default()
     };
-    projects::update(&tx, project.id, &patch, "owner")?;
+    projects::update(tx, project.id, &patch, "owner")?;
     // The stack and platform start the project document (the owner, 2026-11-12).
     let mut doc = String::new();
     if !p.stack.is_empty() {
@@ -152,20 +162,19 @@ pub fn create_records(
         doc.push_str(&format!("## Platform\n\n{}\n\n", p.platform.trim()));
     }
     if !doc.is_empty() {
-        crate::projectdoc::set(&tx, project.id, &doc, "owner", "started with the project")?;
+        crate::projectdoc::set(tx, project.id, &doc, "owner", "started with the project")?;
     }
     projects::add_milestone(
-        &tx,
+        tx,
         project.id,
         &NewMilestone { name: "M0", title: "Getting started", description: "", parent: None, before: None },
         "owner",
     )?;
     let secret = match with_token {
-        true => Some(auth::create_token(&tx, TokenKind::Project, p.name.trim(), Some(&p.slug))?.1),
+        true => Some(auth::create_token(tx, TokenKind::Project, p.name.trim(), Some(&p.slug))?.1),
         // Set up later: the setup code brings the token.
         false => None,
     };
-    tx.commit()?;
     Ok((project.id, secret))
 }
 

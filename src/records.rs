@@ -428,7 +428,19 @@ pub struct Patch {
 
 /// Applies a patch, appends a revision with what changed, and records an event. Returns the
 /// record and whether anything changed.
+///
+/// `record` says which record; the patch is applied to the row as it is now, read again inside
+/// the write. The caller's copy may be older than another writer's change (the poller's list
+/// while it asked GitHub, a draft's plan made before a git import): writing its columns back
+/// undid that change. Only what the patch names is written, and `data` is merged key by key.
 pub fn update(conn: &Connection, record: &Record, author: &str, patch: Patch) -> anyhow::Result<(Record, bool)> {
+    // The read, the update and the revision's number are one unit: two updates of one record at
+    // once took the same `rev`, and the second failed after its change was stored.
+    crate::db::atomic(conn, |conn| update_in(conn, record.id, author, patch))
+}
+
+fn update_in(conn: &Connection, id: i64, author: &str, patch: Patch) -> anyhow::Result<(Record, bool)> {
+    let record = &get(conn, id)?;
     let mut patch = patch;
     patch.title = patch.title.map(|t| crate::activity::redact(&t));
     patch.body = patch.body.map(|b| crate::activity::redact(&b));
@@ -777,6 +789,11 @@ pub fn check_relation(relation: &str) -> anyhow::Result<()> {
 
 /// Links two records (idempotent). A `supersedes` link marks the older decision or ADR replaced.
 pub fn link(conn: &Connection, from: &Record, to: &Record, relation: &str, author: &str) -> anyhow::Result<bool> {
+    // The link, its revision and what it does to the target are stored together or not at all.
+    crate::db::atomic(conn, |conn| link_in(conn, from, to, relation, author))
+}
+
+fn link_in(conn: &Connection, from: &Record, to: &Record, relation: &str, author: &str) -> anyhow::Result<bool> {
     check_relation(relation)?;
     if from.id == to.id {
         bail!("a record can't link to itself");
@@ -1227,6 +1244,77 @@ mod tests {
             let q = create(c, p, "v", question(data))?;
             let (_, d) = answer_and_decide(c, &q, Some(1), "", "owner", None, "owner")?;
             assert!(d.title.chars().count() <= 300 && d.title.contains("…: ooo"), "{}", d.title);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// Two writers read one record, then each changes a field of its own: both changes stay.
+    /// `update` used to write every column back from the caller's copy.
+    #[test]
+    fn update_keeps_what_another_writer_changed_meanwhile() {
+        let db = Db::open_memory();
+        db.call_blocking(|c| {
+            let p = setup(c);
+            let new = NewRecord { kind: Some(Kind::Task), title: "Record a bind".into(), ..Default::default() };
+            let t = create(c, p, "vinculum", new)?;
+            // Both read it: the poller and the agent, say.
+            let (mine, theirs) = (get(c, t.id)?, get(c, t.id)?);
+            let mut data = Map::new();
+            data.insert("pr".into(), 12.into());
+            data.insert("branch".into(), "binds".into());
+            update(c, &mine, "agent", Patch { state: Some("doing".into()), data, ..Default::default() })?;
+            let mut data = Map::new();
+            data.insert("branch".into(), Value::Null);
+            let patch = Patch { title: Some("Record a key bind".into()), data, ..Default::default() };
+            let (now, changed) = update(c, &theirs, "owner", patch)?;
+            assert!(changed);
+            assert_eq!(now.title, "Record a key bind");
+            assert_eq!(now.state, "doing", "the second writer put the old state back");
+            assert_eq!(now.data["pr"], 12, "the second writer put the old data back");
+            assert!(now.data.get("branch").is_none(), "a null still removes a key the caller's copy didn't have");
+            // What the stored row has already isn't a change, whatever the caller's copy says.
+            let (_, changed) =
+                update(c, &theirs, "owner", Patch { state: Some("doing".into()), ..Default::default() })?;
+            assert!(!changed);
+            assert_eq!(revisions(c, t.id)?.len(), 3);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// Updates of one record from several connections at once: each gets a revision number of its
+    /// own. The number was read after the update, outside a transaction, and two took the same.
+    #[test]
+    fn updates_at_once_each_get_their_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("flow.db")).unwrap();
+        let t = db
+            .call_blocking(|c| {
+                let p = setup(c);
+                create(c, p, "v", NewRecord { kind: Some(Kind::Task), title: "t".into(), ..Default::default() })
+            })
+            .unwrap();
+        let threads: Vec<_> = (0..4)
+            .map(|n| {
+                let (db, t) = (db.clone(), t.clone());
+                std::thread::spawn(move || {
+                    for i in 0..15 {
+                        let mut data = Map::new();
+                        data.insert(format!("k{n}"), i.into());
+                        db.call_blocking(|c| update(c, &t, "v", Patch { data, quiet: true, ..Default::default() }))?;
+                    }
+                    anyhow::Ok(())
+                })
+            })
+            .collect();
+        for th in threads {
+            th.join().unwrap().unwrap();
+        }
+        db.call_blocking(|c| {
+            assert_eq!(revisions(c, t.id)?.len(), 61);
+            let now = get(c, t.id)?;
+            assert!((0..4).all(|n| now.data[format!("k{n}")] == 14), "{}", now.data);
             Ok(())
         })
         .unwrap();

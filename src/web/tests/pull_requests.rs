@@ -143,7 +143,17 @@ async fn a_tag_pushed_by_hand_marks_its_release_tagged() {
     crate::poller::check_pushed_tags(&s.state).await.unwrap();
     assert_eq!(call("get_record", json!({"id": id})).await.1["state"], "waiting");
 
+    // On GitHub while its Push tag button runs: that's the button's tag, and the press marks the
+    // release when it finishes. The poller doesn't call it "pushed outside AgentFlow".
     s.github.tags.lock().unwrap().insert(("giosuel/vinculum".into(), "v0.0.10-m4".into()));
+    let set = |state: &'static str| {
+        s.state.db.call(move |c| Ok(c.execute("UPDATE actions SET state = ?1 WHERE id = ?2", (state, button))?))
+    };
+    set("running").await.unwrap();
+    crate::poller::check_pushed_tags(&s.state).await.unwrap();
+    assert_eq!(call("get_record", json!({"id": id})).await.1["state"], "waiting");
+    set("waiting").await.unwrap();
+
     crate::poller::check_pushed_tags(&s.state).await.unwrap();
     let (_, got) = call("get_record", json!({"id": id})).await;
     assert_eq!(got["state"], "tagged", "{got}");
