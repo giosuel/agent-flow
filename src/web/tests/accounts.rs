@@ -449,10 +449,11 @@ async fn a_removed_persons_tokens_stop_working() {
     let old = s.token(TokenKind::Device, None).await;
     // A setup code mira made and nobody used yet goes with her.
     s.token(TokenKind::Project, Some("vinculum")).await;
+    let mira_actor = signed_in(&s, mira).await;
     let code =
         s.db.call(move |c| {
             let p = crate::projects::require(c, "vinculum")?;
-            crate::onboard::new_setup_code(c, p.id, Some(mira))
+            crate::onboard::new_setup_code(c, p.id, &mira_actor)
         })
         .await
         .unwrap();
@@ -477,6 +478,86 @@ async fn a_removed_persons_tokens_stop_working() {
     assert_eq!(status(old).await, StatusCode::OK, "a token without an approver stays");
     let redeemed = s.db.call(move |c| crate::onboard::redeem_setup_code(c, &code, "x@y").map(|_| ())).await;
     assert!(redeemed.is_err(), "her unused setup code is void");
+}
+
+/// A person as a request of theirs carries them: signed in, in a browser of their own.
+async fn signed_in(s: &TestServer, person: i64) -> Actor {
+    let limits = s.state.limits();
+    s.db.call(move |c| {
+        let secret = auth::create_session(c, person, "passkey", &limits, None, None)?;
+        Ok(auth::session_actor(c, &secret, &limits)?.expect("signed in a moment ago"))
+    })
+    .await
+    .unwrap()
+}
+
+/// A request under way while its person is removed, or the admin set up again, makes nothing
+/// (the review of the fix): the cookie was checked before, and the removal has already revoked
+/// what it found, so a token or setup code made after it would stay for good.
+#[tokio::test]
+async fn a_request_that_straddles_the_removal_makes_nothing() {
+    use crate::approvals::{create, decide, execute};
+    let s = TestServer::start().await;
+    let (admin, mira) = two_people(&s).await;
+    s.token(TokenKind::Project, Some("vinculum")).await;
+    let (mira_actor, admin_actor) = (signed_in(&s, mira).await, signed_in(&s, admin).await);
+    let again = signed_in(&s, admin).await;
+    s.db.call(move |c| {
+        let nowhere = std::path::Path::new("/nonexistent");
+        let tokens = |c: &rusqlite::Connection| -> anyhow::Result<i64> {
+            Ok(c.query_row("SELECT count(*) FROM tokens WHERE approved_by IS NOT NULL", [], |r| r.get(0))?)
+        };
+        let codes = |c: &rusqlite::Connection| -> anyhow::Result<i64> {
+            Ok(c.query_row("SELECT count(*) FROM setup_codes WHERE made_by IS NOT NULL", [], |r| r.get(0))?)
+        };
+        let vinculum = crate::projects::require(c, "vinculum")?.id;
+        // Every way a request makes a token: approved by mira, and done after she's gone.
+        let asked = [
+            ("connect", json!({})),
+            ("token_create", json!({"kind": "admin", "name": "helper"})),
+            ("token_create", json!({"kind": "project", "project": "vinculum"})),
+            ("project_create", json!({"name": "Lituus", "slug": "lituus", "folder": "/home/mira/lituus"})),
+            ("builder_create", json!({"name": "hq"})),
+        ];
+        let mut approved = Vec::new();
+        for (action, args) in &asked {
+            let (code, _) = create(c, action, args, "mira@laptop", "", None)?;
+            approved.push(decide(c, &code, true, Some(mira))?);
+        }
+        crate::people::remove(c, mira)?;
+        for a in &approved {
+            let e = execute(c, a, nowhere, &mira_actor).expect_err(&a.action);
+            assert!(format!("{e:#}").contains("nothing was made"), "{}: {e:#}", a.action);
+        }
+        assert_eq!(tokens(c)?, 0, "a token was made for someone removed");
+        assert!(crate::projects::get(c, "lituus")?.is_none(), "the project stayed without its token");
+        assert!(crate::onboard::new_setup_code(c, vinculum, &mira_actor).is_err());
+        assert_eq!(codes(c)?, 0, "a setup code was made for someone removed");
+        assert!(auth::create_token_by(c, TokenKind::Device, "mira@laptop", None, Some(mira)).is_err());
+        let agent: i64 = c.query_row("SELECT id FROM tokens WHERE kind = 'project'", [], |r| r.get(0))?;
+        let e = crate::tokens::rotate(c, agent, nowhere, &mira_actor).expect_err("Rotate");
+        assert!(format!("{e:#}").contains("nothing was made"), "Rotate: {e:#}");
+
+        // The admin set up again isn't removed: the browser that approved is signed out.
+        let (code, _) = create(c, "connect", &json!({}), "gio@lost", "", None)?;
+        let a = decide(c, &code, true, Some(admin))?;
+        crate::people::reset_admin(c, admin)?;
+        assert!(execute(c, &a, nowhere, &admin_actor).is_err(), "made from a browser signed out by the setup");
+        assert!(crate::onboard::new_setup_code(c, vinculum, &again).is_err(), "every browser of theirs");
+        assert_eq!((tokens(c)?, codes(c)?), (0, 0));
+        // Signed in anew, the admin approves as before.
+        let limits = auth::SessionLimits { idle_ms: 60_000, max_ms: 60_000 };
+        let secret = auth::create_session(c, admin, "passkey", &limits, None, None)?;
+        let anew = auth::session_actor(c, &secret, &limits)?.unwrap();
+        let (code, _) = create(c, "connect", &json!({}), "gio@new", "", None)?;
+        let a = decide(c, &code, true, Some(admin))?;
+        assert!(execute(c, &a, nowhere, &anew)?["token"].is_string());
+        crate::onboard::new_setup_code(c, vinculum, &anew)?;
+        assert_eq!((tokens(c)?, codes(c)?), (1, 1));
+        Ok(())
+    })
+    .await
+    .unwrap();
 }
 
 /// What a person does on the pages is recorded with their name, not as "owner" (the second
@@ -632,6 +713,39 @@ async fn a_token_cant_take_a_persons_name() {
         let x = crate::people::create(c, false, Some(admin), webauthn_rs::prelude::Uuid::new_v4())?;
         let e = crate::people::set_profile(c, x, "Helper", "x@x.org", "fox").expect_err("a token's name");
         assert!(format!("{e:#}").contains("is a token's name"), "{e:#}");
+        // A builder writes under its name too, either way round.
+        assert!(auth::create_token(c, TokenKind::Builder, "giosuel", None).is_err(), "a builder named like them");
+        auth::create_token(c, TokenKind::Builder, "hq", None)?;
+        assert!(crate::people::set_profile(c, x, "hq", "x@x.org", "fox").is_err(), "a builder's name");
+        // A revoked token's name stays on what it wrote: it isn't free for a person either.
+        c.execute("UPDATE tokens SET revoked_at = 1", [])?;
+        assert!(crate::people::set_profile(c, x, "helper", "x@x.org", "fox").is_err(), "a revoked token's name");
+        assert!(crate::people::set_profile(c, x, "hq", "x@x.org", "fox").is_err(), "a revoked builder's name");
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+/// Someone whose name is a token's or a project's already (from before names were checked) still
+/// changes their icon and email (the review of the fix): only a change of name is refused.
+#[tokio::test]
+async fn a_name_that_clashes_already_keeps_its_profile() {
+    let s = TestServer::start().await;
+    let (_, mira) = two_people(&s).await;
+    s.db.call(move |c| {
+        use crate::people::{get, set_profile};
+        auth::create_token(c, TokenKind::Device, "mira@laptop", None)?;
+        c.execute("UPDATE tokens SET name = 'mira'", [])?;
+        c.execute("INSERT INTO projects (slug, name, created_at) VALUES ('mira', 'Mira', 0)", [])?;
+        set_profile(c, mira, "mira", "mira@x.org", "owl")?;
+        let p = get(c, mira)?.unwrap();
+        assert_eq!((p.email.as_str(), p.icon.as_str()), ("mira@x.org", "owl"));
+        // A new name is checked as ever, and the old one isn't hers to come back to.
+        auth::create_token(c, TokenKind::Admin, "helper", None)?;
+        assert!(set_profile(c, mira, "helper", "mira@x.org", "owl").is_err(), "a token's name");
+        set_profile(c, mira, "mira-k", "mira@x.org", "owl")?;
+        assert!(set_profile(c, mira, "mira", "mira@x.org", "owl").is_err(), "back to a token's name");
         Ok(())
     })
     .await

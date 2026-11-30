@@ -315,12 +315,12 @@ async fn setup_code(
 ) -> AppResult<Response> {
     actor.require_owner()?;
     let s = slug.clone();
-    let me = actor.person();
+    let me = actor.clone();
     let (p, code) = state
         .db
         .call(move |c| {
             let p = projects::require(c, &s)?;
-            let code = crate::onboard::new_setup_code(c, p.id, me)?;
+            let code = crate::onboard::new_setup_code(c, p.id, &me)?;
             Ok((p, code))
         })
         .await?;

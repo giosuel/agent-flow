@@ -126,7 +126,7 @@ async fn create(
                 anyhow::bail!("a project {} exists already; pick another name", p.slug);
             }
             let (id, _) = onboard::create_records(c, &p, None, None, false, &by)?;
-            onboard::new_setup_code(c, id, by.person())
+            onboard::new_setup_code(c, id, &by)
         })
         .await;
     let code = match created {

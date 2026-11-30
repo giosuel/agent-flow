@@ -563,13 +563,14 @@ async fn stream(
     };
     tokio::spawn(async move {
         loop {
-            let f = filter.clone();
+            let (f, limits) = (filter.clone(), state.limits());
             // The cookie was checked once, when the stream opened: every round asks again, so
-            // someone removed or signed out since gets nothing more (the second review).
+            // someone removed, signed out or idle for too long since gets nothing more (the second
+            // review).
             let round = state
                 .db
                 .call(move |c| {
-                    if !crate::auth::session_alive(c, session_id)? {
+                    if !crate::auth::session_alive(c, session_id, &limits)? {
                         return Ok(None);
                     }
                     Ok(Some(logview::newer(c, &f, after)?))

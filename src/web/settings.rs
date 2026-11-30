@@ -977,11 +977,11 @@ async fn token_rotate(
 ) -> AppResult<Redirect> {
     actor.require_owner()?;
     let dir = state.config.token_dir();
-    let by = actor.person();
+    let by = actor.clone();
     // Refused for tokens that live on other machines: say why instead of a server error.
     let (new_id, path) = state
         .db
-        .call(move |c| tokens::rotate(c, id, &dir, by))
+        .call(move |c| tokens::rotate(c, id, &dir, &by))
         .await
         .map_err(|e| AppError::BadRequest(format!("{e:#}")))?;
     log(&state, &actor, &ip, Action::Write, format!("token {id} rotated to {new_id}, written to {}", path.display()))
