@@ -55,7 +55,8 @@ reveal them. Without them, `gh` uses the login of the user it runs as.
 | Path | What's in it |
 | --- | --- |
 | `flow.db` | The SQLite database (WAL mode). |
-| `backups/flow-<date>.db` | The daily copy; the last 30 are kept. |
+| `backups/flow-<date>.db` | The daily copy; the last 30 are kept, and the last 20 made on request. |
+| `backups/files-<date>/` | The notes, screenshots and `vapid.key` that go with that copy (hard links). |
 | `export/<slug>.md` | Every project as Markdown, readable without AgentFlow. |
 | `log-archive/` | Reads older than 90 days, one zstd file per month. |
 | `builds/` | Test builds, as they were published. |
@@ -64,7 +65,7 @@ reveal them. Without them, `gh` uses the login of the user it runs as.
 | `outgoing/` | AgentFlow's own repositories for contributions. |
 | `blobs/` | Files `flow remote` sent, by their content. |
 | `vapid.key` | The server's key for signing push messages. |
-| `secret.key` | The key the GitHub tokens are encrypted with. |
+| `secret.key` | The key the GitHub tokens are encrypted with. Not in backups: keep a copy elsewhere. |
 
 ## A machine with `flow`
 

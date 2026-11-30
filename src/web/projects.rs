@@ -2436,6 +2436,7 @@ fn build_view(r: &Record, links: &[records::LinkView], sent: bool) -> BuildView 
 const QUIET: &[&str] = &[
     "size",
     "versions",
+    "older",
     "ext",
     "bytes",
     "filename",

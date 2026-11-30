@@ -28,6 +28,12 @@ enum Command {
         #[arg(long, default_value = "")]
         name: String,
     },
+    /// Put a backup back in place of the database, with its notes, screenshots and push key when
+    /// it has them. AgentFlow must be stopped; what it replaces is kept beside it.
+    Restore {
+        /// The backup, e.g. <data_dir>/backups/flow-2026-11-30.db.
+        file: PathBuf,
+    },
     /// Print the root command that installs Claude Code managed settings keeping agents' file
     /// tools away from AgentFlow's tokens and data (the packages will do this themselves).
     ManagedSettings,
@@ -72,6 +78,27 @@ fn main() -> anyhow::Result<()> {
             let config = config::Config::load(&config_path)?;
             let path = agentflow::backup::backup_named(&config.data_dir(), &config.db_path(), &name)?;
             println!("{}", path.display());
+            Ok(())
+        }
+        Command::Restore { file } => {
+            let config = config::Config::load(&config_path)?;
+            agentflow::backup::refuse_if_running(config.listen)?;
+            let r = agentflow::backup::restore(&config.data_dir(), &config.db_path(), &file)?;
+            println!("restored {}", file.display());
+            if let Some(b) = &r.before {
+                println!("the database it replaced is kept as {}", b.display());
+            }
+            match &r.files {
+                Some(f) => println!(
+                    "notes, screenshots and vapid.key came from {} (the ones before are kept beside them)",
+                    f.display()
+                ),
+                None => println!("this backup has no files folder: notes, screenshots and keys were left as they are"),
+            }
+            if !r.missing.is_empty() {
+                println!("{} files the database names are missing: {}", r.missing.len(), r.missing.join(", "));
+            }
+            println!("start AgentFlow again; an older backup is brought up to date as it starts");
             Ok(())
         }
         Command::ManagedSettings => {

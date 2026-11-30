@@ -406,16 +406,29 @@ async fn builder_sum(State(state): State<AppState>) -> Response {
     sum_of(super::builds::builder_bin(&state)).await
 }
 
+/// A file's checksum, worked out again only when the file changed (another file, length or time):
+/// these are public, and hashing the whole program on every request costs a core's time for each.
 async fn sum_of(path: std::path::PathBuf) -> Response {
-    match tokio::task::spawn_blocking(move || -> anyhow::Result<String> {
-        let f = std::fs::File::open(&path)?;
-        Ok(crate::builds::sha256_of(f)?.0)
-    })
-    .await
-    {
-        Ok(Ok(sum)) => ([(header::CONTENT_TYPE, "text/plain")], format!("{sum}\n")).into_response(),
-        _ => StatusCode::NOT_FOUND.into_response(),
-    }
+    use std::os::unix::fs::MetadataExt;
+    type Sums = std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, ((u64, u64, i64, i64), String)>>;
+    static SUMS: std::sync::LazyLock<Sums> = std::sync::LazyLock::new(Default::default);
+    let Ok(meta) = tokio::fs::metadata(&path).await else { return StatusCode::NOT_FOUND.into_response() };
+    let key = (meta.ino(), meta.len(), meta.mtime(), meta.mtime_nsec());
+    let known = SUMS.lock().unwrap_or_else(|e| e.into_inner()).get(&path).cloned();
+    let sum = match known {
+        Some((k, sum)) if k == key => sum,
+        _ => {
+            let p = path.clone();
+            let hashed = tokio::task::spawn_blocking(move || -> anyhow::Result<String> {
+                Ok(crate::builds::sha256_of(std::fs::File::open(&p)?)?.0)
+            })
+            .await;
+            let Ok(Ok(sum)) = hashed else { return StatusCode::NOT_FOUND.into_response() };
+            SUMS.lock().unwrap_or_else(|e| e.into_inner()).insert(path, (key, sum.clone()));
+            sum
+        }
+    };
+    ([(header::CONTENT_TYPE, "text/plain")], format!("{sum}\n")).into_response()
 }
 
 /// One command to install `flow` (the owner, 2026-11-13: "lets make it a one-command install

@@ -13,7 +13,7 @@ use futures::StreamExt;
 use rusqlite::Connection;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 use super::{AppError, AppResult, AppState, ClientIp, json_error};
 use crate::activity::{self, Action, Entry, Via};
@@ -44,17 +44,28 @@ async fn download_self(State(state): State<AppState>) -> Response {
     if !path.is_absolute() {
         return StatusCode::NOT_FOUND.into_response();
     }
-    match tokio::fs::read(&path).await {
-        Ok(bytes) => (
-            [
-                (axum::http::header::CONTENT_TYPE, "application/octet-stream"),
-                (axum::http::header::CONTENT_DISPOSITION, "attachment; filename=\"flow\""),
-            ],
-            bytes,
-        )
-            .into_response(),
-        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    stream_file(&path, "flow").await
+}
+
+/// A file sent as it's read, never held whole in memory: these downloads are public, and builds
+/// may be 2 GB.
+async fn stream_file(path: &std::path::Path, name: &str) -> Response {
+    let Ok(file) = tokio::fs::File::open(path).await else { return StatusCode::NOT_FOUND.into_response() };
+    let len = file.metadata().await.map(|m| m.len()).unwrap_or(0);
+    stream(file, len, name)
+}
+
+/// `len` bytes of a reader as an attachment named `name`.
+fn stream(reader: impl tokio::io::AsyncRead + Send + 'static, len: u64, name: &str) -> Response {
+    let mut res = Body::from_stream(tokio_util::io::ReaderStream::new(reader)).into_response();
+    let h = res.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
+    h.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
+    if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{name}\"")) {
+        h.insert(header::CONTENT_DISPOSITION, v);
     }
+    h.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
+    res
 }
 
 /// `agentflow-builder`, from next to the `flow` the server offers (the install command fetches
@@ -69,17 +80,7 @@ pub fn builder_bin(state: &AppState) -> PathBuf {
 }
 
 async fn download_builder(State(state): State<AppState>) -> Response {
-    match tokio::fs::read(builder_bin(&state)).await {
-        Ok(bytes) => (
-            [
-                (axum::http::header::CONTENT_TYPE, "application/octet-stream"),
-                (axum::http::header::CONTENT_DISPOSITION, "attachment; filename=\"agentflow-builder\""),
-            ],
-            bytes,
-        )
-            .into_response(),
-        Err(_) => StatusCode::NOT_FOUND.into_response(),
-    }
+    stream_file(&builder_bin(&state), "agentflow-builder").await
 }
 
 fn builds_dir(state: &AppState) -> PathBuf {
@@ -206,6 +207,23 @@ async fn upload(
     if let Err(e) = builds::check_history(built_at.is_some(), q.number, !features.is_empty()) {
         return json_error(StatusCode::BAD_REQUEST, format!("{e:#}"));
     }
+    // Checked with the rest, before the pre-check answers and before any of the upload is kept: a
+    // refusal after it left the archive on disk with no record to remove it by.
+    let platform =
+        if q.platform.trim().is_empty() { builds::DEFAULT_PLATFORM.to_owned() } else { q.platform.trim().to_owned() };
+    if let Err(e) = builds::check_platform(&platform) {
+        return json_error(StatusCode::BAD_REQUEST, format!("{e:#}"));
+    }
+    let needs: Vec<String> = if q.needs.trim().is_empty() {
+        Vec::new()
+    } else {
+        match serde_json::from_str::<Vec<String>>(&q.needs) {
+            Ok(n) if n.len() <= 12 && n.iter().all(|x| x.chars().count() <= 200) => {
+                n.into_iter().map(|x| x.trim().to_owned()).filter(|x| !x.is_empty()).collect()
+            }
+            _ => return json_error(StatusCode::BAD_REQUEST, "needs is a list of up to 12 short lines"),
+        }
+    };
     let (a, product, project_arg) = (actor.clone(), q.product.clone(), q.project.clone());
     let project = match state.db.call(move |c| product_project(c, &a, &product, project_arg.as_deref())).await {
         Ok(p) => p,
@@ -294,6 +312,13 @@ async fn upload(
     if let Err(e) = tokio::fs::create_dir_all(&dir).await {
         return json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}"));
     }
+    // A withdrawn build's files are gone, but its name is never given again: the owner's machines
+    // keep the builds they ran by name, and would start the withdrawn one instead (07-10).
+    let product = q.product.clone();
+    let used = match state.db.call(move |c| names_of(c, &product)).await {
+        Ok(u) => u,
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
+    };
     // The name is taken atomically: a hard link fails if it exists, so two uploads in the same
     // minute from the same commit never share one, and a build never changes.
     let base =
@@ -301,14 +326,16 @@ async fn upload(
     let mut name = base.clone();
     let mut n = 1;
     loop {
-        match std::fs::hard_link(&tmp.0, builds::archive_path(&builds_dir(&state), &q.product, &name)) {
-            Ok(()) => break,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n < 100 => {
-                n += 1;
-                name = format!("{base}-{n}");
-            }
-            Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")),
+        let free = !used.contains(&name);
+        match free.then(|| std::fs::hard_link(&tmp.0, builds::archive_path(&builds_dir(&state), &q.product, &name))) {
+            Some(Ok(())) => break,
+            None if n < 100 => {}
+            Some(Err(e)) if e.kind() == std::io::ErrorKind::AlreadyExists && n < 100 => {}
+            None => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "no free name for this build"),
+            Some(Err(e)) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")),
         }
+        n += 1;
+        name = format!("{base}-{n}");
     }
     drop(tmp);
     let archive = builds::archive_path(&builds_dir(&state), &q.product, &name);
@@ -332,21 +359,6 @@ async fn upload(
         })
         .filter(|(t, _)| !t.is_empty())
         .collect();
-    let platform =
-        if q.platform.trim().is_empty() { builds::DEFAULT_PLATFORM.to_owned() } else { q.platform.trim().to_owned() };
-    if let Err(e) = builds::check_platform(&platform) {
-        return json_error(StatusCode::BAD_REQUEST, format!("{e:#}"));
-    }
-    let needs: Vec<String> = if q.needs.trim().is_empty() {
-        Vec::new()
-    } else {
-        match serde_json::from_str::<Vec<String>>(&q.needs) {
-            Ok(n) if n.len() <= 12 && n.iter().all(|x| x.chars().count() <= 200) => {
-                n.into_iter().map(|x| x.trim().to_owned()).filter(|x| !x.is_empty()).collect()
-            }
-            _ => return json_error(StatusCode::BAD_REQUEST, "needs is a list of up to 12 short lines"),
-        }
-    };
     let (a, p, nm, ent) = (actor.clone(), project.clone(), name.clone(), entry.clone());
     let created = state
         .db
@@ -412,6 +424,16 @@ async fn upload(
         format!("download it from {}{}", state.config.public_url.trim_end_matches('/'), r.url())
     };
     Json(json!({"id": r.ref_id, "number": r.number, "name": name, "run": run})).into_response()
+}
+
+/// Every name a build of this product has had, withdrawn ones included.
+fn names_of(c: &Connection, product: &str) -> anyhow::Result<std::collections::HashSet<String>> {
+    let mut stmt = c.prepare(
+        "SELECT json_extract(data, '$.name') FROM records
+         WHERE kind = 'build' AND json_extract(data, '$.product') = ?1 AND json_extract(data, '$.name') IS NOT NULL",
+    )?;
+    let names = stmt.query_map([product], |r| r.get::<_, String>(0))?.collect::<Result<_, _>>()?;
+    Ok(names)
 }
 
 fn number_taken(c: &Connection, project_id: i64, number: i64) -> anyhow::Result<bool> {
@@ -734,23 +756,28 @@ async fn download(
     let manifest: Option<Manifest> =
         std::fs::read(builds::manifest_path(&dir, &product, &name)).ok().and_then(|b| serde_json::from_slice(&b).ok());
     let single = manifest.as_ref().is_some_and(|m| m.files.len() == 1);
-    let bytes = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<u8>> {
+    // The whole archive, or its one file's bytes in it: where they start and how many. Archives
+    // hold only plain files (builds::inspect), so a file's bytes are all in one piece.
+    let part = tokio::task::spawn_blocking(move || -> anyhow::Result<(u64, u64)> {
         if !single {
-            return Ok(std::fs::read(&archive)?);
+            return Ok((0, std::fs::metadata(&archive)?.len()));
         }
         let mut t = tar::Archive::new(std::fs::File::open(&archive)?);
         for e in t.entries()? {
-            let mut e = e?;
+            let e = e?;
             if e.header().entry_type().is_file() {
-                let mut out = Vec::new();
-                std::io::Read::read_to_end(&mut e, &mut out)?;
-                return Ok(out);
+                return Ok((e.raw_file_position(), e.size()));
             }
         }
         anyhow::bail!("the archive is empty")
     })
     .await;
-    let Ok(Ok(bytes)) = bytes else { return StatusCode::GONE.into_response() };
+    let Ok(Ok((start, len))) = part else { return StatusCode::GONE.into_response() };
+    let archive = builds::archive_path(&dir, &product, &name);
+    let Ok(mut f) = tokio::fs::File::open(&archive).await else { return StatusCode::GONE.into_response() };
+    if f.seek(std::io::SeekFrom::Start(start)).await.is_err() {
+        return StatusCode::GONE.into_response();
+    }
     let file: String =
         if single { entry.rsplit('/').next().unwrap_or(&entry).to_owned() } else { format!("{name}.tar") };
     let file: String = file.chars().filter(|c| c.is_ascii_alphanumeric() || "-_.".contains(*c)).collect();
@@ -758,12 +785,5 @@ async fn download(
         .project(r.project.clone())
         .target(r.ref_id.clone());
     activity::write(&state.db, e).await;
-    let mut res = bytes.into_response();
-    let h = res.headers_mut();
-    h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
-    if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{file}\"")) {
-        h.insert(header::CONTENT_DISPOSITION, v);
-    }
-    h.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
-    res
+    stream(f.take(len), len, &file)
 }

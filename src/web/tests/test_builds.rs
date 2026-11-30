@@ -208,9 +208,11 @@ async fn a_build_goes_from_agent_to_owner_and_feedback_comes_back() {
             && !page.contains(&format!("flow run imaginarium {n}")),
         "{page}"
     );
+    // A single file is sent from inside the archive, as it's read (T-176): its bytes only.
     let file =
         s.http.get(s.url(&format!("/p/imaginarium/B-{n}/download"))).header(COOKIE, &cookie).send().await.unwrap();
     assert!(file.headers()["content-disposition"].to_str().unwrap().contains("lumen.exe"));
+    assert_eq!(file.headers()["content-length"], "11");
     assert_eq!(file.bytes().await.unwrap().as_ref(), b"MZ fake exe");
     // On the Builds tab it's the newest build, a download only, and what was added without a
     // build since the one before goes with it (Q-8: matched by publish time). B-1 is earlier now,
@@ -235,6 +237,7 @@ async fn a_build_goes_from_agent_to_owner_and_feedback_comes_back() {
     assert!(!earlier.contains("Show all") && !earlier.contains("ball=1"), "{earlier}");
     let linux = s.http.get(s.url("/p/imaginarium/B-1/download")).header(COOKIE, &cookie).send().await.unwrap();
     assert_eq!(linux.status(), StatusCode::OK);
+    assert_eq!(linux.bytes().await.unwrap().as_ref(), tar.as_slice(), "a folder's build is its archive");
 }
 
 #[tokio::test]
@@ -345,4 +348,65 @@ async fn older_builds_move_over_with_their_number_and_date() {
         .await
         .unwrap();
     assert_eq!(tests, 0);
+}
+
+/// T-175 (R1 07-1): a build refused for its platform or what it needs is refused by the pre-check,
+/// before the upload, and an upload that comes anyway leaves no archive behind.
+#[tokio::test]
+async fn a_build_refused_for_its_platform_or_needs_leaves_nothing_on_disk() {
+    let s = TestServer::start().await;
+    let token = s.token(TokenKind::Project, Some("imaginarium")).await;
+    let src = tempfile::tempdir().unwrap();
+    std::fs::write(src.path().join("lumen.exe"), b"MZ fake exe").unwrap();
+    let mut tar = Vec::new();
+    crate::builds::pack(&src.path().join("lumen.exe"), &mut tar).unwrap();
+    let url = |q: &str| s.url(&format!("/api/builds?product=imaginarium&summary=x&entry=lumen.exe&{q}"));
+    // Thirteen lines it needs, one more than may be given: ["1","2",…,"13"], in the address.
+    let thirteen = serde_json::to_string(&(1..=13).map(|n| n.to_string()).collect::<Vec<_>>()).unwrap();
+    let thirteen = thirteen.replace('[', "%5B").replace(']', "%5D").replace('"', "%22").replace(',', "%2C");
+    for q in ["platform=Linux-x86_64".to_owned(), format!("platform=windows-x86_64&needs={thirteen}")] {
+        let check = s.http.post(url(&format!("{q}&check=true"))).bearer_auth(&token).send().await.unwrap();
+        assert_eq!(check.status(), StatusCode::BAD_REQUEST, "the pre-check refuses it: {q}");
+        let real = s.http.post(url(&q)).bearer_auth(&token).body(tar.clone()).send().await.unwrap();
+        assert_eq!(real.status(), StatusCode::BAD_REQUEST, "{q}");
+    }
+    let dir = crate::builds::dir(&s.state.config.data_dir()).join("imaginarium");
+    let left: Vec<String> = std::fs::read_dir(&dir)
+        .map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect())
+        .unwrap_or_default();
+    assert_eq!(left, Vec::<String>::new(), "files of builds that were refused");
+}
+
+/// 07-10: a withdrawn build's name isn't given to a new build: the owner's machines keep the
+/// builds they ran by name, and `flow run` would start the withdrawn one.
+#[tokio::test]
+async fn a_withdrawn_builds_name_is_never_given_again() {
+    let s = TestServer::start().await;
+    let token = s.token(TokenKind::Project, Some("imaginarium")).await;
+    let src = tempfile::tempdir().unwrap();
+    let bin = src.path().join("imaginarium");
+    std::fs::write(&bin, b"#!/bin/sh\necho hi\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut tar = Vec::new();
+    crate::builds::pack(&bin, &mut tar).unwrap();
+    // Two builds of the same commit, dated the same minute.
+    let publish = |number: i64| {
+        let url = format!(
+            "/api/builds?product=imaginarium&summary=x&commit=2925797&branch=m6&built_at=2026-10-26%2010%3A28&number={number}"
+        );
+        let req = s.http.post(s.url(&url)).bearer_auth(&token).body(tar.clone());
+        async move {
+            let res: Value = req.send().await.unwrap().json().await.unwrap();
+            res["name"].as_str().unwrap_or_else(|| panic!("{res}")).to_owned()
+        }
+    };
+    let first = publish(5).await;
+    let sess = mcp_session(&s, &token).await;
+    let (ok, r) = mcp_tool(&s, &token, &sess, "update_build", json!({"id": "B-5", "withdraw": true})).await;
+    assert!(ok, "{r}");
+    let archive = crate::builds::archive_path(&crate::builds::dir(&s.state.config.data_dir()), "imaginarium", &first);
+    assert!(!archive.exists(), "a withdrawn build's archive is removed");
+    let second = publish(6).await;
+    assert_eq!(second, format!("{first}-2"));
 }

@@ -85,9 +85,41 @@ script and the `flow` download are public.
 
 ## Backups
 
-Once a day the database is copied to `<data_dir>/backups/flow-<date>.db` (the last 30 are kept),
-and every project is exported as Markdown to `<data_dir>/export/<slug>.md`. `flow backup` does both
-at once, with the owner's approval; `agentflow backup` copies the database right away on the server.
+Once a day the database is copied to `<data_dir>/backups/flow-<date>.db` and the copy is checked
+(`PRAGMA integrity_check`), and every project is exported as Markdown to
+`<data_dir>/export/<slug>.md`. Beside each copy, `files-<date>/` holds the notes, screenshots and
+`vapid.key` that go with it; the notes and screenshots are hard links, so they take no extra space
+on the same disk. `flow backup` makes a backup and the export at once, with the owner's approval;
+`agentflow backup` makes one right away on the server. The last 30 daily backups are kept, and the
+last 20 made on request.
+
+Not in a backup:
+
+- **Build archives** (`builds/`) and the log archive (`log-archive/`): builds are large, and each
+  names the commit it was built from.
+- **`secret.key`**, on purpose. The GitHub tokens in Settings are encrypted with it, so a backup
+  alone never reveals them. Keep a copy of it somewhere else, such as a password manager. Without
+  it, a restored AgentFlow works, but the two tokens in **Settings › GitHub** must be entered again.
+
+The backups sit on the server's own disk. To survive losing the disk, copy `backups/` to another
+machine with a tool that keeps hard links, such as `rsync -aH`.
+
+### Restoring a backup
+
+1. Stop AgentFlow: `sudo systemctl stop agentflow` (a single-user install:
+   `systemctl --user stop agentflow`).
+2. Restore it as the server's user:
+
+   ```sh
+   sudo -u agentflow agentflow --config /etc/agentflow/config.toml restore /var/lib/agentflow/backups/flow-2026-11-30.db
+   ```
+
+   A single-user install runs `agentflow restore ~/.local/state/agentflow/backups/flow-2026-11-30.db`.
+   It refuses while AgentFlow runs and refuses a damaged backup. The database it replaces is kept
+   as `flow.db.before-restore-<time>`. When the backup has its `files-<date>/` folder, its notes,
+   screenshots and `vapid.key` come back too, and the ones before are kept the same way.
+   `secret.key` isn't touched. At the end it lists the notes and screenshots whose file is missing.
+3. Start AgentFlow again. An older backup is brought up to date as it starts.
 
 ## The handbook and the consultant
 

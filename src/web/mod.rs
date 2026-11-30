@@ -329,9 +329,14 @@ pub async fn serve(state: AppState) -> anyhow::Result<()> {
     if recovered > 0 {
         tracing::warn!("{recovered} button(s) were running when AgentFlow stopped; marked failed");
     }
-    let swept = crate::builds::sweep_incoming(&crate::builds::dir(&state.config.data_dir()));
+    let data = state.config.data_dir();
+    let swept = [crate::builds::dir(&data), crate::notes::dir(&data), crate::screenshots::dir(&data)]
+        .iter()
+        .map(|d| crate::builds::sweep_incoming(d))
+        .sum::<usize>()
+        + crate::builds::sweep_spools(&data.join("blobs"));
     if swept > 0 {
-        tracing::info!("removed {swept} unfinished build upload(s)");
+        tracing::info!("removed {swept} unfinished upload(s)");
     }
     {
         let data = state.config.data_dir();

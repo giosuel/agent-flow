@@ -1,19 +1,35 @@
 //! Nightly local backup and Markdown export (the owner, 2026-11-11: "backup local for now").
 //!
 //! Once a day AgentFlow copies its database to `<data_dir>/backups/flow-<date>.db` (SQLite's
-//! VACUUM INTO: a consistent copy while it keeps running), keeping the last 30, and writes every
-//! project as a Markdown file to `<data_dir>/export/<slug>.md`, readable without AgentFlow.
+//! VACUUM INTO: a consistent copy while it keeps running) and checks the copy, keeping the last 30,
+//! and writes every project as a Markdown file to `<data_dir>/export/<slug>.md`, readable without
+//! AgentFlow. Beside each copy, `files-<date>/` holds the notes and screenshots it points at
+//! (hard links: no extra space on the same disk) and `vapid.key`. Build archives and the log
+//! archive are left out: builds are large and each names the commit it can be built from again.
+//! `secret.key` is left out on purpose (src/secrets.rs): a backup alone never reveals the GitHub
+//! tokens; it is kept apart, see the self-hosting docs. `agentflow restore` puts a backup back.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use rusqlite::Connection;
+use anyhow::{Context, bail};
+use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
 
 use crate::records::{self, Kind, Record};
 use crate::util::fmt_utc;
 
+/// Daily backups kept.
 pub const KEEP: usize = 30;
+/// Backups made on request (`agentflow backup`, `flow backup`) kept, apart from the daily ones.
+pub const KEEP_NAMED: usize = 20;
+
+/// The data folder's files a backup keeps beside its database copy.
+const FILE_DIRS: [&str; 2] = ["notes", "screenshots"];
+/// Keys a backup keeps: without `vapid.key` every push subscription is dead. Not `secret.key`.
+const KEY_FILES: [&str; 1] = ["vapid.key"];
+/// A daily backup's name; the others are longer.
+const DAILY: usize = "flow-2026-01-01.db".len();
 
 /// Today's backup, unless it exists already. Returns its path when one was made.
 pub fn backup(conn: &Connection, data_dir: &Path, date: &str) -> anyhow::Result<Option<PathBuf>> {
@@ -23,34 +39,31 @@ pub fn backup(conn: &Connection, data_dir: &Path, date: &str) -> anyhow::Result<
     if path.exists() {
         return Ok(None);
     }
-    copy_into(conn, &dir, &path)?;
-    // Keep the newest daily ones; names sort by date.
-    prune(&dir, |n| n.len() == "flow-2026-01-01.db".len(), KEEP);
+    make(conn, data_dir, &dir, &path)?;
+    prune(&dir);
     Ok(Some(path))
 }
 
 /// A backup on request (`agentflow backup`, e.g. before an install; the owner, 2026-11-17: "a
 /// script (or a small server cli) that backs up the database that is shipped with agentflow"):
-/// `backups/flow-<date>-<time>-<what>.db`, mode 600. The database is opened read-only, so the
-/// program that makes it never migrates it (an install runs the new program before the old server
-/// stops). The newest 20 of these are kept, apart from the daily ones.
+/// `backups/flow-<date>-<time>-<what>.db`, mode 600, with its files. The database is opened
+/// read-only, so the program that makes it never migrates it (an install runs the new program
+/// before the old server stops). The newest 20 of these are kept, apart from the daily ones.
 pub fn backup_named(data_dir: &Path, db_path: &Path, what: &str) -> anyhow::Result<PathBuf> {
     let what: String = what
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '.' { c } else { '-' })
         .take(60)
         .collect();
-    let conn = Connection::open_with_flags(
-        db_path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
+    let conn =
+        Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
     conn.busy_timeout(std::time::Duration::from_secs(10))?;
     let dir = data_dir.join("backups");
     std::fs::create_dir_all(&dir)?;
     let stamp = stamp();
     let path = dir.join(if what.is_empty() { format!("flow-{stamp}.db") } else { format!("flow-{stamp}-{what}.db") });
-    copy_into(&conn, &dir, &path)?;
-    prune(&dir, |n| n.len() > "flow-2026-01-01.db".len(), 20);
+    make(&conn, data_dir, &dir, &path)?;
+    prune(&dir);
     Ok(path)
 }
 
@@ -61,41 +74,305 @@ fn stamp() -> String {
     t.format(time::macros::format_description!("[year]-[month]-[day]-[hour][minute]")).unwrap_or_default()
 }
 
-fn prune(dir: &Path, which: impl Fn(&str) -> bool, keep: usize) {
+/// The folder of a backup's files: `files-<date>` beside `flow-<date>.db`.
+fn files_of(db: &Path) -> Option<PathBuf> {
+    let name = db.file_name()?.to_str()?;
+    let stem = name.strip_prefix("flow-")?.strip_suffix(".db")?;
+    Some(db.with_file_name(format!("files-{stem}")))
+}
+
+/// Keeps the newest daily backups and the newest others, each with its files folder, so backups
+/// never pile up on the disk shared with production.
+fn prune(dir: &Path) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
-    let mut all: Vec<PathBuf> = rd
+    let mut all: Vec<String> = rd
         .filter_map(Result::ok)
-        .map(|e| e.path())
-        .filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with("flow-") && n.ends_with(".db") && which(n))
-        })
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| n.starts_with("flow-") && n.ends_with(".db"))
         .collect();
     all.sort();
-    let excess = all.len().saturating_sub(keep);
-    for old in &all[..excess] {
-        let _ = std::fs::remove_file(old);
+    let (daily, named): (Vec<String>, Vec<String>) = all.into_iter().partition(|n| n.len() == DAILY);
+    for (list, keep) in [(daily, KEEP), (named, KEEP_NAMED)] {
+        let excess = list.len().saturating_sub(keep);
+        for old in &list[..excess] {
+            let path = dir.join(old);
+            let _ = std::fs::remove_file(&path);
+            if let Some(files) = files_of(&path) {
+                let _ = std::fs::remove_dir_all(files);
+            }
+        }
     }
 }
 
-/// A consistent copy (SQLite's VACUUM INTO, fine while the server writes), mode 600.
-fn copy_into(conn: &Connection, dir: &Path, path: &Path) -> anyhow::Result<()> {
-    // The disk is shared with production: a copy needs room for itself and 5 GB to spare.
+/// The database copy and then its files; the copy gets its name last, so a backup that is there
+/// is whole.
+fn make(conn: &Connection, data_dir: &Path, dir: &Path, path: &Path) -> anyhow::Result<()> {
+    let owner = std::fs::metadata(data_dir).ok();
+    let tmp = copy_into(conn, dir, path)?;
+    own_like(&tmp, owner.as_ref());
+    let files = files_of(path).context("a backup is named flow-<…>.db")?;
+    let done = copy_files(data_dir, &files, owner.as_ref())
+        .and_then(|_| std::fs::rename(&tmp, path).with_context(|| format!("naming {}", path.display())));
+    if done.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_dir_all(&files);
+    }
+    done
+}
+
+/// A consistent copy (SQLite's VACUUM INTO, fine while the server writes), mode 600, checked
+/// whole. Returns it under its temporary name.
+fn copy_into(conn: &Connection, dir: &Path, path: &Path) -> anyhow::Result<PathBuf> {
     let size: i64 =
         conn.query_row("SELECT page_count * page_size FROM pragma_page_count(), pragma_page_size()", [], |r| r.get(0))?;
-    let free = rustix::fs::statvfs(dir).map(|s| s.f_bavail.saturating_mul(s.f_frsize)).unwrap_or(0);
-    if free < size as u64 + 5 * 1024 * 1024 * 1024 {
-        anyhow::bail!("not backing up: {} GB free on the disk is too little", free >> 30);
-    }
+    room_for(dir, size as u64)?;
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("flow.db");
     let tmp = dir.join(format!(".{name}.tmp"));
     let _ = std::fs::remove_file(&tmp);
     conn.execute("VACUUM INTO ?1", [tmp.to_string_lossy()])?;
     // Only the server's user reads it, whatever the umask of whoever ran the backup.
     std::fs::set_permissions(&tmp, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
-    std::fs::rename(&tmp, path)?;
+    if let Err(e) = check(&tmp) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(tmp)
+}
+
+/// The disk is shared with production: a copy needs room for itself and 5 GB to spare.
+fn room_for(dir: &Path, bytes: u64) -> anyhow::Result<()> {
+    let free = rustix::fs::statvfs(dir).map(|s| s.f_bavail.saturating_mul(s.f_frsize)).unwrap_or(0);
+    if free < bytes + 5 * 1024 * 1024 * 1024 {
+        bail!("not backing up: {} GB free on the disk is too little", free >> 30);
+    }
     Ok(())
+}
+
+/// Checks all of a database copy of ours: a backup that doesn't open is no backup. Returns its
+/// schema version. Opened to write (never to create), so closing it leaves no -wal or -shm beside
+/// it, whatever journal mode the copy has.
+pub fn check(path: &Path) -> anyhow::Result<i64> {
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+    let result: String = conn
+        .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+        .with_context(|| format!("{} doesn't open as a database", path.display()))?;
+    if result != "ok" {
+        bail!("{} is damaged: {result}", path.display());
+    }
+    let tables: i64 = conn.query_row(
+        "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN ('projects', 'records')",
+        [],
+        |r| r.get(0),
+    )?;
+    if tables != 2 {
+        bail!("{} isn't an AgentFlow database", path.display());
+    }
+    Ok(conn.query_row("PRAGMA user_version", [], |r| r.get(0))?)
+}
+
+/// The notes and screenshots beside a backup, hard-linked: a stored file is never rewritten, only
+/// replaced by a new one, so a link keeps it as it was, and takes no space on the same disk.
+/// Copied when a link can't be made (another disk). `vapid.key` is copied.
+fn copy_files(data_dir: &Path, to: &Path, owner: Option<&std::fs::Metadata>) -> anyhow::Result<()> {
+    let name = to.file_name().and_then(|n| n.to_str()).unwrap_or("files");
+    let tmp = to.with_file_name(format!(".{name}.tmp"));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let made = (|| {
+        make_dir(&tmp, owner)?;
+        for d in FILE_DIRS {
+            let from = data_dir.join(d);
+            if from.is_dir() {
+                link_tree(&from, &tmp.join(d), owner)?;
+            }
+        }
+        for k in KEY_FILES {
+            let from = data_dir.join(k);
+            if from.is_file() {
+                copy_private(&from, &tmp.join(k), owner)?;
+            }
+        }
+        // Left by a backup of the same name that stopped before its database copy was named.
+        let _ = std::fs::remove_dir_all(to);
+        std::fs::rename(&tmp, to)?;
+        anyhow::Ok(())
+    })();
+    if made.is_err() {
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+    made.context("keeping the notes and screenshots with the backup")
+}
+
+/// A folder only the server's user opens.
+fn make_dir(path: &Path, owner: Option<&std::fs::Metadata>) -> anyhow::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(path)?;
+    own_like(path, owner);
+    Ok(())
+}
+
+/// A folder's files linked (or copied) into `to`, folders made alike. Unfinished uploads
+/// (`.incoming`) and anything that isn't a plain file or folder are left out.
+fn link_tree(from: &Path, to: &Path, owner: Option<&std::fs::Metadata>) -> anyhow::Result<()> {
+    make_dir(to, owner)?;
+    for e in std::fs::read_dir(from)? {
+        let e = e?;
+        let name = e.file_name();
+        if name.to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let (src, dst) = (e.path(), to.join(&name));
+        let kind = e.file_type()?;
+        if kind.is_dir() {
+            link_tree(&src, &dst, owner)?;
+        } else if kind.is_file() && std::fs::hard_link(&src, &dst).is_err() {
+            room_for(to, e.metadata()?.len())?;
+            std::fs::copy(&src, &dst).with_context(|| format!("copying {}", src.display()))?;
+            own_like(&dst, owner);
+        }
+    }
+    Ok(())
+}
+
+fn copy_private(from: &Path, to: &Path, owner: Option<&std::fs::Metadata>) -> anyhow::Result<()> {
+    std::fs::copy(from, to).with_context(|| format!("copying {}", from.display()))?;
+    std::fs::set_permissions(to, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    own_like(to, owner);
+    Ok(())
+}
+
+/// What root writes (`sudo agentflow backup`, `restore`) goes to the data folder's owner, so the
+/// server can read it, prune it, and use what was restored.
+fn own_like(path: &Path, owner: Option<&std::fs::Metadata>) {
+    use std::os::unix::fs::MetadataExt;
+    if let Some(o) = owner
+        && rustix::process::geteuid().is_root()
+    {
+        let _ = std::os::unix::fs::chown(path, Some(o.uid()), Some(o.gid()));
+    }
+}
+
+/// AgentFlow answering on its address means it runs: a restore under it would be overwritten by
+/// the next write, or break it.
+pub fn refuse_if_running(listen: std::net::SocketAddr) -> anyhow::Result<()> {
+    if std::net::TcpStream::connect_timeout(&listen, std::time::Duration::from_secs(2)).is_ok() {
+        bail!(
+            "AgentFlow is running (it answers on {listen}). Stop it first: sudo systemctl stop agentflow \
+             (as its own user) or systemctl --user stop agentflow"
+        );
+    }
+    Ok(())
+}
+
+/// What a restore did.
+#[derive(Debug)]
+pub struct Restored {
+    /// Where the database it replaced was moved, with its -wal and -shm; None when there was none.
+    pub before: Option<PathBuf>,
+    /// The backup's files folder, when it had one and its notes, screenshots and keys were put back.
+    pub files: Option<PathBuf>,
+    /// Notes and screenshots the restored database names whose file isn't there, e.g. "vinculum N-4".
+    pub missing: Vec<String>,
+}
+
+/// `agentflow restore <backup>`, with AgentFlow stopped: checks the backup, then puts it in place
+/// of the database. What it replaces is kept as `<name>.before-restore-<time>`: the database with
+/// its -wal and -shm (a -wal left beside another database would be applied to it), and, when the
+/// backup has its files folder, the notes and screenshots folders and `vapid.key`, which come from
+/// the backup instead. `secret.key` is never touched. An older backup is brought up to date when
+/// AgentFlow starts.
+pub fn restore(data_dir: &Path, db_path: &Path, from: &Path) -> anyhow::Result<Restored> {
+    make_dir(data_dir, None)?;
+    let owner = std::fs::metadata(data_dir).ok();
+    // In under a temporary name first, and checked there (the backup itself is never opened): a
+    // damaged backup or a full disk leaves the database as it was.
+    let tmp = data_dir.join(".flow.db.restore.tmp");
+    let checked = copy_private(from, &tmp, owner.as_ref()).and_then(|_| check(&tmp)).and_then(|schema| {
+        if schema as usize > crate::db::MIGRATIONS.len() {
+            bail!("{} is from a newer AgentFlow (schema {schema}); restore it with that version", from.display());
+        }
+        Ok(())
+    });
+    if let Err(e) = checked {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.context(format!("not restoring {}", from.display())));
+    }
+    let with = |p: &Path, suffix: &str| {
+        let mut s = p.as_os_str().to_owned();
+        s.push(suffix);
+        PathBuf::from(s)
+    };
+    // One suffix for everything this restore moves aside, and one no earlier restore used.
+    let mut names = vec![db_path.to_owned(), with(db_path, "-wal"), with(db_path, "-shm")];
+    names.extend(FILE_DIRS.iter().chain(&KEY_FILES).map(|n| data_dir.join(n)));
+    let base = format!(".before-restore-{}", stamp());
+    let aside = (1..)
+        .map(|n| if n == 1 { base.clone() } else { format!("{base}-{n}") })
+        .find(|a| names.iter().all(|p| !with(p, a).exists()))
+        .unwrap_or(base);
+    let aside_of = |p: &Path| with(p, &aside);
+    let before = db_path.exists().then(|| aside_of(db_path));
+    if before.is_some() {
+        for p in &names[..3] {
+            if p.exists() {
+                std::fs::rename(p, aside_of(p)).with_context(|| format!("moving {} aside", p.display()))?;
+            }
+        }
+    }
+    std::fs::rename(&tmp, db_path)?;
+    let files = files_of(from).filter(|f| f.is_dir());
+    if let Some(f) = &files {
+        for d in FILE_DIRS {
+            let (src, dst) = (f.join(d), data_dir.join(d));
+            if dst.exists() {
+                std::fs::rename(&dst, aside_of(&dst))?;
+            }
+            if src.is_dir() {
+                link_tree(&src, &dst, owner.as_ref())?;
+            }
+        }
+        for k in KEY_FILES {
+            let (src, dst) = (f.join(k), data_dir.join(k));
+            if src.is_file() && std::fs::read(&src).ok() != std::fs::read(&dst).ok() {
+                if dst.exists() {
+                    std::fs::rename(&dst, aside_of(&dst))?;
+                }
+                copy_private(&src, &dst, owner.as_ref())?;
+            }
+        }
+    }
+    Ok(Restored { before, files, missing: missing_files(data_dir, db_path)? })
+}
+
+/// Notes and screenshots a database names whose file isn't in the data folder.
+pub fn missing_files(data_dir: &Path, db_path: &Path) -> anyhow::Result<Vec<String>> {
+    // AgentFlow is stopped: opened to write, so closing it leaves no -wal or -shm behind.
+    let conn =
+        Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+    let mut stmt = conn.prepare(
+        "SELECT p.slug, r.kind, r.number, coalesce(json_extract(r.data, '$.ext'), '')
+         FROM records r JOIN projects p ON p.id = r.project_id
+         WHERE r.kind IN ('note', 'screenshot') ORDER BY p.slug, r.kind, r.number",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, String>(3)?))
+    })?;
+    let mut missing = Vec::new();
+    for row in rows {
+        let (slug, kind, number, ext) = row?;
+        // A text note has no file.
+        if ext.is_empty() {
+            continue;
+        }
+        let (path, letter) = if kind == "note" {
+            (crate::notes::path(data_dir, &slug, number, &ext, 0), "N")
+        } else {
+            (crate::screenshots::path(data_dir, &slug, number, &ext), "S")
+        };
+        if !path.is_file() {
+            missing.push(format!("{slug} {letter}-{number}"));
+        }
+    }
+    Ok(missing)
 }
 
 fn record_md(out: &mut String, r: &Record) {
@@ -258,8 +535,26 @@ mod tests {
             for day in 1..=KEEP + 2 {
                 backup(c, &d, &format!("2026-10-{day:02}"))?;
             }
-            assert_eq!(std::fs::read_dir(d.join("backups"))?.count(), KEEP);
+            let names = |prefix: &str| -> Vec<String> {
+                let mut v: Vec<String> = std::fs::read_dir(d.join("backups"))
+                    .unwrap()
+                    .filter_map(|e| e.unwrap().file_name().into_string().ok())
+                    .filter(|n| n.starts_with(prefix))
+                    .collect();
+                v.sort();
+                v
+            };
+            assert_eq!(names("flow-").len(), KEEP);
+            assert_eq!(names("files-").len(), KEEP, "each with its files, pruned together");
             assert!(d.join("backups/flow-2026-11-11.db").exists(), "the newest stay");
+            // Backups on request (`flow backup`'s are named by the minute) are kept apart and
+            // pruned too, not left to pile up.
+            for minute in 0..KEEP_NAMED + 5 {
+                backup(c, &d, &format!("2026-11-30-12{minute:02}"))?;
+            }
+            assert_eq!(names("flow-").len(), KEEP + KEEP_NAMED);
+            assert_eq!(names("files-").len(), KEEP + KEEP_NAMED);
+            assert!(!names("flow-").contains(&"flow-2026-11-30-1204.db".to_owned()), "the oldest went");
             assert_eq!(export(c, &d)?, 1);
             let md = std::fs::read_to_string(d.join("export/vinculum.md"))?;
             assert!(
@@ -268,5 +563,137 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    /// A data folder with a project, a note with its file, a screenshot and both keys.
+    fn data_folder() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("flow.db");
+        let db = crate::db::Db::open(&db_path).unwrap();
+        db.call_blocking(|c| {
+            let p = crate::projects::create(c, "vinculum", "Vinculum", "t")?;
+            for (kind, ext) in [(Kind::Note, "md"), (Kind::Screenshot, "png")] {
+                let mut data = serde_json::Map::new();
+                data.insert("ext".into(), ext.into());
+                let new = records::NewRecord { kind: Some(kind), title: "x".into(), data, ..Default::default() };
+                records::create(c, p.id, "vinculum", new)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        drop(db);
+        let d = dir.path();
+        for (path, text) in [
+            ("notes/vinculum/N-1.md", "report"),
+            ("notes/.incoming/abc.md", "half"),
+            ("screenshots/vinculum/S-1.png", "png"),
+            ("vapid.key", "push key"),
+            ("secret.key", "token key"),
+        ] {
+            std::fs::create_dir_all(d.join(path).parent().unwrap()).unwrap();
+            std::fs::write(d.join(path), text).unwrap();
+        }
+        (dir, db_path)
+    }
+
+    /// A-5: a backup is checked, and keeps the files its database points at and the push key,
+    /// but never the key the GitHub tokens are encrypted with.
+    #[test]
+    fn a_backup_keeps_notes_screenshots_and_the_push_key_but_not_the_secret_key() {
+        use std::os::unix::fs::MetadataExt;
+        let (dir, db_path) = data_folder();
+        let d = dir.path();
+        let made = backup_named(d, &db_path, "test").unwrap();
+        check(&made).unwrap();
+        let files = files_of(&made).unwrap();
+        let note = files.join("notes/vinculum/N-1.md");
+        assert_eq!(std::fs::read_to_string(&note).unwrap(), "report");
+        assert_eq!(
+            std::fs::metadata(&note).unwrap().ino(),
+            std::fs::metadata(d.join("notes/vinculum/N-1.md")).unwrap().ino(),
+            "a hard link: no extra space"
+        );
+        assert!(files.join("screenshots/vinculum/S-1.png").is_file());
+        assert!(!files.join("notes/.incoming").exists(), "unfinished uploads stay out");
+        assert_eq!(std::fs::read_to_string(files.join("vapid.key")).unwrap(), "push key");
+        let all = std::process::Command::new("find").arg(d.join("backups")).output().unwrap();
+        assert!(!String::from_utf8_lossy(&all.stdout).contains("secret"), "secret.key is kept apart");
+    }
+
+    /// A-5: a copy that doesn't open, or isn't AgentFlow's, is no backup.
+    #[test]
+    fn a_damaged_or_foreign_copy_fails_the_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let junk = dir.path().join("junk.db");
+        std::fs::write(&junk, vec![7u8; 8192]).unwrap();
+        assert!(check(&junk).is_err());
+        let other = dir.path().join("other.db");
+        Connection::open(&other).unwrap().execute_batch("CREATE TABLE t (x)").unwrap();
+        assert!(check(&other).unwrap_err().to_string().contains("isn't an AgentFlow database"));
+    }
+
+    /// A-5: a restore puts the database, notes, screenshots and push key back as they were, keeps
+    /// what it replaced, says which files are missing, and refuses a damaged backup.
+    #[test]
+    fn a_backup_is_restored_with_its_files() {
+        let (dir, db_path) = data_folder();
+        let d = dir.path();
+        let made = backup_named(d, &db_path, "").unwrap();
+        // Afterwards: another record, a lost note file, a new push key.
+        let db = crate::db::Db::open(&db_path).unwrap();
+        db.call_blocking(|c| {
+            let p = crate::projects::get(c, "vinculum")?.context("the project")?;
+            let later = records::NewRecord { kind: Some(Kind::Task), title: "later".into(), ..Default::default() };
+            records::create(c, p.id, "vinculum", later)?;
+            Ok(())
+        })
+        .unwrap();
+        drop(db);
+        std::fs::remove_file(d.join("notes/vinculum/N-1.md")).unwrap();
+        std::fs::write(d.join("vapid.key"), "another").unwrap();
+
+        let junk = d.join("backups/flow-junk.db");
+        std::fs::write(&junk, b"not a database").unwrap();
+        assert!(restore(d, &db_path, &junk).is_err());
+        let names = || -> Vec<String> {
+            std::fs::read_dir(d).unwrap().filter_map(|e| e.unwrap().file_name().into_string().ok()).collect()
+        };
+        assert!(!names().iter().any(|n| n.contains("before-restore") || n.contains(".tmp")), "{:?}", names());
+
+        let r = restore(d, &db_path, &made).unwrap();
+        assert_eq!(r.missing, Vec::<String>::new(), "{r:?}");
+        assert_eq!(r.files, files_of(&made));
+        let n: i64 =
+            Connection::open(&db_path).unwrap().query_row("SELECT count(*) FROM records", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 2, "the records of the backup");
+        let before = r.before.unwrap();
+        let n: i64 =
+            Connection::open(&before).unwrap().query_row("SELECT count(*) FROM records", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 3, "the database it replaced is kept");
+        assert_eq!(std::fs::read_to_string(d.join("notes/vinculum/N-1.md")).unwrap(), "report");
+        assert_eq!(std::fs::read_to_string(d.join("vapid.key")).unwrap(), "push key");
+        assert_eq!(std::fs::read_to_string(d.join("secret.key")).unwrap(), "token key", "never touched");
+        let kept: Vec<String> = names().into_iter().filter(|n| n.contains(".before-restore-")).collect();
+        assert!(
+            kept.iter().any(|n| n.starts_with("notes.")) && kept.iter().any(|n| n.starts_with("vapid.key.")),
+            "{kept:?}"
+        );
+
+        // A backup without its files folder: the database alone, and what's missing is listed.
+        std::fs::remove_dir_all(files_of(&made).unwrap()).unwrap();
+        std::fs::remove_file(d.join("screenshots/vinculum/S-1.png")).unwrap();
+        let r = restore(d, &db_path, &made).unwrap();
+        assert_eq!((r.files, r.missing), (None, vec!["vinculum S-1".to_owned()]));
+    }
+
+    #[test]
+    fn a_restore_waits_for_the_server_to_stop() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        assert!(refuse_if_running(addr).is_err());
+        drop(listener);
+        // Nothing answers on port 1. (Not the port just freed: in a parallel test run another
+        // test's server can take it at once.)
+        assert!(refuse_if_running("127.0.0.1:1".parse().unwrap()).is_ok());
     }
 }

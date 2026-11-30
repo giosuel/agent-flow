@@ -35,6 +35,42 @@ pub fn path(data_dir: &Path, slug: &str, number: i64, ext: &str, version: i64) -
     dir(data_dir).join(slug).join(name)
 }
 
+/// An older version's file: its path, extension and the name it was uploaded with ("" if not
+/// known). Each version keeps its own extension in the note's data (`older`); a version kept
+/// before that is the one file named `N-<n>.v<version>.*` (T-177).
+pub fn version_file(
+    data_dir: &Path,
+    slug: &str,
+    number: i64,
+    data: &serde_json::Value,
+    version: i64,
+) -> Option<(PathBuf, String, String)> {
+    let kept = data.get("older").and_then(|o| o.get(version.to_string()));
+    let ext = match kept.and_then(|k| k.get("ext")).and_then(|e| e.as_str()) {
+        Some(e) => e.to_owned(),
+        None => {
+            let prefix = format!("N-{number}.v{version}.");
+            std::fs::read_dir(dir(data_dir).join(slug))
+                .ok()?
+                .flatten()
+                .filter_map(|e| e.file_name().into_string().ok())
+                .find_map(|n| n.strip_prefix(&prefix).map(str::to_owned))?
+        }
+    };
+    // Only an extension as uploads have them, so the path stays inside the folder.
+    if ext_of(&format!("x.{ext}")) != ext {
+        return None;
+    }
+    let current = data.get("filename").and_then(|f| f.as_str()).unwrap_or("");
+    let name = match kept.and_then(|k| k.get("filename")).and_then(|f| f.as_str()) {
+        Some(f) => f.to_owned(),
+        // Kept before names were: the note's name now, if it has the same extension.
+        None if ext_of(current) == ext => current.to_owned(),
+        None => String::new(),
+    };
+    Some((path(data_dir, slug, number, &ext, version), ext, name))
+}
+
 /// When a note comes back to the agent: a date ("2026-11-25") or a condition ("when Loro
 /// updates"), as written. Returns (date in ms if it's one, the text).
 pub fn resurface(raw: &str) -> anyhow::Result<(Option<i64>, String)> {
@@ -98,5 +134,24 @@ mod tests {
         assert!(resurface("2026-11-25").unwrap().0.is_some());
         assert_eq!(resurface(" when Loro updates ").unwrap(), (None, "when Loro updates".into()));
         assert_eq!(size(2048), "2 KB");
+    }
+
+    #[test]
+    fn an_older_version_is_found_with_its_own_extension() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("notes/im")).unwrap();
+        for f in ["N-3.v1.md", "N-3.v2.csv", "N-3.v10.txt", "N-31.v1.log", "N-3.pdf"] {
+            std::fs::write(d.path().join("notes/im").join(f), f).unwrap();
+        }
+        let data = serde_json::json!({"ext": "pdf", "filename": "report.pdf", "versions": 2,
+            "older": {"2": {"ext": "csv", "filename": "rows.csv"}}});
+        let at =
+            |v| version_file(d.path(), "im", 3, &data, v).map(|(p, e, n)| (std::fs::read_to_string(p).unwrap(), e, n));
+        assert_eq!(at(2), Some(("N-3.v2.csv".into(), "csv".into(), "rows.csv".into())), "kept in the data");
+        assert_eq!(at(1), Some(("N-3.v1.md".into(), "md".into(), String::new())), "kept before: found by name");
+        assert_eq!(at(10).unwrap().0, "N-3.v10.txt");
+        assert_eq!(at(4), None);
+        let bad = serde_json::json!({"older": {"1": {"ext": "../../x"}}});
+        assert_eq!(version_file(d.path(), "im", 3, &bad, 1), None, "never outside the folder");
     }
 }

@@ -344,6 +344,14 @@ async fn devices_download_flow() {
     }
     let sum = s.http.get(s.url("/download/flow.sha256")).send().await.unwrap().text().await.unwrap();
     assert_eq!(sum.trim(), crate::builds::sha256_of(&b"\x7fELF flow"[..]).unwrap().0);
+    // The checksum is kept between requests (T-176), and follows a new flow at once.
+    std::fs::write(dir.path().join("flow.new"), b"\x7fELF flow 2").unwrap();
+    std::fs::rename(dir.path().join("flow.new"), &flow).unwrap();
+    let sum = s.http.get(s.url("/download/flow.sha256")).send().await.unwrap().text().await.unwrap();
+    assert_eq!(sum.trim(), crate::builds::sha256_of(&b"\x7fELF flow 2"[..]).unwrap().0);
+    let res = s.http.get(s.url("/download/flow")).send().await.unwrap();
+    assert_eq!(res.headers()["content-length"], "11");
+    assert_eq!(res.bytes().await.unwrap().as_ref(), b"\x7fELF flow 2");
 }
 
 /// The install script and Settings › Clients ask for the glibc the `flow` handed out needs, not the
