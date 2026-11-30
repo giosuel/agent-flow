@@ -225,9 +225,10 @@ pub const KEEP_MS: i64 = 7 * 24 * 3_600_000;
 
 /// Samples every minute into `machine_samples` (the first reading only sets the baseline).
 pub fn spawn_sampler(state: crate::web::AppState) {
-    tokio::spawn(async move {
+    let every = std::time::Duration::from_secs(60);
+    crate::background::supervise(state, "machine sampler", Some(every), move |state, beat| async move {
         let mut sampler = Sampler::default();
-        let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+        let mut tick = tokio::time::interval(every);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut first = true;
         loop {
@@ -236,6 +237,7 @@ pub fn spawn_sampler(state: crate::web::AppState) {
                 Ok(c) => c,
                 Err(e) => {
                     tracing::warn!("machine sample: {e:#}");
+                    beat.round();
                     continue;
                 }
             };
@@ -252,12 +254,14 @@ pub fn spawn_sampler(state: crate::web::AppState) {
                 tracing::warn!("machine sample: {e:#}");
             }
             if std::mem::take(&mut first) {
+                beat.round();
                 continue;
             }
             let now = crate::util::now_ms();
             if let Err(e) = state.db.call(move |c| store(c, now, &shares)).await {
                 tracing::warn!("machine sample: {e:#}");
             }
+            beat.round();
         }
     });
 }

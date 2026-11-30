@@ -139,12 +139,14 @@ async fn off(
 /// Every minute while it's on: restart it if it's gone (it continues its conversation), and read
 /// what's new in its conversations.
 pub fn spawn_watchdog(state: AppState) {
-    tokio::spawn(async move {
-        let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+    let every = std::time::Duration::from_secs(60);
+    crate::background::supervise(state, "consultant watchdog", Some(every), move |state, beat| async move {
+        let mut tick = tokio::time::interval(every);
         loop {
             tick.tick().await;
             let on = state.db.call(|c| consultant::is_on(c)).await.unwrap_or(false);
             if !on {
+                beat.round();
                 continue;
             }
             if !consultant::running(&state.config.data_dir()).await {
@@ -158,6 +160,7 @@ pub fn spawn_watchdog(state: AppState) {
             if let Err(e) = state.db.call(move |c| consultant::ingest(c, &root, &folder)).await {
                 tracing::warn!("the consultant's conversations: {e:#}");
             }
+            beat.round();
         }
     });
 }

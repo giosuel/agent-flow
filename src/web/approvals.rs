@@ -200,6 +200,40 @@ async fn decide(
         "deny" => false,
         _ => return Err(AppError::BadRequest("approve or deny".into())),
     };
+    // Deciding, doing it and recording it run in a task of their own. A client that went away
+    // halfway (a phone losing its signal) left the request approved with nothing done, which
+    // `flow` waited on until it gave up and a second press refused, or made a token nobody was
+    // handed (A-8). The request waits for it as long as it stays open.
+    let work = decide_now(state.clone(), actor.clone(), ip, code.clone(), approve);
+    let (what, outcome) = crate::background::detached(work).await??;
+    let now = crate::util::now_ms();
+    if f.back == "clients" {
+        let done = match (approve, outcome.0) {
+            (false, _) => "denied",
+            (true, true) => "approved",
+            (true, false) => "approve-failed",
+        };
+        return Ok(axum::response::Redirect::to(&format!("/settings?s=clients&done={done}")).into_response());
+    }
+    let a2 = state.db.call(move |c| approvals::by_code(c, &code)).await?.ok_or(AppError::NotFound)?;
+    render(ApprovePage {
+        nav: nav(&state, &actor, "/settings").await,
+        what,
+        details: details(&a2),
+        asked: crate::util::ago(a2.created_at, now),
+        outcome: Some(outcome),
+        a: a2,
+    })
+}
+
+/// Decides, does what was approved, and logs it. Returns what it was and how it went.
+async fn decide_now(
+    state: AppState,
+    actor: Actor,
+    ip: String,
+    code: String,
+    approve: bool,
+) -> AppResult<(String, (bool, String))> {
     let c2 = code.clone();
     let me = actor.person();
     let a = match state.db.call(move |c| approvals::decide(c, &c2, approve, me)).await {
@@ -227,24 +261,7 @@ async fn decide(
     let e = Entry::new(&actor, Via::Page, Action::Write, format!("approval {code} {verb}: {what} ({})", a.machine))
         .ip(Some(ip));
     activity::write(&state.db, e).await;
-    let now = crate::util::now_ms();
-    if f.back == "clients" {
-        let done = match (approve, outcome.0) {
-            (false, _) => "denied",
-            (true, true) => "approved",
-            (true, false) => "approve-failed",
-        };
-        return Ok(axum::response::Redirect::to(&format!("/settings?s=clients&done={done}")).into_response());
-    }
-    let a2 = state.db.call(move |c| approvals::by_code(c, &code)).await?.ok_or(AppError::NotFound)?;
-    render(ApprovePage {
-        nav: nav(&state, &actor, "/settings").await,
-        what,
-        details: details(&a2),
-        asked: crate::util::ago(a2.created_at, now),
-        outcome: Some(outcome),
-        a: a2,
-    })
+    Ok((what, outcome))
 }
 
 /// Does what `by` approved, in their name. Importing PRs asks GitHub first, outside the database.
@@ -330,8 +347,8 @@ async fn set_up(
     }
 }
 
-/// `flow status`: the server's version, and who the token belongs to.
-async fn status(Extension(actor): Extension<Actor>) -> Response {
+/// `flow status`: the server's version, who the token belongs to, and how its loops are.
+async fn status(State(state): State<AppState>, Extension(actor): Extension<Actor>) -> Response {
     if matches!(actor, Actor::Anonymous) {
         return json_error(StatusCode::UNAUTHORIZED, "sign in or send a token");
     }
@@ -342,7 +359,9 @@ async fn status(Extension(actor): Extension<Actor>) -> Response {
         // A person in a browser: their own name (it said "owner" for everyone).
         _ => json!({"kind": "owner", "name": actor.name()}),
     };
-    Json(json!({"version": env!("APP_VERSION"), "who": who})).into_response()
+    // The background loops, so one that stopped or hangs shows (A-15).
+    let loops = state.loops.status(crate::util::now_ms());
+    Json(json!({"version": env!("APP_VERSION"), "who": who, "loops": loops})).into_response()
 }
 
 /// `flow token list`: every token without its secret. For the owner's machines and the page.

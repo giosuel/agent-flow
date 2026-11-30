@@ -21,15 +21,15 @@ use crate::people;
 use crate::push::{self, Notification};
 
 pub fn spawn(state: AppState) {
-    let path = state.config.admin_socket();
-    tokio::spawn(async move {
-        if let Err(e) = listen(&state, &path).await {
+    crate::background::supervise(state, "admin socket", None, |state, beat| async move {
+        let path = state.config.admin_socket();
+        if let Err(e) = listen(&state, &path, &beat).await {
             tracing::warn!("no admin socket at {}: {e:#} (flow server setup won't reach this server)", path.display());
         }
     });
 }
 
-async fn listen(state: &AppState, path: &Path) -> anyhow::Result<()> {
+async fn listen(state: &AppState, path: &Path, beat: &crate::background::Beat) -> anyhow::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let dir = path.parent().context("the socket needs a folder")?;
     // Only a folder made here is closed to others; an existing one (a mistaken path such as /tmp)
@@ -43,8 +43,20 @@ async fn listen(state: &AppState, path: &Path) -> anyhow::Result<()> {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     tracing::info!("admin socket at {} (sudo flow server setup)", path.display());
     let me = rustix::process::geteuid().as_raw();
+    beat.round();
     loop {
-        let (stream, _) = listener.accept().await?;
+        // An error here is about one connection, or a passing shortage (out of file handles):
+        // the socket stays. Returning ended it, and `sudo flow server setup` with it, until a
+        // restart (A-7).
+        let stream = match listener.accept().await {
+            Ok((stream, _)) => stream,
+            Err(e) => {
+                tracing::warn!("admin socket: {e}");
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                continue;
+            }
+        };
+        beat.round();
         let state = state.clone();
         tokio::spawn(async move {
             if let Err(e) = handle(&state, stream, me).await {

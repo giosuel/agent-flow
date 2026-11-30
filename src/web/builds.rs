@@ -243,7 +243,7 @@ async fn upload(
     }
 
     // One upload at a time: each may take 2 GB of disk until it's checked.
-    let Ok(_uploading) = state.uploads.clone().try_lock_owned() else {
+    let Ok(uploading) = state.uploads.clone().try_lock_owned() else {
         return json_error(StatusCode::TOO_MANY_REQUESTS, "another build is uploading; try again in a minute");
     };
     // Stream the archive to a file first: builds are large, and nothing is kept unless it checks out.
@@ -307,7 +307,31 @@ async fn upload(
         Err(e) => return json_error(StatusCode::BAD_REQUEST, format!("{e:#}")),
     };
     let (manifest, entry) = manifest;
+    // From here the build is made: its files, then its record. That runs in a task of its own, so
+    // a client that goes away now can't leave files without a record (A-8, R1 07-1).
+    let made =
+        make_build(state, actor, q, project, features, built_at, tmp, manifest, entry, platform, needs, uploading);
+    crate::background::detached(made)
+        .await
+        .unwrap_or_else(|e| json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))
+}
 
+/// The second half of an upload: the checked archive becomes a build.
+#[allow(clippy::too_many_arguments)]
+async fn make_build(
+    state: AppState,
+    actor: Actor,
+    q: UploadQuery,
+    project: projects::Project,
+    features: Vec<Value>,
+    built_at: Option<time::OffsetDateTime>,
+    tmp: Incoming,
+    manifest: Manifest,
+    entry: String,
+    platform: String,
+    needs: Vec<String>,
+    _uploading: tokio::sync::OwnedMutexGuard<()>,
+) -> Response {
     let dir = builds_dir(&state).join(&q.product);
     if let Err(e) = tokio::fs::create_dir_all(&dir).await {
         return json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}"));

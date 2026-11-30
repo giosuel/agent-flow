@@ -157,6 +157,20 @@ async fn send(
 ) -> AppResult<Response> {
     actor.require_owner()?;
     let r = find(&state, slug, id).await?;
+    // The send runs in a task of its own: if the phone drops the connection while GitHub is still
+    // answering, it still finishes and is recorded, like a button press. Before, it stayed "being
+    // sent" for good (A-8, T-172). The request waits for it as long as it stays open.
+    crate::background::detached(send_now(state, actor, ip, r, f)).await?
+}
+
+/// The send itself, with its Log row.
+async fn send_now(
+    state: AppState,
+    actor: Actor,
+    ip: ClientIp,
+    r: records::Record,
+    f: DraftForm,
+) -> AppResult<Response> {
     let (data_dir, git_host) = env(&state);
     let e = Env { data_dir: &data_dir, git_host: &git_host };
     let who = actor.name();
@@ -165,6 +179,8 @@ async fn send(
             activity::write(&state.db, log(&actor, &ip, &r, format!("sent {}: {url}", r.short_id()))).await;
             Ok(back(&r, "sent"))
         }
+        // A second press while the first one sends: it did nothing, so no Log row of its own.
+        Err(err) if format!("{err:#}") == outgoing::SENDING_ALREADY => Ok(back(&r, "sending")),
         Err(err) => {
             tracing::warn!("sending {}: {err:#}", r.ref_id);
             activity::write(&state.db, log(&actor, &ip, &r, format!("sending {} failed: {err:#}", r.short_id()))).await;
@@ -395,6 +411,7 @@ pub fn notice(c: &rusqlite::Connection, r: &records::Record, code: &str) -> anyh
         }
         "asked" => (true, "Sent back to the agent with your note and your edits. It comes back here when the agent sends a new version.".into()),
         "dropped" => (true, "Dropped. Nothing was sent; the agent knows.".into()),
+        "sending" => (true, "It's being sent already: a press a moment ago did it. This one did nothing.".into()),
         "changed" => (false, "The draft changed since you opened it, so nothing was sent. This is the new version.".into()),
         "nonote" => (false, "Write what should change first. Nothing was sent.".into()),
         "failed" => {

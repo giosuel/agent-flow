@@ -824,6 +824,21 @@ pub fn missing_headings(template: &str, body: &str) -> Vec<String> {
 
 pub fn checks(conn: &Connection, r: &Record, p: &Pending<'_>) -> anyhow::Result<Vec<Check>> {
     let mut out = Vec::new();
+    // AgentFlow restarted while it was being sent (see `recover_interrupted`).
+    if p.data.get("interrupted_at").is_some() {
+        let repo = r.str("repo");
+        let link = match p.kind {
+            DraftType::Pr => (format!("{repo}'s pull requests"), format!("https://github.com/{repo}/pulls")),
+            DraftType::Issue => (format!("{repo}'s issues"), format!("https://github.com/{repo}/issues")),
+            DraftType::Comment | DraftType::Commits => (r.title.clone(), r.str("url").to_owned()),
+        };
+        out.push(Check {
+            ok: false,
+            text: "AgentFlow restarted while this was being sent. Before you send it again, look whether it got there:"
+                .into(),
+            link: Some(link),
+        });
+    }
     if let Some(t) = r.data.get("template").and_then(|t| t.get("text")).and_then(Value::as_str)
         && p.kind == DraftType::Pr
     {
@@ -1151,19 +1166,26 @@ pub async fn send(
     by: &str,
 ) -> anyhow::Result<String> {
     let (by1, by2) = (by.to_owned(), by.to_owned());
-    // Claim it, so a second press (or tab) can't send it twice.
+    // Claim it, so a second press (or tab) can't send it twice: in one transaction with the
+    // owner's edits, which go in with the claim or not at all.
     let r = db
         .call(move |c| {
-            let r = records::get(c, record_id)?;
+            let tx = c.transaction()?;
+            let r = records::get(&tx, record_id)?;
             if fingerprint(&r) != fingerprint_seen {
                 bail!("the draft changed since you opened it; look at it again");
             }
             let p = pending(&r).context("there's no draft here")?;
+            if p.state == "sending" {
+                bail!("{SENDING_ALREADY}");
+            }
             if p.state != "shown" {
                 bail!("the draft isn't waiting for you (it's {})", p.state);
             }
-            let r = save_edits(c, &r, &title, &body, &by1)?;
-            set_pending_state(c, &r, "sending", None, &by1)
+            claim(&tx, &r)?;
+            let r = save_edits(&tx, &records::get(&tx, record_id)?, &title, &body, &by1)?;
+            tx.commit()?;
+            Ok(r)
         })
         .await?;
     let result = push_and_post(env, poster, &r).await;
@@ -1197,6 +1219,76 @@ pub async fn send(
             Err(e)
         }
     }
+}
+
+/// What a second press of Send hears while the first one sends.
+pub const SENDING_ALREADY: &str = "it's being sent already";
+
+/// Marks the draft as being sent, if it still waits for the owner. The state is checked in the
+/// UPDATE itself, as in `actions::claim`: of two presses at once (a double tap, two tabs), each
+/// read "shown", and only one finds it so when it writes. Before, both went on to post it (NEW-1).
+/// A note that AgentFlow restarted during an earlier send goes with the claim.
+fn claim(conn: &Connection, r: &Record) -> anyhow::Result<()> {
+    let p = pending(r).context("there's no draft here")?;
+    let now = crate::util::now_ms();
+    let n = if p.kind.is_new() {
+        conn.execute(
+            "UPDATE records SET state = 'approved', data = json_remove(data, '$.interrupted_at'), updated_at = ?2
+             WHERE id = ?1 AND state = 'shown'",
+            rusqlite::params![r.id, now],
+        )?
+    } else {
+        conn.execute(
+            "UPDATE records
+             SET data = json_remove(json_set(data, '$.reply.state', 'sending'), '$.reply.interrupted_at'), updated_at = ?2
+             WHERE id = ?1 AND state = ?3 AND json_extract(data, '$.reply.state') = 'shown'",
+            rusqlite::params![r.id, now, r.state],
+        )?
+    };
+    if n == 0 {
+        bail!("{SENDING_ALREADY}");
+    }
+    Ok(())
+}
+
+/// Drafts that were being sent when AgentFlow stopped go back to the owner (T-172). Whether GitHub
+/// got them can't be told from here: the draft says so, and asks to look there before sending it
+/// again. Buttons are recovered the same way (`actions::recover_interrupted`).
+pub fn recover_interrupted(conn: &mut Connection) -> anyhow::Result<usize> {
+    let tx = conn.transaction()?;
+    let ids: Vec<i64> = {
+        let mut stmt = tx.prepare(
+            "SELECT id FROM records WHERE kind = 'contribution'
+               AND (state = 'approved' OR json_extract(data, '$.reply.state') = 'sending')",
+        )?;
+        stmt.query_map([], |row| row.get(0))?.collect::<Result<_, _>>()?
+    };
+    let mut n = 0;
+    for id in ids {
+        let r = records::get(&tx, id)?;
+        let Some(p) = pending(&r).filter(|p| p.state == "sending") else { continue };
+        let now = crate::util::now_ms();
+        let mut data = Map::new();
+        let state = if p.kind.is_new() {
+            data.insert("interrupted_at".into(), now.into());
+            Some("shown".to_owned())
+        } else {
+            let mut reply = p.data.clone();
+            reply.insert("state".into(), "shown".into());
+            reply.insert("interrupted_at".into(), now.into());
+            data.insert("reply".into(), Value::Object(reply));
+            None
+        };
+        records::update(&tx, &r, "agentflow", Patch { state, data, quiet: true, ..Default::default() })?;
+        let what = format!(
+            "AgentFlow restarted while {} was being sent. It may be on GitHub already: look there before sending it again.",
+            r.short_id()
+        );
+        records::event(&tx, Some(r.project_id), Some(r.id), "contribution.failed", &what, "github")?;
+        n += 1;
+    }
+    tx.commit()?;
+    Ok(n)
 }
 
 /// Returns where it was posted, and (for a new PR) the fork.
@@ -1335,6 +1427,8 @@ pub mod fake {
     pub struct FakePoster {
         pub posted: Mutex<Vec<Post>>,
         pub no_token: bool,
+        /// When set, "GitHub" answers a post only once a permit is added: a slow answer.
+        pub gate: Mutex<Option<std::sync::Arc<tokio::sync::Semaphore>>>,
     }
 
     impl Poster for FakePoster {
@@ -1358,7 +1452,13 @@ pub mod fake {
                     format!("https://github.com/{repo}/issues/{number}#issuecomment-{n}")
                 }
             };
-            Box::pin(async move { Ok(url) })
+            let gate = self.gate.lock().unwrap().clone();
+            Box::pin(async move {
+                if let Some(gate) = gate {
+                    let _ = gate.acquire().await;
+                }
+                Ok(url)
+            })
         }
     }
 }
@@ -1496,5 +1596,102 @@ mod tests {
         assert_eq!(number_of("https://github.com/o/r/pull/12"), Some(12));
         assert_eq!(number_of("https://github.com/o/r/issues/7#issuecomment-99"), Some(7));
         assert_eq!(number_of("https://github.com/o/r"), None);
+    }
+
+    /// AgentFlow stopped while two drafts were being sent: both go back to the owner, whose page
+    /// says to look on GitHub first, and the agent hears it (T-172). Before, they stayed "being
+    /// sent" for good, with no button left.
+    #[test]
+    fn drafts_being_sent_at_a_restart_go_back_to_the_owner() {
+        let db = crate::db::Db::open_memory();
+        db.call_blocking(|c| {
+            let p = crate::projects::create(c, "imaginarium", "Imaginarium", "t")?;
+            let make = |title: &str, state: &str, data: Value| {
+                let data = data.as_object().cloned().unwrap_or_default();
+                let new = NewRecord {
+                    kind: Some(Kind::Contribution),
+                    title: title.into(),
+                    state: Some(state.into()),
+                    data,
+                    ..Default::default()
+                };
+                records::create(c, p.id, "imaginarium", new)
+            };
+            let issue = make("Slow redo", "approved", json!({"type": "issue", "repo": "loro-dev/loro", "version": 1}))?;
+            let url = "https://github.com/loro-dev/loro/issues/1255";
+            let reply = json!({"type": "comment", "body": "Still on 1.17.", "state": "sending", "version": 1});
+            let sent = make(
+                "loro-dev/loro#1255: Undo",
+                "sent",
+                json!({"type": "issue", "repo": "loro-dev/loro", "number": 1255, "url": url, "reply": reply}),
+            )?;
+            let waiting = make("Fast undo", "shown", json!({"type": "issue", "repo": "loro-dev/loro", "version": 1}))?;
+
+            assert_eq!(recover_interrupted(c)?, 2);
+            for (id, link) in [(issue.id, "https://github.com/loro-dev/loro/issues"), (sent.id, url)] {
+                let r = records::get(c, id)?;
+                let p = pending(&r).unwrap();
+                assert_eq!(p.state, "shown", "{}", r.short_id());
+                let warned = checks(c, &r, &p)?
+                    .into_iter()
+                    .find(|k| k.text.starts_with("AgentFlow restarted while this was being sent"))
+                    .expect("the page says to look on GitHub first");
+                assert_eq!((warned.ok, warned.link.unwrap().1.as_str()), (false, link));
+            }
+            assert_eq!(records::get(c, sent.id)?.state, "sent", "the issue itself was sent long ago");
+            let r = records::get(c, waiting.id)?;
+            assert!(!checks(c, &r, &pending(&r).unwrap())?.iter().any(|k| k.text.starts_with("AgentFlow restarted")));
+            let told: i64 = c.query_row(
+                "SELECT count(*) FROM events WHERE kind = 'contribution.failed' AND summary LIKE 'AgentFlow restarted while C-%'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(told, 2, "the agent hears it");
+            assert_eq!(recover_interrupted(c)?, 0);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// Two presses of Send at once (a double tap, two tabs) each read the draft waiting: only the
+    /// first claim takes it, and the second posts nothing (NEW-1). The claim also takes away the
+    /// note an interrupted send left.
+    #[test]
+    fn of_two_presses_at_once_only_one_claims_the_draft() {
+        let db = crate::db::Db::open_memory();
+        db.call_blocking(|c| {
+            let p = crate::projects::create(c, "imaginarium", "Imaginarium", "t")?;
+            let data = json!({"type": "issue", "repo": "loro-dev/loro", "version": 1, "interrupted_at": 1});
+            let new = NewRecord {
+                kind: Some(Kind::Contribution),
+                title: "Slow redo".into(),
+                state: Some("shown".into()),
+                data: data.as_object().cloned().unwrap_or_default(),
+                ..Default::default()
+            };
+            let issue = records::create(c, p.id, "imaginarium", new)?;
+            let (first, second) = (records::get(c, issue.id)?, records::get(c, issue.id)?);
+            claim(c, &first)?;
+            assert_eq!(claim(c, &second).unwrap_err().to_string(), SENDING_ALREADY);
+            let now = records::get(c, issue.id)?;
+            assert_eq!(now.state, "approved");
+            assert!(now.data.get("interrupted_at").is_none(), "{}", now.data);
+
+            // A comment on one that's sent: its reply is claimed.
+            let reply =
+                json!({"type": "comment", "body": "Thanks", "state": "shown", "version": 1, "interrupted_at": 1});
+            let mut data = Map::new();
+            data.insert("reply".into(), reply);
+            let patch = Patch { state: Some("sent".into()), data, quiet: true, ..Default::default() };
+            let sent = records::update(c, &now, "owner", patch)?.0;
+            let (first, second) = (sent.clone(), sent);
+            claim(c, &first)?;
+            assert_eq!(claim(c, &second).unwrap_err().to_string(), SENDING_ALREADY);
+            let now = records::get(c, issue.id)?;
+            assert_eq!((now.state.as_str(), &now.data["reply"]["state"]), ("sent", &json!("sending")));
+            assert!(now.data["reply"].get("interrupted_at").is_none(), "{}", now.data);
+            Ok(())
+        })
+        .unwrap();
     }
 }

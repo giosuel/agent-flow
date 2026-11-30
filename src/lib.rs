@@ -5,6 +5,7 @@ pub mod actions;
 pub mod activity;
 pub mod approvals;
 pub mod auth;
+pub mod background;
 pub mod backup;
 pub mod blobs;
 pub mod builder;

@@ -187,10 +187,43 @@ pub fn status(config_path: &Path, args: &ClientArgs) -> anyhow::Result<()> {
                 paint(Tone::Bold, s["who"]["name"].as_str().unwrap_or("?"), on),
                 paint(Tone::Dim, &format!("({})", s["who"]["kind"].as_str().unwrap_or("?")), on)
             );
+            // The server's background loops: a line for each one that's wrong (older servers
+            // don't say).
+            if let Some(loops) = s["loops"].as_array().filter(|l| !l.is_empty()) {
+                let wrong = loops_wrong(loops);
+                if wrong.is_empty() {
+                    println!("{}{} running {}", key("loops"), loops.len(), paint(Tone::Good, "●", on));
+                }
+                for (i, (bad, line)) in wrong.iter().enumerate() {
+                    let tone = if *bad { Tone::Bad } else { Tone::Commit };
+                    println!("{}{}", key(if i == 0 { "loops" } else { "" }), paint(tone, line, on));
+                }
+            }
         }
         Err(e) => println!("{}{}", key(""), paint(Tone::Bad, &format!("unreachable: {e:#}"), on)),
     }
     Ok(())
+}
+
+/// The loops of `/api/status` that stopped, are late or panicked, as (bad, line).
+fn loops_wrong(loops: &[Value]) -> Vec<(bool, String)> {
+    loops
+        .iter()
+        .filter_map(|l| {
+            let name = l["name"].as_str().unwrap_or("?");
+            let quiet = crate::times::fmt_ms(l["quiet_s"].as_i64().unwrap_or(0) * 1000);
+            let panics = l["panics"].as_i64().unwrap_or(0);
+            if l["stopped"].as_bool() == Some(true) {
+                Some((true, format!("{name}: stopped (the server's log says why)")))
+            } else if l["late"].as_bool() == Some(true) {
+                Some((true, format!("{name}: no round for {quiet}")))
+            } else if panics > 0 {
+                Some((false, format!("{name}: started again after {panics} panic(s); see the Log")))
+            } else {
+                None
+            }
+        })
+        .collect()
 }
 
 /// Replaces this `flow` with the one the server hands out, checked against its checksum.
@@ -961,5 +994,25 @@ mod tests {
         assert_eq!(with_handbook_include(other, line).unwrap(), format!("# Mine\n\nBe brief.\n\n{line}\n"));
         assert_eq!(with_handbook_include(&format!("{line}\n"), line), None, "once");
         assert_eq!(with_handbook_include("", line).unwrap(), format!("{line}\n"));
+    }
+
+    /// `flow status` names the server's loops that stopped, hang or panicked; the rest is one line.
+    #[test]
+    fn flow_status_names_the_loops_that_are_wrong() {
+        let loops = json!([
+            {"name": "GitHub poller", "quiet_s": 20, "late": false, "stopped": false, "panics": 2},
+            {"name": "admin socket", "quiet_s": 0, "late": false, "stopped": true, "panics": 0},
+            {"name": "archiver", "quiet_s": 600, "late": false, "stopped": false, "panics": 0},
+            {"name": "backup", "quiet_s": 10800, "late": true, "stopped": false, "panics": 0},
+        ]);
+        let wrong = loops_wrong(loops.as_array().unwrap());
+        assert_eq!(
+            wrong,
+            [
+                (false, "GitHub poller: started again after 2 panic(s); see the Log".to_owned()),
+                (true, "admin socket: stopped (the server's log says why)".to_owned()),
+                (true, "backup: no round for 3 h".to_owned()),
+            ]
+        );
     }
 }

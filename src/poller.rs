@@ -19,7 +19,7 @@ use crate::{projects, prs};
 pub const EVERY: Duration = Duration::from_secs(180);
 
 pub fn spawn(state: AppState) {
-    tokio::spawn(async move {
+    crate::background::supervise(state, "GitHub poller", Some(EVERY), |state, beat| async move {
         let mut tick = tokio::time::interval(EVERY);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut round: u64 = 0;
@@ -35,6 +35,7 @@ pub fn spawn(state: AppState) {
                 tracing::warn!("contribution watch: {e:#}");
             }
             round += 1;
+            beat.round();
         }
     });
 }
