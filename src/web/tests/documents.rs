@@ -53,7 +53,8 @@ async fn the_owner_and_the_consultant_edit_the_handbook_and_agents_read_it() {
     // Written out as a file too.
     let file = std::fs::read_to_string(s.state.config.data_dir().join("handbook/MACHINE.md")).unwrap();
     assert!(file.contains("127.0.0.1"));
-    assert!(get("/handbook?f=MACHINE.md&history=1").await.contains("owner: Ports"));
+    // The revision is by the person who saved it (it said "owner" for everyone).
+    assert!(get("/handbook?f=MACHINE.md&history=1").await.contains("giosuel: Ports"));
     let preview = s
         .http
         .post(s.url("/handbook/preview"))
