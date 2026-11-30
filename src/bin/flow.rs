@@ -95,7 +95,7 @@ enum Command {
     Contribute(cli::ContributeArgs),
     /// Run a build or test on a build server (agents): `flow remote --name "Release build" -- cargo build --release`.
     /// Copies only what changed, prints the output as it comes, exits with the command's exit code
-    /// (75: the server is offline, build here instead).
+    /// (75: the build server or AgentFlow can't be reached, build here instead).
     Remote(cli::RemoteArgs),
     /// Run a build or test and log how long it took (agents): `flow time --on T-12 -- cargo
     /// test --workspace`. Measures wall time, CPU and peak memory, prints them, logs them on the

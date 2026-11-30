@@ -782,9 +782,9 @@ pub struct RemoteArgs {
 }
 
 /// Runs a build or test on a build server and prints its output as it comes; exits with its exit
-/// code. Exit code 75 means the server is offline: build here instead. Exit code 78 means the
-/// project has no build server picked; the message names the builders that are online, for
-/// `--server`.
+/// code. Exit code 75 means the build server (or AgentFlow) can't be reached: build here instead.
+/// Exit code 78 means the project has no build server picked; the message names the builders that
+/// are online, for `--server`.
 #[derive(Args)]
 pub struct NoteArgs {
     #[command(flatten)]
@@ -923,7 +923,7 @@ pub fn time(config_path: &Path, a: TimeArgs) -> anyhow::Result<i32> {
     let wall_ms = start.elapsed().as_millis() as i64;
     let cpu_ms = children_cpu_ms();
     let peak_mb = (peak.load(std::sync::atomic::Ordering::Relaxed) / 1024) as i64;
-    let code = status.code().unwrap_or(1);
+    let code = exit_code(status);
     eprintln!(
         "flow time: wall {}, CPU {}, peak {} (sampled), exit {code}",
         crate::times::fmt_wall(wall_ms),
@@ -937,6 +937,13 @@ pub fn time(config_path: &Path, a: TimeArgs) -> anyhow::Result<i32> {
         Err(e) => eprintln!("flow time: not logged: {e:#}"),
     }
     Ok(code)
+}
+
+/// A command's exit code as a shell gives it: 128 + the signal for one that was killed (an OOM
+/// kill in a memory scope is 137), so it isn't taken for a compile error's 1 (08-8).
+fn exit_code(status: std::process::ExitStatus) -> i32 {
+    use std::os::unix::process::ExitStatusExt;
+    status.code().or_else(|| status.signal().map(|s| 128 + s)).unwrap_or(1)
 }
 
 pub fn remote(config_path: &Path, a: RemoteArgs) -> anyhow::Result<i32> {
@@ -965,14 +972,18 @@ pub fn remote(config_path: &Path, a: RemoteArgs) -> anyhow::Result<i32> {
         // anyway, so nothing travels for it. An SSH builder (or an older server that doesn't
         // say) gets one only when it's a daemon.
         match crate::snapshot::target(&client, a.server.as_deref()) {
-            Some((kind, false, _)) if kind == "daemon" => {
+            Err(e) => {
+                eprintln!("{}", crate::ui::note(&format!("· AgentFlow can't be reached ({e:#}); build here instead")));
+                return Ok(75);
+            }
+            Ok(Some((kind, false, _))) if kind == "daemon" => {
                 eprintln!("the build server is offline; build here instead");
                 return Ok(75);
             }
-            Some((kind, true, base)) if kind == "daemon" => {
+            Ok(Some((kind, true, base))) if kind == "daemon" => {
                 (top.clone(), sub, Some(crate::snapshot::upload(&client, &top, &base)?))
             }
-            _ => (top, sub, None),
+            Ok(_) => (top, sub, None),
         }
     };
     let body = serde_json::json!({
@@ -989,8 +1000,22 @@ pub fn remote(config_path: &Path, a: RemoteArgs) -> anyhow::Result<i32> {
         b["dir"] = serde_json::json!(dir);
         b
     };
-    let res =
-        client.http.post(format!("{}/api/remote/jobs", client.base)).bearer_auth(&client.token).json(&body).send()?;
+    let res = match client
+        .http
+        .post(format!("{}/api/remote/jobs", client.base))
+        .bearer_auth(&client.token)
+        .json(&body)
+        .send()
+    {
+        Ok(res) => res,
+        // Not reached at all, so no job was made: building here is safe, as when the builder is
+        // offline (08-8).
+        Err(e) if e.is_connect() => {
+            eprintln!("{}", crate::ui::note(&format!("· AgentFlow can't be reached ({e}); build here instead")));
+            return Ok(75);
+        }
+        Err(e) => return Err(e.into()),
+    };
     let status = res.status();
     let v: serde_json::Value = res.json().unwrap_or(serde_json::Value::Null);
     if status == reqwest::StatusCode::SERVICE_UNAVAILABLE {
@@ -1614,6 +1639,14 @@ fn sweep_builds(cache_root: &Path, keep: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 08-8: a killed command's code says so.
+    #[test]
+    fn a_killed_command_exits_with_its_signal() {
+        let run = |script: &str| exit_code(std::process::Command::new("sh").args(["-c", script]).status().unwrap());
+        assert_eq!(run("kill -9 $$"), 137);
+        assert_eq!(run("exit 3"), 3);
+    }
 
     /// T-234: `flow run lituus 28` before #28 existed started #9, whose name holds "1028".
     #[test]

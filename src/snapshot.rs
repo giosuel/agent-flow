@@ -136,15 +136,27 @@ pub struct Uploaded {
     pub sent_files: usize,
 }
 
-/// Where a job would run: (`kind`, online) of the builder, None when the server doesn't say.
-pub fn target(client: &Client, server: Option<&str>) -> Option<(String, bool, String)> {
-    let v =
-        client.get(&format!("/api/remote/base{}", server.map(|s| format!("?server={s}")).unwrap_or_default())).ok()?;
-    Some((
+/// Where a job would run: (`kind`, online, the commit it has) of the builder; None when the server
+/// doesn't say (an older one). An error when AgentFlow can't be reached at all, which isn't "the
+/// server doesn't say": the job would go without a snapshot and be refused for it (08-8).
+pub fn target(client: &Client, server: Option<&str>) -> anyhow::Result<Option<(String, bool, String)>> {
+    let v = match client.get(&format!("/api/remote/base{}", server.map(|s| format!("?server={s}")).unwrap_or_default()))
+    {
+        Ok(v) => v,
+        Err(e) if unreachable(&e) => return Err(e),
+        Err(_) => return Ok(None),
+    };
+    Ok(Some((
         v["kind"].as_str().unwrap_or("").to_owned(),
         v["online"].as_bool().unwrap_or(false),
         v["commit"].as_str().unwrap_or("").to_owned(),
-    ))
+    )))
+}
+
+/// Whether a request failed for want of an answer (no connection, or none in time) rather than
+/// with one.
+pub fn unreachable(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.downcast_ref::<reqwest::Error>().is_some_and(|r| r.is_connect() || r.is_timeout()))
 }
 
 pub fn upload(client: &Client, top: &Path, base: &str) -> anyhow::Result<Uploaded> {
@@ -265,6 +277,17 @@ pub fn fetch_results(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 08-8: no answer at all is told apart from an answer that refuses.
+    #[test]
+    fn an_unreachable_server_is_told_apart() {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", closed.local_addr().unwrap());
+        drop(closed);
+        let client = Client::with_token(&url, "af_prj_x");
+        assert!(target(&client, None).is_err(), "nobody listens there");
+        assert!(!unreachable(&anyhow::anyhow!("404 Not Found: request failed")));
+    }
 
     /// 08-6: packs, bundles and results are written next to the user's cache, not to /tmp.
     #[test]

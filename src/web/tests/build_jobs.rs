@@ -85,7 +85,7 @@ async fn jobs_run_on_a_builder_and_bring_back_what_was_asked() {
             let (top, sub, up) = tokio::task::spawn_blocking(move || {
                 let client = crate::cli::Client::with_token(&base, &t2);
                 let (top, sub) = crate::snapshot::top_of(&d2).unwrap();
-                let up = match crate::snapshot::target(&client, None) {
+                let up = match crate::snapshot::target(&client, None).unwrap() {
                     Some((_, true, base)) => Some(crate::snapshot::upload(&client, &top, &base).unwrap()),
                     _ => None,
                 };
