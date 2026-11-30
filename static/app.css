@@ -208,7 +208,6 @@ ol.history { padding-left: 0; list-style: none; font-size: var(--fs-sm); color: 
 .hist-chip b { font-weight: 500; color: var(--ink); }
 .hist-chip.acc { background: var(--soft); border-color: var(--accent-line); color: var(--chip-accent-ink); }
 .hist-v { font-size: var(--fs-sub); color: var(--chip-accent-ink); }
-}
 .warn-card { border-color: var(--warn-line); }
 
 /* Titles in lists read as text; the accent shows on hover. */
