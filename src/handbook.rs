@@ -192,7 +192,14 @@ pub fn save(
     if text.len() > MAX_FILE {
         return Err(anyhow::anyhow!("a handbook file can be {} KB at most", MAX_FILE / 1024).into());
     }
-    let cur = read(conn, path).ok();
+    // The version check and the next revision's number are read inside the transaction that
+    // writes: read before it, two saves of one file at once both passed the check and took the
+    // same number, and the later one replaced the earlier without the "newer version" refusal.
+    crate::db::atomic(conn, |tx| save_in(tx, path, version, &text, author, what))
+}
+
+fn save_in(tx: &Connection, path: &str, version: &str, text: &str, author: &str, what: &str) -> Result<i64, SaveError> {
+    let cur = read(tx, path).ok();
     match &cur {
         Some(c) if c.version() != version => return Err(SaveError::Stale),
         Some(c) if c.text == text => return Err(SaveError::Unchanged),
@@ -201,7 +208,6 @@ pub fn save(
     }
     let rev = cur.as_ref().map(|c| c.rev).unwrap_or(0) + 1;
     let now = now_ms();
-    let tx = conn.unchecked_transaction()?;
     tx.execute(
         "INSERT INTO handbook_revs (path, rev, at, author, what, text) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         params![path, rev, now, author, what, text],
@@ -215,7 +221,6 @@ pub fn save(
             params![path, text, rev, now, author, what],
         )?;
     }
-    tx.commit()?;
     Ok(rev)
 }
 
@@ -248,11 +253,15 @@ pub fn save_bin(conn: &Connection, path: &str, bytes: &[u8], author: &str, what:
     if bytes.len() > MAX_BIN {
         bail!("a binary handbook file can be {} MB at most", MAX_BIN / 1024 / 1024);
     }
+    // The next revision's number is read inside the transaction, as in `save`.
+    crate::db::atomic(conn, |tx| save_bin_in(tx, path, bytes, author, what))
+}
+
+fn save_bin_in(tx: &Connection, path: &str, bytes: &[u8], author: &str, what: &str) -> anyhow::Result<i64> {
     let rev: i64 =
-        conn.query_row("SELECT rev FROM handbook_files WHERE path = ?1", [path], |r| r.get(0)).optional()?.unwrap_or(0)
+        tx.query_row("SELECT rev FROM handbook_files WHERE path = ?1", [path], |r| r.get(0)).optional()?.unwrap_or(0)
             + 1;
     let now = now_ms();
-    let tx = conn.unchecked_transaction()?;
     tx.execute(
         "INSERT INTO handbook_revs (path, rev, at, author, what, text, bin) VALUES (?1, ?2, ?3, ?4, ?5, '', ?6)",
         params![path, rev, now, author, what, bytes],
@@ -262,7 +271,6 @@ pub fn save_bin(conn: &Connection, path: &str, bytes: &[u8], author: &str, what:
          ON CONFLICT (path) DO UPDATE SET text = '', bin = ?2, rev = ?3, updated_at = ?4, author = ?5, what = ?6",
         params![path, bytes, rev, now, author, what],
     )?;
-    tx.commit()?;
     Ok(rev)
 }
 

@@ -298,7 +298,8 @@ async fn save(
     let mine = form.text.replace("\r\n", "\n");
     let res = state
         .db
-        .call(move |c| {
+        // One write: the file is merged against the version that the save then replaces.
+        .write(move |c| {
             let cur = handbook::read(c, &form.f)?;
             let (text, taken) = if form.base_rev == cur.rev {
                 (mine, Vec::new())

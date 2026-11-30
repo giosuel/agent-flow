@@ -56,6 +56,11 @@ pub fn set(conn: &Connection, project_id: i64, text: &str, author: &str, what: &
             MAX_BYTES / 1024
         );
     }
+    // The revision's number, the revision, the document and its event: one unit.
+    crate::db::atomic(conn, |conn| set_in(conn, project_id, &text, author, what))
+}
+
+fn set_in(conn: &Connection, project_id: i64, text: &str, author: &str, what: &str) -> anyhow::Result<(Doc, bool)> {
     let old = get(conn, project_id)?;
     if old.text == text {
         return Ok((old, false));
