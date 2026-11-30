@@ -960,6 +960,18 @@ document.addEventListener("change", (e) => {
     }
     const doc = new DOMParser().parseFromString(html, "text/html");
     const content = doc.querySelector("[data-dlg-content]");
+    // The dialog it was sent from was closed meanwhile (Esc doesn't ask once it's sent, T-193): its
+    // answer opens nothing again and never takes the place of another dialog's content, with what
+    // was typed there. Saved, that's all; refused, it says so, since the dialog is gone.
+    if (post && box && d !== box) {
+      const back = content && content.querySelector("form[data-unsaved]");
+      if (res.ok && !back) return true;
+      const why = back && content.querySelector(".notice:not(.ok) span");
+      if (why) window.afDialog({ title: "Couldn't save", text: why.textContent.trim() });
+      else if (back) window.afDialog({ title: "Couldn't save", text: "It was changed meanwhile. Nothing was saved." });
+      else window.afRefused(html, res.status, false);
+      return false;
+    }
     if (!content) {
       if (post && !res.ok) { window.afRefused(html, res.status, !box || d === box); return false; }
       if (post) saved(d);
