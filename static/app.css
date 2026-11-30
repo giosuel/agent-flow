@@ -274,6 +274,9 @@ ol.history { padding-left: 0; list-style: none; font-size: var(--fs-sm); color: 
   /* The nav scrolls sideways on the phone; fade its right edge so that shows. */
   .nav { -webkit-mask-image: linear-gradient(to right, black 85%, transparent); mask-image: linear-gradient(to right, black 85%, transparent); padding-right: 24px; }
   .split { flex-direction: column; flex-wrap: nowrap; align-items: stretch; }
+  /* In a column the columns' flex-basis would be a height: the main part at least 640 px tall, and
+     a record's Linked records a screen below a short text (09-7). They are as tall as they hold. */
+  .split > .split-main, .split > .split-side { flex: none; }
   /* On a project's page: open questions and the agent before the long overview. */
   .split.proj .split-side { order: -1; }
 }
