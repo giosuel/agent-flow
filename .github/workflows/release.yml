@@ -87,9 +87,15 @@ jobs:
           git fetch --force origin "refs/tags/$TAG:refs/tags/$TAG"
           (cd dist && sha256sum * > SHA256SUMS)
           # The tag's message is the release's title (its first line) and notes (D-254); GitHub's
-          # list of merged PRs follows them.
-          title="$(git tag -l --format='%(contents:subject)' "$TAG")"
-          git tag -l --format='%(contents:body)' "$TAG" > notes.md
+          # list of merged PRs follows them. A tag pushed by hand without a message (lightweight)
+          # has none: git would give its commit's message instead.
+          if [ "$(git cat-file -t "$TAG")" = tag ]; then
+            title="$(git tag -l --format='%(contents:subject)' "$TAG")"
+            git tag -l --format='%(contents:body)' "$TAG" > notes.md
+          else
+            title="$TAG"
+            : > notes.md
+          fi
           flags=(--verify-tag --title "${title:-$TAG}" --notes-file notes.md --generate-notes)
           if [[ "$TAG" == *-* ]]; then flags+=(--prerelease); fi
           gh release create "$TAG" "${flags[@]}" dist/*

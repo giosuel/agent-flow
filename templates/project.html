@@ -195,7 +195,7 @@
     {% if tags.is_empty() %}<p class="sub">{% if repo.is_empty() %}No repository yet.{% else %}No tags in {{ repo }} yet.{% endif %}</p>
     {% else %}<ul class="rows rel-tags">{% for t in tags %}<li class="item-row dense"><a class="mono rel-tag" href="{{ t.url }}">{{ t.name }}</a><span class="ttl"><span>{{ t.title }}</span></span><span class="sub">{{ t.when }}</span></li>{% endfor %}</ul>{% endif %}
   </div>
-  {% if tags_total > tags.len() as i64 %}<div class="card-foot"><a class="act" href="https://github.com/{{ repo }}/tags">All {{ tags_total }} tags</a></div>{% endif %}
+  {% if tags_total > tags.len() as i64 %}<div class="card-foot"><a class="act" href="https://github.com/{{ repo }}/tags">All {{ tags_total }}{% if tags_total >= crate::github::TAGS_READ %}+{% endif %} tags</a></div>{% endif %}
 </section>
 </aside>
 </div>

@@ -47,6 +47,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/034_people.sql"),
     include_str!("../migrations/035_repo_tags.sql"),
     include_str!("../migrations/036_people.sql"),
+    include_str!("../migrations/037_prs.sql"),
 ];
 
 const POOL_SIZE: usize = 6;
@@ -288,6 +289,43 @@ mod tests {
         let db = Db::open(&path).unwrap();
         let v: i64 = db.call_blocking(|c| Ok(c.query_row("PRAGMA user_version", [], |r| r.get(0))?)).unwrap();
         assert_eq!(v as usize, MIGRATIONS.len());
+    }
+
+    /// The PRs migration on a database from before it: Merge buttons from before PRs were merged
+    /// on GitHub can't be pressed any more (D-294, 03-2), and the tags kept are those of the
+    /// project's repository (03-4).
+    #[test]
+    fn upgrading_withdraws_old_merge_buttons_and_keeps_tags_with_their_repository() {
+        let ours = MIGRATIONS.iter().position(|m| m.starts_with("-- Pull requests and tags")).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = open_connection(&dir.path().join("flow.db")).unwrap();
+        for sql in &MIGRATIONS[..ours] {
+            c.execute_batch(sql).unwrap();
+        }
+        c.execute_batch(&format!(
+            "PRAGMA user_version = {ours};
+             INSERT INTO projects (slug, name, created_at, repo) VALUES ('v', 'V', 0, 'o/a');
+             INSERT INTO records (project_id, kind, number, title, state, author, created_at, updated_at)
+               VALUES (1, 'pr', 48, 'PR 48', 'open', 'v', 0, 0);
+             INSERT INTO actions (record_id, label, kind, command, added_by, created_at, state) VALUES
+               (1, 'Merge', 'merge', 'gh pr merge 48 -R o/a --merge --delete-branch', 'agentflow', 0, 'waiting'),
+               (1, 'Merge', 'merge', 'gh pr merge 48 -R o/a --merge --delete-branch', 'agentflow', 0, 'done'),
+               (1, 'Deploy', 'other', 'make deploy', 'v', 0, 'waiting');
+             INSERT INTO repo_tags (project_id, name, at) VALUES (1, 'v0.1.0', 1);"
+        ))
+        .unwrap();
+        migrate(&mut c).unwrap();
+        let states: Vec<String> = c
+            .prepare("SELECT state FROM actions ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(states, ["withdrawn", "done", "waiting"], "only the old Merge that could still be pressed");
+        assert_eq!(crate::prs::repo_tags(&c, 1, 8).unwrap().1, 1, "o/a's tag");
+        c.execute("UPDATE projects SET repo = 'o/b' WHERE id = 1", []).unwrap();
+        assert_eq!(crate::prs::repo_tags(&c, 1, 8).unwrap().1, 0, "o/a's tag isn't o/b's");
     }
 
     /// Two writers at once: a transaction that reads before it writes waits for the other one.

@@ -38,6 +38,29 @@ pub fn sync(
         "closed" => "closed",
         _ => "open",
     };
+    let existing = records::try_find(
+        conn,
+        &records::RecordRef { project: Some(project.slug.clone()), kind: Kind::Pr, number: info.number },
+        None,
+    )?;
+    // PR numbers are per repository (T-157): after the project moved to another repository, its
+    // #12 is another PR, and the old one's record keeps its history, links and releases. A
+    // repository renamed on GitHub keeps its PRs: the same one is taken under the new name.
+    if let Some(old) = &existing {
+        let was = old.str("repo");
+        if !was.is_empty() && !was.eq_ignore_ascii_case(repo) && !same_pr(old, info) {
+            anyhow::bail!(
+                "PR-{n} is {was}#{n}, so {repo}#{n} isn't followed here (PR numbers are per repository)",
+                n = info.number
+            );
+        }
+    }
+    // GitHub answers "unknown" while it works out whether a PR conflicts, which it does again for
+    // every open PR after each merge: what it said last stays until it knows (03-8).
+    let mergeable = match &existing {
+        Some(old) if info.mergeable == "unknown" && !old.str("mergeable").is_empty() => old.str("mergeable").to_owned(),
+        _ => info.mergeable.clone(),
+    };
     let mut data = Map::new();
     data.insert("repo".into(), repo.into());
     data.insert("url".into(), info.url.clone().into());
@@ -47,16 +70,11 @@ pub fn sync(
         data.insert("head_sha".into(), info.head_sha.clone().into());
     }
     data.insert("draft".into(), info.draft.into());
-    data.insert("mergeable".into(), info.mergeable.clone().into());
+    data.insert("fork".into(), info.fork.into());
+    data.insert("mergeable".into(), mergeable.clone().into());
     data.insert("ci".into(), info.ci.clone().into());
 
-    let existing = records::try_find(
-        conn,
-        &records::RecordRef { project: Some(project.slug.clone()), kind: Kind::Pr, number: info.number },
-        None,
-    )?;
     let Some(old) = existing else {
-        // Seen for the first time: nothing to announce yet.
         let r = records::create(
             conn,
             project.id,
@@ -71,14 +89,24 @@ pub fn sync(
             },
         )?;
         link_by_branch(conn, project.id, &r, &info.head, author)?;
-        return Ok((r, SyncResult { created: true, merged: state == "merged", ..Default::default() }));
+        // Seen for the first time: a PR that conflicts or fails CI already is news for its agent
+        // (the poller finds a PR up to three minutes after it was opened, 03-5). Not a draft's, and
+        // not for older PRs brought in by import, which the agent hears of in one line.
+        let news = state == "open" && !info.draft && author != "import";
+        let first = SyncResult {
+            ci_failed: news && info.ci == "failing",
+            conflicted: news && mergeable == "conflicting",
+            ..Default::default()
+        };
+        announce(conn, project, &r, &first, author)?;
+        return Ok((r, SyncResult { created: true, merged: state == "merged", ..first }));
     };
     let was_ready = merge_ready(&old).is_ok();
     let mut result = SyncResult {
         merged: state == "merged" && old.state != "merged",
         closed: state == "closed" && old.state != "closed",
         ci_failed: info.ci == "failing" && old.str("ci") != "failing",
-        conflicted: state == "open" && info.mergeable == "conflicting" && old.str("mergeable") != "conflicting",
+        conflicted: state == "open" && mergeable == "conflicting" && old.str("mergeable") != "conflicting",
         ..Default::default()
     };
     // The revision keeps what changed; the events below say what matters (merged, closed, CI).
@@ -92,8 +120,13 @@ pub fn sync(
     result.became_mergeable = !was_ready && merge_ready(&r).is_ok();
     link_by_branch(conn, project.id, &r, &info.head, author)?;
     withdraw_merge_buttons(conn, &r)?;
-    // The agent hears about what GitHub did to its PR, and fixes a conflict before the owner
-    // merges on GitHub (Q-37).
+    announce(conn, project, &r, &result, author)?;
+    Ok((r, result))
+}
+
+/// The agent hears about what GitHub did to its PR, and fixes a conflict before the owner merges
+/// on GitHub (Q-37).
+fn announce(conn: &Connection, project: &Project, r: &Record, result: &SyncResult, author: &str) -> anyhow::Result<()> {
     for (happened, kind, what) in [
         (result.merged, "pr.merged", format!("#{} merged: {}", r.number, r.title)),
         (result.closed, "pr.closed", format!("#{} closed without merging", r.number)),
@@ -108,7 +141,54 @@ pub fn sync(
             records::event(conn, Some(project.id), Some(r.id), kind, &what, author)?;
         }
     }
-    Ok((r, result))
+    if result.merged {
+        tell_stacked(conn, project, r, author)?;
+    }
+    Ok(())
+}
+
+/// The open PRs still based on a PR's branch after it merged: GitHub moves them onto its base only
+/// when the branch is deleted, so each one's agent hears to retarget it (03-3). In a poll round the
+/// open PRs are read before the merged one, so a PR GitHub did move is on its new base already.
+fn tell_stacked(conn: &Connection, project: &Project, merged: &Record, author: &str) -> anyhow::Result<()> {
+    let (head, into) = (merged.str("head"), merged.str("base"));
+    if head.is_empty() || is_main_branch(head) || merged.data.get("fork").and_then(Value::as_bool).unwrap_or(false) {
+        return Ok(());
+    }
+    let open = records::query(
+        conn,
+        &Query {
+            project_id: Some(project.id),
+            kinds: vec![Kind::Pr],
+            states: vec!["open".into()],
+            limit: 0,
+            ..Default::default()
+        },
+    )?;
+    for r in open.iter().filter(|r| r.str("base") == head && r.id != merged.id) {
+        records::event(
+            conn,
+            Some(project.id),
+            Some(r.id),
+            "pr.retarget",
+            &format!(
+                "#{n} is still based on {head}, which #{m} merged into {into}: retarget it (`gh pr edit {n} --base {into}`)",
+                n = r.number,
+                m = merged.number
+            ),
+            author,
+        )?;
+    }
+    Ok(())
+}
+
+/// Whether `info`, from another repository than the record's, is the record's PR under the
+/// repository's new name: the same branch, at the same commit or with the same title.
+fn same_pr(old: &Record, info: &PrInfo) -> bool {
+    let head = old.str("head");
+    !head.is_empty()
+        && head == info.head
+        && (old.title == info.title || (!info.head_sha.is_empty() && old.str("head_sha") == info.head_sha))
 }
 
 /// A repository's main line: where a PR that isn't stacked on another open PR must point.
@@ -122,7 +202,11 @@ pub fn is_main_branch(base: &str) -> bool {
 pub fn ready_in_order(o: &Ordered) -> Result<(), String> {
     merge_ready(&o.record)?;
     if o.after.is_none() && !o.base_ok {
-        return Err(format!("based on {}, which isn't main and has no open PR", o.record.str("base")));
+        let base = o.record.str("base");
+        return Err(match &o.merged_base {
+            Some((n, into)) => format!("based on {base} (merged in #{n}): retarget it to {into}"),
+            None => format!("based on {base}, which isn't main and has no open PR"),
+        });
     }
     Ok(())
 }
@@ -343,9 +427,11 @@ pub struct Ordered {
     pub position: usize,
     /// The open PR this one is based on, which must be merged first.
     pub after: Option<i64>,
-    /// At the bottom of the order: whether it points at main (or at the branch of a PR just merged,
-    /// which GitHub moves onto main).
+    /// At the bottom of the order: whether it points at main.
     pub base_ok: bool,
+    /// At the bottom and not on main: the merged PR whose branch it is still based on, and where
+    /// that PR went (03-3).
+    pub merged_base: Option<(i64, String)>,
 }
 
 /// Open PRs in merge order: a PR based on another PR's branch comes after it. Independent stacks
@@ -362,8 +448,22 @@ pub fn merge_order(conn: &Connection, project_id: i64) -> anyhow::Result<Vec<Ord
         },
     )?;
     open.sort_by_key(|r| r.number);
-    let by_head: HashMap<String, i64> = open.iter().map(|r| (r.str("head").to_owned(), r.number)).collect();
-    let merged_heads: std::collections::HashSet<String> = records::query(
+    // Only this repository's own branches can be another PR's base. A fork's branch is in another
+    // repository, even when it's called like one here: a fork's PR from its main would otherwise be
+    // the base of every PR (T-169). A head called main is left out for records from before the
+    // fork flag.
+    let by_head: HashMap<String, i64> = open
+        .iter()
+        .filter(|r| {
+            let head = r.str("head");
+            !head.is_empty() && !is_main_branch(head) && !r.data.get("fork").and_then(Value::as_bool).unwrap_or(false)
+        })
+        .map(|r| (r.str("head").to_owned(), r.number))
+        .collect();
+    // A PR based on a merged PR's branch isn't on main: GitHub moves it onto the merged PR's base
+    // only when the branch is deleted, which merging on GitHub doesn't do by itself, and merging it
+    // as it is merges it into that branch (03-3, T-171). Which PR merged the branch says what to do.
+    let mut merged = records::query(
         conn,
         &Query {
             project_id: Some(project_id),
@@ -372,13 +472,16 @@ pub fn merge_order(conn: &Connection, project_id: i64) -> anyhow::Result<Vec<Ord
             limit: 0,
             ..Default::default()
         },
-    )?
-    .iter()
-    .map(|r| r.str("head").to_owned())
-    .collect();
+    )?;
+    merged.sort_by_key(|r| r.number);
+    let merged_heads: HashMap<String, (i64, String)> = merged
+        .iter()
+        .filter(|r| !r.data.get("fork").and_then(Value::as_bool).unwrap_or(false))
+        .map(|r| (r.str("head").to_owned(), (r.number, r.str("base").to_owned())))
+        .collect();
     let base_ok = |r: &Record| {
         let b = r.str("base");
-        b.is_empty() || is_main_branch(b) || merged_heads.contains(b)
+        b.is_empty() || is_main_branch(b)
     };
     let parent = |r: &Record| by_head.get(r.str("base")).copied().filter(|&n| n != r.number);
     let mut out = Vec::new();
@@ -394,7 +497,13 @@ pub fn merge_order(conn: &Connection, project_id: i64) -> anyhow::Result<Vec<Ord
         if !placed.insert(r.number) {
             return;
         }
-        out.push(Ordered { record: r.clone(), position: out.len() + 1, after: parent(r), base_ok: false });
+        out.push(Ordered {
+            record: r.clone(),
+            position: out.len() + 1,
+            after: parent(r),
+            base_ok: false,
+            merged_base: None,
+        });
         for child in open.iter().filter(|c| parent(c) == Some(r.number)) {
             place(child, open, parent, placed, out);
         }
@@ -406,39 +515,61 @@ pub fn merge_order(conn: &Connection, project_id: i64) -> anyhow::Result<Vec<Ord
     for r in &open {
         if !placed.contains(&r.number) {
             placed.insert(r.number);
-            out.push(Ordered { record: r.clone(), position: out.len() + 1, after: parent(r), base_ok: false });
+            out.push(Ordered {
+                record: r.clone(),
+                position: out.len() + 1,
+                after: parent(r),
+                base_ok: false,
+                merged_base: None,
+            });
         }
     }
     for o in &mut out {
         o.base_ok = base_ok(&o.record);
+        if o.after.is_none() && !o.base_ok {
+            o.merged_base = merged_heads.get(o.record.str("base")).cloned();
+        }
     }
     Ok(out)
 }
 
-/// A repository's tags as GitHub has them now, in place of those kept before.
-pub fn set_repo_tags(c: &Connection, project_id: i64, tags: &[crate::github::RepoTag]) -> anyhow::Result<()> {
+/// A repository's tags as GitHub has them now, in place of those kept before. Each is kept with
+/// its repository: only the project's current one's are listed (03-4).
+pub fn set_repo_tags(
+    c: &Connection,
+    project_id: i64,
+    repo: &str,
+    tags: &[crate::github::RepoTag],
+) -> anyhow::Result<()> {
     let tx = c.unchecked_transaction()?;
     tx.execute("DELETE FROM repo_tags WHERE project_id = ?1", [project_id])?;
     for t in tags {
         tx.execute(
-            "INSERT OR IGNORE INTO repo_tags (project_id, name, at, title) VALUES (?1, ?2, ?3, ?4)",
-            rusqlite::params![project_id, t.name, t.at, t.title],
+            "INSERT OR IGNORE INTO repo_tags (project_id, repo, name, at, title) VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![project_id, repo.trim(), t.name, t.at, t.title],
         )?;
     }
     tx.commit()?;
     Ok(())
 }
 
-/// The project repository's newest tags (at most `limit`), and how many it has in all. A tag
-/// without a message of its own takes the title of the release or milestone it closed.
+/// The project repository's newest tags (at most `limit`), and how many it has in all (up to
+/// [`crate::github::TAGS_READ`]). A tag without a message of its own takes the title of the
+/// release or milestone it closed. Tags of a repository the project had before aren't its own.
 pub fn repo_tags(c: &Connection, project_id: i64, limit: i64) -> anyhow::Result<(Vec<crate::github::RepoTag>, i64)> {
-    let total: i64 = c.query_row("SELECT count(*) FROM repo_tags WHERE project_id = ?1", [project_id], |r| r.get(0))?;
+    let total: i64 = c.query_row(
+        "SELECT count(*) FROM repo_tags t JOIN projects p ON p.id = t.project_id
+         WHERE t.project_id = ?1 AND lower(t.repo) = lower(trim(p.repo))",
+        [project_id],
+        |r| r.get(0),
+    )?;
     let mut stmt = c.prepare(
         "SELECT t.name, t.at, CASE WHEN t.title != '' AND t.title != t.name THEN t.title ELSE coalesce(
              (SELECT r.title FROM records r WHERE r.project_id = t.project_id AND r.kind = 'release'
                AND json_extract(r.data, '$.tag') = t.name ORDER BY r.id DESC LIMIT 1),
              (SELECT m.title FROM milestones m WHERE m.project_id = t.project_id AND m.tag = t.name LIMIT 1), '') END
-         FROM repo_tags t WHERE t.project_id = ?1 ORDER BY t.at DESC, t.name DESC LIMIT ?2",
+         FROM repo_tags t JOIN projects p ON p.id = t.project_id
+         WHERE t.project_id = ?1 AND lower(t.repo) = lower(trim(p.repo)) ORDER BY t.at DESC, t.name DESC LIMIT ?2",
     )?;
     let tags = stmt
         .query_map(rusqlite::params![project_id, limit], |r| {
@@ -602,6 +733,141 @@ mod tests {
             );
             assert!(ready_in_order(of(61)).is_ok());
             assert!(ready_in_order(of(62)).is_ok(), "stacked on an open PR: its turn comes after #61");
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// A fork's branches aren't this repository's (T-169): a PR from someone's fork, even from
+    /// their main, is the base of no other PR.
+    #[test]
+    fn a_fork_pr_is_the_base_of_no_other_pr() {
+        let db = Db::open_memory();
+        db.call_blocking(|c| {
+            let p = crate::projects::create(c, "v", "V", "t")?;
+            let mut from_main = pr(5, "main", "main");
+            from_main.fork = true;
+            let mut patch = pr(6, "main", "patch-1");
+            patch.fork = true;
+            // #9 is from before the fork flag: a head called main is still no base.
+            for info in [from_main, patch, pr(7, "main", "b7"), pr(8, "patch-1", "b8"), pr(9, "main", "main")] {
+                sync(c, &p, "o/r", &info, "poller")?;
+            }
+            let order = merge_order(c, p.id)?;
+            let after = |n: i64| order.iter().find(|o| o.record.number == n).unwrap().after;
+            assert_eq!((after(7), after(8)), (None, None), "#7 is based on main, #8 on a branch of this repository");
+            assert_eq!(records::find_str(c, "v/PR-5", None)?.data["fork"], true);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// A PR left on a merged PR's branch would merge into that branch, not main: GitHub moves it
+    /// onto main only when the branch is deleted, which merging on GitHub doesn't do by itself
+    /// (03-3, T-171). It isn't ready, and its agent hears to retarget it.
+    #[test]
+    fn a_pr_left_on_a_merged_branch_is_not_ready() {
+        let db = Db::open_memory();
+        db.call_blocking(|c| {
+            let p = crate::projects::create(c, "v", "V", "t")?;
+            sync(c, &p, "o/r", &pr(10, "main", "b10"), "poller")?;
+            sync(c, &p, "o/r", &pr(11, "b10", "b11"), "poller")?;
+            let mut merged = pr(10, "main", "b10");
+            merged.state = "merged".into();
+            sync(c, &p, "o/r", &merged, "poller")?; // b10 wasn't deleted: #11 is still based on it
+            let eleven = |c: &Connection| -> anyhow::Result<Ordered> {
+                Ok(merge_order(c, p.id)?.into_iter().find(|o| o.record.number == 11).unwrap())
+            };
+            assert_eq!(ready_in_order(&eleven(c)?).unwrap_err(), "based on b10 (merged in #10): retarget it to main");
+            let events = records::recent_events(c, Some(p.id), 10)?;
+            assert!(
+                events.iter().any(|e| e.kind == "pr.retarget" && e.summary.contains("`gh pr edit 11 --base main`")),
+                "{events:?}"
+            );
+            // Retargeted on GitHub: its turn.
+            sync(c, &p, "o/r", &pr(11, "main", "b11"), "poller")?;
+            assert!(ready_in_order(&eleven(c)?).is_ok());
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// A PR that conflicts or fails CI already when AgentFlow first sees it (the poller finds an
+    /// agent's PR minutes after it was opened) is news for its agent, once (03-5). A draft's and an
+    /// imported PR's aren't.
+    #[test]
+    fn a_pr_with_problems_from_the_start_reaches_the_agent() {
+        let db = Db::open_memory();
+        db.call_blocking(|c| {
+            let p = crate::projects::create(c, "v", "V", "t")?;
+            let troubled = |n: i64, draft: bool| {
+                let mut info = pr(n, "main", &format!("b{n}"));
+                (info.mergeable, info.ci, info.draft) = ("conflicting".into(), "failing".into(), draft);
+                info
+            };
+            sync(c, &p, "o/r", &troubled(48, false), "poller")?;
+            sync(c, &p, "o/r", &troubled(48, false), "poller")?;
+            sync(c, &p, "o/r", &troubled(49, true), "poller")?;
+            sync(c, &p, "o/r", &troubled(50, false), "import")?;
+            let mut told: Vec<String> = records::recent_events(c, Some(p.id), 20)?
+                .into_iter()
+                .filter(|e| ["pr.ci_failed", "pr.conflicting"].contains(&e.kind.as_str()))
+                .map(|e| e.summary)
+                .collect();
+            told.sort();
+            assert_eq!(told, ["#48 has conflicts with main: merge main into it", "CI failing on #48"]);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// GitHub says "unknown" while it works out conflicts again, after every merge to main: the PR
+    /// keeps what GitHub said last, so one that still conflicts isn't "ready to merge" for a round,
+    /// and its agent isn't told again (03-8).
+    #[test]
+    fn a_conflict_stays_while_github_checks_again() {
+        let db = Db::open_memory();
+        db.call_blocking(|c| {
+            let p = crate::projects::create(c, "v", "V", "t")?;
+            let at = |mergeable: &str| {
+                let mut info = pr(48, "main", "b48");
+                info.mergeable = mergeable.into();
+                info
+            };
+            sync(c, &p, "o/r", &at("conflicting"), "poller")?;
+            let (r, res) = sync(c, &p, "o/r", &at("unknown"), "poller")?;
+            assert!(!res.became_mergeable && merge_ready(&r).is_err(), "{:?}", r.data);
+            let (_, res) = sync(c, &p, "o/r", &at("conflicting"), "poller")?;
+            assert!(!res.conflicted, "told once");
+            // Resolved: GitHub says so, and it's ready.
+            let (_, res) = sync(c, &p, "o/r", &at("mergeable"), "poller")?;
+            assert!(res.became_mergeable);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// PR numbers are per repository (T-157): after the project moved, the new repository's #12 is
+    /// another PR, and the old record keeps its state and history. A repository renamed on GitHub
+    /// keeps its PRs: the same branch with the same title (or commit) is the same PR.
+    #[test]
+    fn a_pr_of_another_repository_doesnt_overwrite_the_record() {
+        let db = Db::open_memory();
+        db.call_blocking(|c| {
+            let p = crate::projects::create(c, "v", "V", "t")?;
+            let mut old = pr(12, "main", "undo");
+            (old.title, old.state) = ("Undo".into(), "merged".into());
+            let (was, _) = sync(c, &p, "giosuel/old", &old, "poller")?;
+            let mut new = pr(12, "main", "redo");
+            new.title = "Redo".into();
+            let err = sync(c, &p, "giosuel/new", &new, "poller").unwrap_err().to_string();
+            assert!(err.contains("giosuel/new#12 isn't followed"), "{err}");
+            let now = records::get(c, was.id)?;
+            assert_eq!((now.title.as_str(), now.state.as_str(), now.str("repo")), ("Undo", "merged", "giosuel/old"));
+
+            sync(c, &p, "giosuel/old", &pr(13, "main", "b13"), "poller")?;
+            let (renamed, _) = sync(c, &p, "giosuel/new", &pr(13, "main", "b13"), "poller")?;
+            assert_eq!(renamed.str("repo"), "giosuel/new");
             Ok(())
         })
         .unwrap();

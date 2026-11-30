@@ -265,6 +265,7 @@ pub fn create(c: &mut Connection, data_dir: &Path) -> anyhow::Result<String> {
             base: base.into(),
             head: head.into(),
             head_sha: String::new(),
+            fork: false,
             mergeable: "mergeable".into(),
             ci: "passing".into(),
         };

@@ -183,6 +183,60 @@ async fn git(dir: &Path, args: &[&str], secret: Option<&str>) -> anyhow::Result<
     Ok(blank(String::from_utf8_lossy(&out.stdout).into_owned()))
 }
 
+/// Like [`git`], for output that can be big: reads at most `max` bytes of it, and stops git when
+/// there's more (`None`). A bundle of a few MB can unpack into gigabytes of diff (T-179).
+async fn git_capped(dir: &Path, args: &[&str], max: usize) -> anyhow::Result<Option<String>> {
+    use tokio::io::AsyncReadExt;
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.arg("-C").arg(dir).args(args);
+    cmd.env("GIT_TERMINAL_PROMPT", "0").env("GIT_ASKPASS", "true").env_remove("GH_TOKEN").kill_on_drop(true);
+    cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    let run = async {
+        let mut child = cmd.spawn().context("running git")?;
+        let (Some(mut stdout), Some(mut stderr)) = (child.stdout.take(), child.stderr.take()) else {
+            bail!("git's output can't be read");
+        };
+        // Its errors are read alongside, so git never waits on a full pipe; the first 64 KB are kept.
+        let errors = tokio::spawn(async move {
+            let (mut kept, mut buf) = (Vec::new(), [0u8; 8192]);
+            while let Ok(n) = stderr.read(&mut buf).await
+                && n > 0
+            {
+                if kept.len() < 64 * 1024 {
+                    kept.extend_from_slice(&buf[..n]);
+                }
+            }
+            kept
+        });
+        let mut out = Vec::new();
+        (&mut stdout).take(max as u64 + 1).read_to_end(&mut out).await?;
+        if out.len() > max {
+            // Dropping the child stops git.
+            return Ok(None);
+        }
+        let status = child.wait().await?;
+        if !status.success() {
+            let err = String::from_utf8_lossy(&errors.await.unwrap_or_default()).trim().to_owned();
+            bail!("git {}: {}", args.first().unwrap_or(&""), err.lines().last().unwrap_or("failed"));
+        }
+        anyhow::Ok(Some(String::from_utf8_lossy(&out).into_owned()))
+    };
+    tokio::time::timeout(Duration::from_secs(300), run).await.context("git took longer than 5 minutes")?
+}
+
+/// What a fetch stopped by the time limit left behind: git can't clean up after SIGKILL, and each
+/// retry of a big repository's fetch would leave another partial pack on the disk (06-9, 07-14).
+/// Only files older than twice the limit, so never a running fetch's.
+fn remove_stale_packs(dir: &Path) {
+    let Ok(list) = std::fs::read_dir(dir.join("objects").join("pack")) else { return };
+    for e in list.flatten() {
+        let old = e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|a| a.as_secs() > 600));
+        if old && e.file_name().to_string_lossy().starts_with("tmp_") {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
 /// AgentFlow's repository for one of theirs.
 fn cache_dir(data_dir: &Path, repo: &str) -> PathBuf {
     data_dir.join("outgoing").join("git").join(format!("{}.git", repo.replace('/', "__")))
@@ -239,6 +293,7 @@ async fn import(
     let dir = cache_repo(data_dir, repo).await?;
     let base_ref = format!("refs/remote/{}/{branch}", from.replace('/', "__"));
     let url = format!("{}/{from}.git", git_host.trim_end_matches('/'));
+    remove_stale_packs(&dir);
     git(&dir, &["fetch", "-q", "--no-tags", &url, &format!("+refs/heads/{branch}:{base_ref}")], None)
         .await
         .with_context(|| format!("fetching {from}'s {branch}"))?;
@@ -260,12 +315,15 @@ async fn import(
         );
     }
     let range = format!("{base_sha}..{sha}");
-    let log = git(
+    let Some(log) = git_capped(
         &dir,
         &["log", &format!("-n{}", MAX_COMMITS + 1), "--reverse", "--format=%H%x1f%an <%ae>%x1f%s%x1f%b%x1e", &range],
-        None,
+        MAX_DIFF,
     )
-    .await?;
+    .await?
+    else {
+        bail!("the commit messages are bigger than {} MB; that's too much to review here", MAX_DIFF / 1024 / 1024);
+    };
     let commits: Vec<Commit> = log
         .split('\u{1e}')
         .map(str::trim)
@@ -289,14 +347,17 @@ async fn import(
     // A new PR shows what it changes against where it branched off; new commits, what they add.
     let diff_range = if fast_forward { range.clone() } else { format!("{base_sha}...{sha}") };
     let stat = git(&dir, &["diff", "--shortstat", &diff_range], None).await?.trim().to_owned();
-    let diff = git(&dir, &["diff", "--no-color", "--no-ext-diff", "--find-renames", &diff_range], None).await?;
-    if diff.len() > MAX_DIFF {
+    let diff_args = ["diff", "--no-color", "--no-ext-diff", "--find-renames", &diff_range];
+    let Some(diff) = git_capped(&dir, &diff_args, MAX_DIFF).await? else {
         bail!("the diff is bigger than {} MB; that's too big to review here", MAX_DIFF / 1024 / 1024);
-    }
+    };
+    // Named after its commit as well: two versions of a draft sent at once each keep their own
+    // diff, so a record's diff is always that of its own commits (06-7).
+    let diff_file = diff_file.with_extension(format!("{}.diff", sha.get(..12).unwrap_or(&sha)));
     if let Some(p) = diff_file.parent() {
         tokio::fs::create_dir_all(p).await?;
     }
-    tokio::fs::write(diff_file, &diff).await?;
+    tokio::fs::write(&diff_file, &diff).await?;
     Ok(Code {
         git_ref: git_ref.to_owned(),
         sha,
@@ -312,9 +373,7 @@ async fn import(
 async fn their_file(data_dir: &Path, repo: &str, base_ref: &str, names: &[&str]) -> Option<(String, String)> {
     let dir = cache_dir(data_dir, repo);
     for name in names {
-        if let Ok(text) = git(&dir, &["show", &format!("{base_ref}:{name}")], None).await
-            && text.len() < 64 * 1024
-        {
+        if let Ok(Some(text)) = git_capped(&dir, &["show", &format!("{base_ref}:{name}")], 64 * 1024 - 1).await {
             return Some(((*name).to_owned(), text));
         }
     }
@@ -992,19 +1051,46 @@ impl Poster for GhPoster {
     fn fork<'a>(&'a self, token: &'a str, repo: &'a str) -> futures::future::BoxFuture<'a, anyhow::Result<String>> {
         Box::pin(async move {
             let login = self.login(token).await?;
+            let theirs = |r: &str| r.split('/').next().is_some_and(|owner| owner.eq_ignore_ascii_case(&login));
+            // Their own repository: the branch goes there.
+            if theirs(repo) {
+                return Ok(repo.to_owned());
+            }
+            // A repository of theirs with the same name is their fork only if GitHub says so; an
+            // unrelated one of that name gets none of the commits (T-170).
             let name = repo.split('/').nth(1).unwrap_or(repo);
             let mine = format!("{login}/{name}");
-            if gh(token, &["api", &format!("repos/{mine}"), "--jq", ".full_name"], None).await.is_err() {
-                gh(token, &["repo", "fork", repo, "--clone=false", "--default-branch-only"], None).await?;
-                // GitHub makes the fork in the background.
-                for _ in 0..20 {
-                    if gh(token, &["api", &format!("repos/{mine}"), "--jq", ".full_name"], None).await.is_ok() {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_secs(3)).await;
-                }
+            let answer = gh(token, &["api", &format!("repos/{mine}"), "--jq", FORK_OF], None).await;
+            if answer.is_ok_and(|a| is_fork_of(&a, repo)) {
+                return Ok(mine);
             }
-            Ok(mine)
+            // GitHub answers with their fork of it: the one they have, whatever its name, or a new one.
+            let fork = gh(
+                token,
+                &[
+                    "api",
+                    "-X",
+                    "POST",
+                    &format!("repos/{repo}/forks"),
+                    "-F",
+                    "default_branch_only=true",
+                    "--jq",
+                    ".full_name",
+                ],
+                None,
+            )
+            .await?;
+            if !theirs(&fork) || crate::github::check_repo(&fork).is_err() {
+                bail!("GitHub answered {fork:?} for {login}'s fork of {repo}");
+            }
+            // GitHub makes a new fork in the background.
+            for _ in 0..20 {
+                if gh(token, &["api", &format!("repos/{fork}"), "--jq", ".full_name"], None).await.is_ok() {
+                    return Ok(fork);
+                }
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            }
+            bail!("GitHub is still making the fork {fork}; send it again in a minute")
         })
     }
 
@@ -1033,6 +1119,14 @@ impl Poster for GhPoster {
                 .with_context(|| format!("gh didn't say where it posted: {out}"))
         })
     }
+}
+
+/// What GitHub says of a repository: whether it's a fork, and of which.
+const FORK_OF: &str = r#"[.fork, (.parent.full_name // "")] | @tsv"#;
+
+/// Whether [`FORK_OF`]'s answer is a fork of `repo`.
+fn is_fork_of(answer: &str, repo: &str) -> bool {
+    matches!(answer.trim().split_once('\t'), Some(("true", parent)) if parent.eq_ignore_ascii_case(repo))
 }
 
 /// The number at the end of a PR's, issue's or comment's URL
@@ -1344,6 +1438,57 @@ mod tests {
         let t = "## Summary\n\nWhat it does\n\n## Testing\n\n<!-- how -->\n";
         assert_eq!(missing_headings(t, "## Summary\nIt centers them."), ["Testing"]);
         assert!(missing_headings(t, "## summary\nx\n## testing\ny").is_empty());
+    }
+
+    /// Send pushes only to a fork of the repository it's for, not to any repository of the owner's
+    /// with the same name (T-170).
+    #[test]
+    fn only_a_fork_of_theirs_gets_the_commits() {
+        assert!(is_fork_of("true\talice/utils\n", "alice/utils"));
+        assert!(is_fork_of("true\tAlice/Utils", "alice/utils"));
+        assert!(!is_fork_of("false\t", "alice/utils"), "the owner's own repository of that name");
+        assert!(!is_fork_of("true\tbob/utils", "alice/utils"), "a fork of another one");
+        assert!(!is_fork_of("", "alice/utils"));
+    }
+
+    /// git's output is read up to a limit, and git stopped there: a bundle of a few MB can unpack
+    /// into gigabytes of diff (T-179).
+    #[tokio::test]
+    async fn big_output_is_cut_off_at_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let commit =
+            ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "-qm", "Big"];
+        git(d, &["init", "-q"], None).await.unwrap();
+        std::fs::write(d.join("big.txt"), "a line of text\n".repeat(100_000)).unwrap();
+        git(d, &["add", "big.txt"], None).await.unwrap();
+        git(d, &commit, None).await.unwrap();
+        assert_eq!(git_capped(d, &["show", "HEAD:big.txt"], 1024).await.unwrap(), None);
+        let all = git_capped(d, &["show", "HEAD:big.txt"], 2 << 20).await.unwrap().unwrap();
+        assert_eq!(all.len(), 1_500_000);
+        let err = git_capped(d, &["show", "HEAD:nothing.txt"], 1024).await.unwrap_err().to_string();
+        assert!(err.starts_with("git show:") && err.contains("nothing.txt"), "{err}");
+    }
+
+    /// A fetch stopped by the time limit leaves its partial pack: the next fetch removes it, but
+    /// never the files of a fetch still running, or the packs themselves (06-9, 07-14).
+    #[test]
+    fn partial_packs_are_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let packs = dir.path().join("objects").join("pack");
+        std::fs::create_dir_all(&packs).unwrap();
+        let hour_ago = std::time::SystemTime::now() - Duration::from_secs(3600);
+        for name in ["tmp_pack_left", "pack-1.pack", "tmp_pack_running"] {
+            let f = std::fs::File::create(packs.join(name)).unwrap();
+            if name != "tmp_pack_running" {
+                f.set_modified(hour_ago).unwrap();
+            }
+        }
+        remove_stale_packs(dir.path());
+        let mut left: Vec<String> =
+            std::fs::read_dir(&packs).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        assert_eq!(left, ["pack-1.pack", "tmp_pack_running"]);
     }
 
     #[test]

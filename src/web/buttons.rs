@@ -70,7 +70,7 @@ pub fn views(c: &Connection, record_id: i64, now: i64) -> anyhow::Result<Vec<But
 /// A PR in the Pull requests tab: one read-only line in merge order (the owner, 2026-11-26, Q-37,
 /// D-294: merged on GitHub, "like not even have the merge functionality inside agentflow").
 pub struct PrLine {
-    /// Its place in the merge order; drafts have none.
+    /// Its place in the merge order; drafts and PRs waiting for one below them have none.
     pub position: usize,
     pub number: i64,
     pub title: String,
@@ -88,26 +88,67 @@ pub struct PrLine {
 /// The project's open PRs in merge order, drafts last.
 pub fn pr_lines(c: &Connection, project_id: i64) -> anyhow::Result<Vec<PrLine>> {
     let order = prs::merge_order(c, project_id)?;
-    let url_of = |n: i64| order.iter().find(|o| o.record.number == n).map(|o| o.record.str("url").to_owned());
+    let of = |n: i64| order.iter().find(|o| o.record.number == n);
+    let url_of = |n: i64| of(n).map(|o| o.record.str("url").to_owned());
+    let is_draft = |r: &Record| r.data.get("draft").and_then(serde_json::Value::as_bool).unwrap_or(false);
+    // The first PR down a stack that can't be merged yet (a draft, CI, conflicts): the PRs above
+    // it wait for it. Merged first, they would go into its branch, not main (03-1). In a cycle of
+    // bases, each waits for the one it's based on.
+    let waits_for = |o: &prs::Ordered| -> Option<i64> {
+        let mut seen = std::collections::HashSet::from([o.record.number]);
+        let mut below = o.after;
+        while let Some(n) = below {
+            if !seen.insert(n) {
+                return o.after;
+            }
+            let b = of(n)?;
+            if is_draft(&b.record) || prs::ready_in_order(b).is_err() {
+                return Some(n);
+            }
+            below = b.after;
+        }
+        None
+    };
+    // "The agent was told" only when it was: a PR that conflicted before AgentFlow announced
+    // conflicts, or a draft's problems, weren't news (03-5).
+    let told = |r: &Record, kind: &str| -> anyhow::Result<&'static str> {
+        let was: bool = c.query_row(
+            "SELECT EXISTS (SELECT 1 FROM events WHERE project_id = ?1 AND record_id = ?2 AND kind = ?3)",
+            rusqlite::params![r.project_id, r.id, kind],
+            |row| row.get(0),
+        )?;
+        Ok(if was { "the agent was told" } else { "" })
+    };
     let mut lines = Vec::new();
+    let mut position = 0;
     for o in &order {
         let r = &o.record;
-        let draft = r.data.get("draft").and_then(serde_json::Value::as_bool).unwrap_or(false);
+        let draft = is_draft(r);
+        let waits = if draft { None } else { waits_for(o) };
         let (chip, chip_class, note) = if draft {
             ("draft".to_owned(), tone("draft"), "")
         } else {
             match prs::ready_in_order(o) {
-                Ok(()) => ("ready".to_owned(), tone("ready"), ""),
-                Err(_) if r.str("ci") == "failing" => ("CI failing".to_owned(), tone("failing"), "the agent was told"),
+                Ok(()) => match waits {
+                    Some(n) => (format!("waits for #{n}"), tone("waiting"), ""),
+                    None => ("ready".to_owned(), tone("ready"), ""),
+                },
+                Err(_) if r.str("ci") == "failing" => {
+                    ("CI failing".to_owned(), tone("failing"), told(r, "pr.ci_failed")?)
+                }
                 Err(_) if r.str("mergeable") == "conflicting" => {
-                    ("conflicts".to_owned(), tone("failing"), "the agent was told")
+                    ("conflicts".to_owned(), tone("failing"), told(r, "pr.conflicting")?)
                 }
                 Err(_) if r.str("ci") == "pending" => ("CI running".to_owned(), tone("running"), ""),
                 Err(why) => (why, tone("waiting"), ""),
             }
         };
+        // Numbered in merge order: the PRs whose whole stack below them can be merged.
+        if !draft && waits.is_none() {
+            position += 1;
+        }
         lines.push(PrLine {
-            position: 0,
+            position: if draft || waits.is_some() { 0 } else { position },
             number: r.number,
             title: r.title.clone(),
             url: r.str("url").to_owned(),
@@ -118,11 +159,8 @@ pub fn pr_lines(c: &Connection, project_id: i64) -> anyhow::Result<Vec<PrLine>> 
             draft,
         });
     }
-    // Drafts fold away under the list; the others keep the merge order, numbered from 1.
+    // Drafts fold away under the list; the others keep the merge order.
     lines.sort_by_key(|l| l.draft);
-    for (i, l) in lines.iter_mut().filter(|l| !l.draft).enumerate() {
-        l.position = i + 1;
-    }
     Ok(lines)
 }
 

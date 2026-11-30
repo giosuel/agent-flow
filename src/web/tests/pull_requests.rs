@@ -120,6 +120,44 @@ async fn prs_are_listed_read_only_and_merged_on_github() {
     assert!(what.contains("#48 merged") && what.contains("Push tag v0.0.6-m5") && what.contains("done"), "{what}");
 }
 
+/// A PR stacked on one that can't be merged yet (a draft, failing CI) waits for it: no place in
+/// the order and no "ready", or merging it first would put it into that PR's branch (03-1). "The
+/// agent was told" only when it was (03-5).
+#[test]
+fn a_pr_stacked_on_a_draft_waits_for_it() {
+    use crate::github::fake::pr;
+    let db = crate::db::Db::open_memory();
+    db.call_blocking(|c| {
+        let p = crate::projects::create(c, "v", "V", "t")?;
+        let mut draft = pr(10, "main", "b10");
+        draft.draft = true;
+        let mut failing = pr(20, "main", "b20");
+        failing.ci = "failing".into();
+        for info in
+            [draft, pr(11, "b10", "b11"), pr(12, "b11", "b12"), failing, pr(21, "b20", "b21"), pr(30, "main", "b30")]
+        {
+            crate::prs::sync(c, &p, "o/r", &info, "poller")?;
+        }
+        // An older PR, imported: no news of its conflicts.
+        let mut imported = pr(40, "main", "b40");
+        imported.mergeable = "conflicting".into();
+        crate::prs::sync(c, &p, "o/r", &imported, "import")?;
+        let lines = crate::web::buttons::pr_lines(c, p.id)?;
+        let line = |n: i64| lines.iter().find(|l| l.number == n).unwrap();
+        let shown = |n: i64| (line(n).position, line(n).chip.clone());
+        assert_eq!(shown(11), (0, "waits for #10".to_owned()));
+        assert_eq!(shown(12), (0, "waits for #10".to_owned()), "down the whole stack");
+        assert_eq!(shown(20), (1, "CI failing".to_owned()));
+        assert_eq!(shown(21), (0, "waits for #20".to_owned()));
+        assert_eq!(shown(30), (2, "ready".to_owned()));
+        assert_eq!(shown(10), (0, "draft".to_owned()));
+        assert_eq!(line(20).note, "the agent was told");
+        assert_eq!((shown(40), line(40).note.as_str()), ((3, "conflicts".to_owned()), ""));
+        Ok(())
+    })
+    .unwrap();
+}
+
 /// A release's tag pushed by hand, outside AgentFlow: the poller sees it on GitHub, marks the
 /// release tagged, closes its milestone and withdraws the Push tag button, which would collide
 /// (the consultant, 2026-11-19: Imaginarium's R-1).
@@ -195,6 +233,38 @@ async fn confirmations_say_what_runs() {
         "{html}"
     );
     assert!(html.contains("<summary class=\"sub\">The exact command</summary>"));
+}
+
+/// PR numbers are per repository (T-157): after the project moved to another repository, the new
+/// one's #12 doesn't take over PR-12, the round goes on with its other PRs, and the Log says why
+/// #12 isn't followed. The old repository's tags aren't listed as the new one's (03-4).
+#[tokio::test]
+async fn a_new_repository_doesnt_take_over_the_old_ones_prs() {
+    use crate::github::{RepoTag, fake::pr};
+    let s = TestServer::start().await;
+    let token = s.token(TokenKind::Project, Some("vinculum")).await;
+    let sess = mcp_session(&s, &token).await;
+    assert!(mcp_tool(&s, &token, &sess, "update_project", json!({"repo": "giosuel/vinculum"})).await.0);
+    s.github.set("giosuel/vinculum", pr(12, "main", "undo"));
+    let tag = RepoTag { name: "v0.1.0".into(), at: 1_795_000_000_000, title: "Vinculum 0.1.0".into() };
+    s.github.tag_list.lock().unwrap().insert("giosuel/vinculum".into(), vec![tag]);
+    crate::poller::poll_once(&s.state).await.unwrap();
+    let cookie = s.owner_cookie().await;
+    assert!(owner_page(&s, &cookie, "/p/vinculum?tab=prs").await.contains("Vinculum 0.1.0"));
+
+    assert!(mcp_tool(&s, &token, &sess, "update_project", json!({"repo": "giosuel/lituus"})).await.0);
+    let html = owner_page(&s, &cookie, "/p/vinculum?tab=prs").await;
+    assert!(!html.contains("v0.1.0") && html.contains("No tags in giosuel/lituus yet."), "{html}");
+    let mut other = pr(12, "main", "redo");
+    other.title = "Redo".into();
+    s.github.set("giosuel/lituus", other);
+    s.github.set("giosuel/lituus", pr(13, "main", "b13"));
+    crate::poller::poll_once(&s.state).await.unwrap();
+    let get = |id: &'static str| s.state.db.call(move |c| crate::records::find_str(c, id, None));
+    let (twelve, thirteen) = (get("vinculum/PR-12").await.unwrap(), get("vinculum/PR-13").await.unwrap());
+    assert_eq!((twelve.title.as_str(), twelve.str("repo")), ("PR 12", "giosuel/vinculum"));
+    assert_eq!(thirteen.str("repo"), "giosuel/lituus", "the round went on");
+    assert!(s.log_summaries().await.iter().any(|l| l.contains("giosuel/lituus#12 isn't followed")));
 }
 
 #[tokio::test]

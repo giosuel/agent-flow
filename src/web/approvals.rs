@@ -255,8 +255,7 @@ async fn carry_out(state: &AppState, a: &Approval, by: &Actor) -> anyhow::Result
         let (slug, from, to) = (s("project"), n("from"), n("to"));
         let p = state.db.call(move |c| crate::projects::require(c, &slug)).await?;
         let repo = p.repo.trim().to_owned();
-        let r2 = repo.clone();
-        let all = tokio::task::spawn_blocking(move || crate::github::all_prs_blocking(&r2, 1000)).await??;
+        let all = crate::github::all_prs(&repo, 1000).await?;
         let wanted: Vec<_> = all.into_iter().filter(|i| (from..=to).contains(&i.number)).collect();
         let who = by.name();
         let (added, linked) = state.db.call(move |c| crate::prs::import(c, &p, &repo, &wanted, &who)).await?;
