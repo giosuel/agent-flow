@@ -257,6 +257,14 @@ const MAX_OUTPUT: usize = 4 * 1024 * 1024;
 /// takes (02-2).
 const MAX_LINE: usize = 64 * 1024;
 
+/// How far back from a full piece's end a place to cut is looked for: longer than any token.
+const TOKEN_MARGIN: usize = 256;
+
+/// A byte a token can have (`activity::redact` takes the same for one).
+fn token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
 /// The next line of a stream (without its newline), cut at MAX_LINE; None at its end. Bytes that
 /// aren't UTF-8 are replaced, not an error: that ended the job's output while the job ran on,
 /// stuck writing into a pipe nobody read. Cancel-safe: what was read stays in `buf`.
@@ -276,6 +284,14 @@ async fn next_line<R: tokio::io::AsyncBufRead + Unpin>(
         if line.last() == Some(&b'\r') {
             line.pop();
         }
+    } else if line.len() >= MAX_LINE
+        && let Some(i) = line[line.len() - TOKEN_MARGIN..].iter().rposition(|b| b.is_ascii() && !token_byte(*b))
+        && line.len() - TOKEN_MARGIN + i + 1 < line.len()
+    {
+        // A full piece: cut where no token can be (after the last byte near its end that isn't a
+        // token's), and what follows starts the next piece. The server redacts each piece by
+        // itself, so a token cut in two would get through in halves (review of #196).
+        *buf = line.split_off(line.len() - TOKEN_MARGIN + i + 1);
     } else if let Err(e) = std::str::from_utf8(&line)
         && e.error_len().is_none()
         && e.valid_up_to() > 0
@@ -929,6 +945,29 @@ mod tests {
         std::fs::rename(work.join(".git"), work.join("real")).unwrap();
         std::fs::write(work.join(".git"), "gitdir: real\n").unwrap();
         assert!(sync(&me, "p/work", &m, &bundle, "p/.git-p", "p/work").is_err());
+    }
+
+    /// Review of #196, item 2: a token where a long line is cut into pieces goes whole into one
+    /// piece, so the server's redaction, which sees each piece alone, takes it out.
+    #[tokio::test]
+    async fn a_piece_isnt_cut_inside_a_token() {
+        // Wherever the cut would fall in it.
+        for before in [20, 7, 43, 1] {
+            let token = crate::util::new_secret("af_bld_");
+            let mut data = vec![b' '; MAX_LINE - before];
+            data.extend(token.as_bytes());
+            data.extend(b" end\n");
+            let (mut r, mut buf, mut got) = (tokio::io::BufReader::new(&data[..]), Vec::new(), Vec::new());
+            while let Some(l) = next_line(&mut r, &mut buf).await.unwrap() {
+                assert!(l.len() <= MAX_LINE);
+                got.push(l);
+            }
+            assert_eq!(got.concat().len(), data.len() - 1, "nothing is lost");
+            let kept: Vec<String> = got.iter().map(|l| crate::activity::redact(l)).collect();
+            let tails: Vec<&str> = kept.iter().map(|g| &g[g.len().saturating_sub(40)..]).collect();
+            assert!(!kept.concat().contains(&token[10..]), "{before}: a part of the token is kept: {tails:?}");
+            assert!(kept[1].starts_with("[redacted] end"), "{tails:?}");
+        }
     }
 
     /// 02-2: a job's lines come whole up to MAX_LINE, longer ones in pieces that don't split a

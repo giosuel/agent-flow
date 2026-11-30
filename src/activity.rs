@@ -180,7 +180,8 @@ pub fn clip(text: &str, max: usize) -> String {
 
 /// Prefixes of secrets that must never be stored: AgentFlow's own tokens, GitHub's, and a few
 /// common others. Matched anywhere (`TOKEN=af_prj_…`, `x-af_prj_…`), with at least 16 token
-/// characters after the prefix so ordinary words stay.
+/// characters after the prefix so ordinary words stay. Those in `WORD_PREFIXES` are matched more
+/// narrowly.
 const SECRET_PREFIXES: &[&str] = &[
     "af_dev_",
     "af_prj_",
@@ -205,6 +206,14 @@ const SECRET_PREFIXES: &[&str] = &[
     "AKIA",
 ];
 
+/// Prefixes that are also parts of ordinary names: `parses_npm_lockfile_with_git_deps`,
+/// `npm_config_user_agent`, `weighs_more_than_the_limit_allows` (`ghs_`). Redaction rewrites a
+/// job's own output, where a test's name must stay readable. These count only as the real tokens
+/// look: at the start of a word, with letters and digits alone straight after the prefix (GitHub's
+/// and npm's are 36 of them, without `_` or `-`).
+const WORD_PREFIXES: &[&str] = &["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "npm_"];
+const WORD_TOKEN_LEN: usize = 30;
+
 fn token_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_' || c == '-'
 }
@@ -227,7 +236,11 @@ pub fn redact(text: &str) -> String {
         for prefix in SECRET_PREFIXES {
             if rest.starts_with(prefix) {
                 let len = rest.find(|c: char| !token_char(c)).unwrap_or(rest.len());
-                if len >= prefix.len() + 16 {
+                let shaped = !WORD_PREFIXES.contains(prefix)
+                    || (!out.chars().next_back().is_some_and(token_char)
+                        && rest[prefix.len()..].chars().take_while(char::is_ascii_alphanumeric).count()
+                            >= WORD_TOKEN_LEN);
+                if shaped && len >= prefix.len() + 16 {
                     // The whole token, including what came before the prefix in the same word.
                     let word_start =
                         out.char_indices().rev().find(|&(_, c)| !token_char(c)).map_or(0, |(i, c)| i + c.len_utf8());
@@ -269,6 +282,21 @@ mod tests {
         let t = crate::util::new_secret("af_prj_");
         assert_eq!(redact(&format!("Bearer {t} done")), "Bearer [redacted] done");
         assert_eq!(redact("ghp_abcdefghijklmnopqrstuvwxyz0123"), "[redacted]");
+        // Review of #196, item 3: names that hold "npm_" or "ghs_" aren't tokens; the real ones
+        // are, also behind a "=" or in quotes.
+        for name in [
+            "test lockfile::parses_npm_lockfile_with_git_deps ... FAILED",
+            "npm_config_user_agent=npm/10.2.4 node/v20.11.0",
+            "test units::weighs_more_than_the_limit_allows ... ok",
+            "ghp_this_is_not_a_token_but_a_long_name",
+        ] {
+            assert_eq!(redact(name), name);
+        }
+        let real = format!("npm_{}", "aB3".repeat(12));
+        assert_eq!(
+            redact(&format!("NPM_TOKEN={real} \"ghs_{}\"", "9zY".repeat(12))),
+            "NPM_TOKEN=[redacted] \"[redacted]\""
+        );
         // Short look-alikes stay.
         assert_eq!(redact("leaf_node af_x af_prj_short"), "leaf_node af_x af_prj_short");
         assert_eq!(redact("grüße af_"), "grüße af_");

@@ -1212,7 +1212,14 @@ struct Out {
     highlights: Vec<(i64, String)>,
     first: Vec<(i64, String)>,
     last: std::collections::VecDeque<(i64, String)>,
+    /// Inside a private key a job is printing: how many more lines are dropped unless its END
+    /// line comes first (0: not in one).
+    key_lines: u32,
 }
+
+/// The most lines of a private key that are dropped after its BEGIN line when no END line comes
+/// (an RSA key of 8192 bits has about 100).
+const KEY_LINES: u32 = 200;
 
 impl Out {
     /// Output going on into `file`, which holds `bytes` and `lines` already.
@@ -1228,10 +1235,24 @@ impl Out {
             highlights: Vec::new(),
             first: Vec::new(),
             last: Default::default(),
+            key_lines: 0,
         }
     }
 
     async fn line(&mut self, text: &str) {
+        // A private key comes line by line, and only its first line says what it is: the lines up
+        // to its END go with it (the first one is kept as "[redacted private key]").
+        if self.key_lines > 0 {
+            let ends = text.find("-----END ").is_some_and(|i| text[i..].contains("KEY-----"));
+            self.key_lines = if ends { 0 } else { self.key_lines - 1 };
+            return;
+        }
+        if let Some(i) = text.find("-----BEGIN ")
+            && text[i..].contains("PRIVATE KEY-----")
+            && !text[i..].contains("-----END ")
+        {
+            self.key_lines = KEY_LINES;
+        }
         // Secrets never reach the file, the agent's terminal, the job's page or the Log (05-9).
         let text = keepable(text);
         let text = text.as_str();
@@ -1243,7 +1264,8 @@ impl Out {
             _ => {}
         }
         let size = text.len() as u64 + 1;
-        let keep = if self.bytes + size <= MAX_OUTPUT {
+        // (Once it's cut, a short line that would still fit isn't kept below the note that says so.)
+        let keep = if !self.cut && self.bytes + size <= MAX_OUTPUT {
             true
         } else {
             if !self.cut {
@@ -2218,6 +2240,48 @@ mod tests {
         // A line still being written isn't shown half.
         std::fs::write(&p, "done\nhalf").unwrap();
         assert_eq!(read_output(dir.path(), 1, 0, 256 * 1024), ("done\n".to_owned(), 5));
+    }
+
+    /// Review of #196: a private key a job prints goes whole, line by line (item 1); names that
+    /// look like tokens stay (item 3); nothing plain is kept below the cap's note (note 4).
+    #[tokio::test]
+    async fn a_printed_private_key_goes_whole_and_names_stay() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = log_path(dir.path(), 1);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        let mut out = Out::new(tokio::fs::File::create(&p).await.unwrap(), 0, 0);
+        let body = "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW";
+        for l in [
+            "-----BEGIN OPENSSH PRIVATE KEY-----",
+            body,
+            body,
+            "-----END OPENSSH PRIVATE KEY-----",
+            "test lockfile::parses_npm_lockfile_with_git_deps ... FAILED",
+            "npm_config_user_agent=npm/10.2.4 node/v20.11.0",
+            "test units::weighs_more_than_the_limit_allows ... ok",
+            // A key whose END never comes: what follows is dropped only so far.
+            "-----BEGIN RSA PRIVATE KEY-----",
+        ] {
+            out.line(l).await;
+        }
+        for _ in 0..KEY_LINES {
+            out.line(body).await;
+        }
+        out.line("after a key without its end").await;
+        out.bytes = MAX_OUTPUT - 1000;
+        out.line(&"p".repeat(5000)).await;
+        out.line("plain after the note").await;
+        out.file.flush().await.unwrap();
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(!text.contains(body) && !text.contains("-----END"), "the key's body is kept:\n{text}");
+        assert_eq!(text.matches("[redacted private key]").count(), 2, "{text}");
+        for name in ["parses_npm_lockfile_with_git_deps", "npm_config_user_agent", "weighs_more_than_the_limit_allows"]
+        {
+            assert!(text.contains(name), "{name} is redacted:\n{text}");
+        }
+        assert!(text.contains("after a key without its end"), "{text}");
+        assert!(text.contains("only errors and AgentFlow's notes are kept"), "{text}");
+        assert!(!text.contains("plain after the note"), "{text}");
     }
 
     /// T-180, 05-9, 02-2: what a job prints is kept once, in its file: secrets redacted, a line cut
