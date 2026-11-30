@@ -15,6 +15,9 @@ struct Args {
 }
 
 fn main() -> anyhow::Result<()> {
+    // Jobs run as this user and can send this program a signal: no core dump, which would hold
+    // its token for them to read, and no reading its memory either (T-168).
+    let _ = rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable);
     let args = Args::parse();
     let path = args.config.unwrap_or_else(agentflow::builder::Config::default_path);
     let cfg = agentflow::builder::Config::load(&path)?;
