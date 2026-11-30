@@ -93,6 +93,9 @@ fn plan(c: &Connection, now: i64) -> anyhow::Result<Value> {
             );
             continue;
         }
+        // The week's % is its pace's (the highest sample), as on the Usage page (04-2).
+        let pace = if five { None } else { crate::plan::week_pace(c, now)? };
+        let pct = pace.as_ref().map_or(pct, |p| p.used);
         let so_far = sum(&usage::per_project(c, reset - len, now)?, None);
         let mut past = Vec::new();
         for p in crate::plan::past(c, five, now, if five { 12 } else { 6 })? {
@@ -110,7 +113,7 @@ fn plan(c: &Connection, now: i64) -> anyhow::Result<Value> {
             w["estimate_from"] = json!(basis);
             w["left_usd"] = json!(((100.0 - pct).max(0.0) / 100.0 * usd).round());
         }
-        if !five && let Some(p) = crate::plan::week_pace(c, now)? {
+        if let Some(p) = pace {
             w["pace"] = pace_json(&p);
         }
         out.insert(key.into(), w);

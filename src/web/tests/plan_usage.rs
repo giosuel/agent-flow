@@ -98,6 +98,40 @@ async fn a_plan_window_that_has_reset_says_so_once() {
     assert!(!page.contains("resets reset") && page.contains("no session has reported since"), "{page}");
 }
 
+/// 04-2: the Week's number is the one its chip, chart and notice use, on Usage, for agents and on
+/// the Dashboard.
+#[tokio::test]
+async fn the_weeks_number_and_its_pace_agree() {
+    use crate::plan::{DAY, Limits, Window};
+    let s = TestServer::start().await;
+    let token = s.token(TokenKind::Project, Some("vinculum")).await;
+    let cookie = s.owner_cookie().await;
+    let now = crate::util::now_ms();
+    s.db.call(move |c| {
+        let reset = (now + 3 * DAY) / 60_000 * 60;
+        let l =
+            |pct: f64| Limits { five_hour: None, seven_day: Some(Window { used_percentage: pct, resets_at: reset }) };
+        // One session says 50%; an idle one then sends the 30% of its last reply.
+        assert!(crate::plan::store(c, &l(50.0), now - 2 * 3_600_000, None, "a")?.kept);
+        assert!(crate::plan::store(c, &l(30.0), now - 3_600_000, None, "b")?.kept);
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let page = owner_page(&s, &cookie, "/usage").await;
+    assert!(page.contains(r#"title="50% used with "#), "the pace takes the week's highest: {page}");
+    let at = page.find(r#"<div class="mp-pct"><strong class="t-num"#).expect("the Week meter");
+    let big: String = page[at..].chars().take(70).collect();
+    assert!(big.contains(">50%</strong>"), "the big number beside it: {big}");
+    let v: Value = s.http.get(s.url("/api/usage")).bearer_auth(&token).send().await.unwrap().json().await.unwrap();
+    assert_eq!(v["plan"]["week"]["used"], 50.0, "{v}");
+    let gone = v["plan"]["week"]["pace"]["week_gone"].as_f64().unwrap();
+    let ahead = v["plan"]["week"]["pace"]["ahead_points"].as_f64().unwrap();
+    assert!((50.0 - gone - ahead).abs() < 0.2, "{v}");
+    let home = owner_page(&s, &cookie, "/").await;
+    assert!(home.contains("50% · ") && !home.contains("30% · "), "{home}");
+}
+
 #[tokio::test]
 async fn the_usage_page_draws_the_weeks_pace() {
     // The owner, 2026-11-27: "where we are in the weekly token budget compared where we are in the

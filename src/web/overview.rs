@@ -72,10 +72,16 @@ pub fn load(c: &Connection, now: i64, tz: &Tz, online: usize, agents: usize) -> 
     let mut plan = Vec::new();
     let (mut plan_big, mut plan_sub) = (String::new(), String::new());
     if let Some(s) = crate::plan::latest(c)? {
+        // The week's % is its pace's (the highest sample), as on Usage (04-2).
+        let pace = crate::plan::week_pace(c, now)?;
         for (label, pct, reset, len) in
             [("5 hours", s.five_pct, s.five_reset, FIVE_HOURS), ("Week", s.week_pct, s.week_reset, WEEK)]
         {
             let (Some(pct), Some(reset)) = (pct, reset) else { continue };
+            let pct = match &pace {
+                Some(p) if len == WEEK => p.used,
+                _ => pct,
+            };
             let live = reset > now;
             let pct = if live { pct } else { 0.0 };
             let mark = live.then(|| ((now - (reset - len)) as f64 / len as f64 * 100.0).clamp(0.0, 100.0));
