@@ -871,29 +871,25 @@ fn free_slot(running: &[Job], job: &Job, slots: i64) -> i64 {
 }
 
 /// Runs the scheduler: probes the servers, starts what fits, pauses and resumes for memory.
+///
+/// Its start-up runs under the supervisor too, so the loop is listed from the first moment and a
+/// panic there shows and is started over, like one in a round. Before, it ran in a task of its
+/// own ahead of the supervisor: a panic there ended it with no "build scheduler" in
+/// `/api/status` at all.
 pub fn spawn(state: crate::web::AppState) {
-    tokio::spawn(async move {
-        match state.db.call(|c| fail_orphans(c)).await {
-            Ok(keep) => {
-                // Jobs that ran on while AgentFlow restarted: follow them again.
-                let servers = state.db.call(|c| load_servers(c)).await.unwrap_or_default();
-                for (job, rid) in keep {
-                    if let Some(server) = servers.iter().find(|s| s.name == job.server).cloned() {
-                        tracing::info!("following job #{} on {} again after the restart", job.id, server.name);
-                        // Adopted before anything else waits: what the builder sends for a request
-                        // nobody waits for is dropped, the job's end included.
-                        let events = crate::builders::hub().adopt(&server.name, rid);
-                        tokio::spawn(resume_job(state.clone(), server, job, rid, events));
-                    }
-                }
+    let every = Duration::from_secs(3);
+    // Jobs that ran on while AgentFlow restarted are followed again once, not after every panic:
+    // a second follower would take the first one's lines.
+    let adopted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    crate::background::supervise(state, "build scheduler", Some(every), move |state, beat| {
+        let adopted = adopted.clone();
+        async move {
+            if !adopted.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                follow_kept_jobs(&state).await;
             }
-            Err(e) => tracing::warn!("build servers: {e:#}"),
-        }
-        reload(&state).await;
-        load_paused(&state).await;
-        // The rounds start afresh after a panic; what came before them runs once.
-        let every = Duration::from_secs(3);
-        crate::background::supervise(state, "build scheduler", Some(every), move |state, beat| async move {
+            // Read from the database: fine to do again after a panic.
+            reload(&state).await;
+            load_paused(&state).await;
             let mut last_probe: HashMap<String, i64> = HashMap::new();
             let mut last_cleanup = 0;
             loop {
@@ -916,8 +912,28 @@ pub fn spawn(state: crate::web::AppState) {
                 }
                 beat.round();
             }
-        });
+        }
     });
+}
+
+/// At the start: jobs nobody can follow any more fail, and those that ran on while AgentFlow
+/// restarted are followed again.
+async fn follow_kept_jobs(state: &crate::web::AppState) {
+    match state.db.call(|c| fail_orphans(c)).await {
+        Ok(keep) => {
+            let servers = state.db.call(|c| load_servers(c)).await.unwrap_or_default();
+            for (job, rid) in keep {
+                if let Some(server) = servers.iter().find(|s| s.name == job.server).cloned() {
+                    tracing::info!("following job #{} on {} again after the restart", job.id, server.name);
+                    // Adopted before anything else waits: what the builder sends for a request
+                    // nobody waits for is dropped, the job's end included.
+                    let events = crate::builders::hub().adopt(&server.name, rid);
+                    tokio::spawn(resume_job(state.clone(), server, job, rid, events));
+                }
+            }
+        }
+        Err(e) => tracing::warn!("build servers: {e:#}"),
+    }
 }
 
 async fn round(

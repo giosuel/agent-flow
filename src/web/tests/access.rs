@@ -1173,6 +1173,18 @@ async fn every_route_refuses_who_it_should() {
     assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
 }
 
+/// Review of #195, item 1: the build scheduler is listed from the moment it's started, before
+/// its start-up has run: a panic or a hang there shows too.
+#[tokio::test]
+async fn the_build_scheduler_is_listed_before_its_start_up() {
+    let s = TestServer::start().await;
+    crate::remote::spawn(s.state.clone());
+    // No await in between: nothing of the start-up has run yet.
+    let loops = s.state.loops.status(crate::util::now_ms());
+    let scheduler = loops.iter().find(|l| l.name == "build scheduler").expect("the build scheduler is listed");
+    assert_eq!((scheduler.every_s, scheduler.stopped, scheduler.last_round), (Some(3), false, None));
+}
+
 /// `/api/status` says how the background loops are (A-15): when each last finished a round, and
 /// one that ended for good shows as stopped.
 #[tokio::test]
