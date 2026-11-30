@@ -62,11 +62,18 @@ fn pace_json(p: &crate::plan::Pace) -> Value {
     let mut v = json!({
         "week_gone": one(p.gone),
         "ahead_points": one(p.ahead()),
-        "note": "ahead_points: % used less % of the week gone (negative: behind an even pace). runs_out_at: when it reaches 100% at the last 24 hours' pace, if that's before the reset; otherwise at_reset says where that pace ends.",
+        "note": "ahead_points: % used less % of the week gone (negative: behind an even pace). runs_out_at: when it reaches 100% at the last 24 hours' pace, if that's before the reset; otherwise at_reset says where that pace ends. used_up_at: when it reached 100%, once it has.",
     });
     if let (Some(day), Some(week)) = (p.day_rate, p.week_rate) {
         v["per_day_last_24h"] = json!(one(day));
         v["per_day_this_week"] = json!(one(week));
+    }
+    // A week that's used up doesn't run out: it did, until the reset (04-4).
+    if p.used >= 100.0 {
+        if let Some(t) = p.runs_out(0.0) {
+            v["used_up_at"] = json!(rfc3339(t));
+        }
+    } else if let Some(day) = p.day_rate {
         match p.runs_out(day) {
             Some(t) => v["runs_out_at"] = json!(rfc3339(t)),
             None => v["at_reset"] = json!(one(p.ends_at(day))),
@@ -255,7 +262,10 @@ pub fn print(v: &Value, all: bool) -> String {
             let mut line =
                 format!("{side} an even pace ({:.0}% of the week gone)", pace["week_gone"].as_f64().unwrap_or(0.0));
             let out_at = pace["runs_out_at"].as_str();
-            if let Some(d) = pace["per_day_last_24h"].as_f64() {
+            let used_up = pace["used_up_at"].as_str();
+            if let Some(t) = used_up {
+                line += &format!(" · used up {}, until the reset", local(t));
+            } else if let Some(d) = pace["per_day_last_24h"].as_f64() {
                 match out_at {
                     Some(r) => line += &format!(" · at {d}% a day it runs out {}", local(r)),
                     None => {
@@ -266,7 +276,8 @@ pub fn print(v: &Value, all: bool) -> String {
                     }
                 }
             }
-            out.push(crate::ui::wrap(4, if out_at.is_some() { Tone::Commit } else { Tone::Dim }, &line, on));
+            let tone = if out_at.is_some() || used_up.is_some() { Tone::Commit } else { Tone::Dim };
+            out.push(crate::ui::wrap(4, tone, &line, on));
         }
     }
     if !any {
@@ -368,5 +379,31 @@ mod tests {
         );
         let text = flat(print(&week(json!({"week_gone": 1.0, "ahead_points": 0.2})), false));
         assert!(text.contains("on an even pace (1% of the week gone)") && !text.contains("a day"), "{text}");
+    }
+
+    #[test]
+    fn a_used_up_week_says_when_not_that_it_runs_out() {
+        // 04-4: it said "at 12% a day it runs out" a time already past.
+        use crate::plan::DAY;
+        let now = 1_764_000_000_000_i64;
+        let p = crate::plan::Pace {
+            start: now - 4 * DAY,
+            reset: now + 3 * DAY,
+            now,
+            used: 100.0,
+            gone: 400.0 / 7.0,
+            day_rate: Some(30.0),
+            week_rate: Some(25.0),
+            full_day: true,
+            points: vec![(now - 4 * DAY, 0.0), (now - 2 * 3_600_000, 100.0), (now, 100.0)],
+        };
+        let v = pace_json(&p);
+        assert_eq!(v["used_up_at"], json!(rfc3339(now - 2 * 3_600_000)), "{v}");
+        assert!(v["runs_out_at"].is_null() && v["at_reset"].is_null(), "{v}");
+        assert_eq!(v["per_day_last_24h"], 30.0, "{v}");
+        let report = json!({"plan": {"week": {"used": 100.0, "resets_at": "2026-12-02T01:24:00Z", "resets_in_min": 4000, "so_far": {"usd": 949.0}, "pace": v}}, "projects": []});
+        let text = print(&report, false).split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(text.contains(" · used up ") && text.contains(", until the reset"), "{text}");
+        assert!(!text.contains("runs out") && !text.contains("a day"), "{text}");
     }
 }
