@@ -68,7 +68,9 @@ async fn welcome(
         version: VERSION,
         username: p.username.unwrap_or_default(),
         email: p.email,
-        icon: p.icon,
+        // Without one yet, the owl is picked: the preview shows it, and Continue sends it (06-10:
+        // the preview showed the owl while nothing was picked, and Continue was refused).
+        icon: if p.icon.is_empty() { "owl".into() } else { p.icon },
         next: safe_next(q.next.as_deref()),
         error: None,
     };
