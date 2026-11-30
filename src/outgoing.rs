@@ -224,6 +224,19 @@ async fn git_capped(dir: &Path, args: &[&str], max: usize) -> anyhow::Result<Opt
     tokio::time::timeout(Duration::from_secs(300), run).await.context("git took longer than 5 minutes")?
 }
 
+/// What a fetch stopped by the time limit left behind: git can't clean up after SIGKILL, and each
+/// retry of a big repository's fetch would leave another partial pack on the disk (06-9, 07-14).
+/// Only files older than twice the limit, so never a running fetch's.
+fn remove_stale_packs(dir: &Path) {
+    let Ok(list) = std::fs::read_dir(dir.join("objects").join("pack")) else { return };
+    for e in list.flatten() {
+        let old = e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|a| a.as_secs() > 600));
+        if old && e.file_name().to_string_lossy().starts_with("tmp_") {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
 /// AgentFlow's repository for one of theirs.
 fn cache_dir(data_dir: &Path, repo: &str) -> PathBuf {
     data_dir.join("outgoing").join("git").join(format!("{}.git", repo.replace('/', "__")))
@@ -280,6 +293,7 @@ async fn import(
     let dir = cache_repo(data_dir, repo).await?;
     let base_ref = format!("refs/remote/{}/{branch}", from.replace('/', "__"));
     let url = format!("{}/{from}.git", git_host.trim_end_matches('/'));
+    remove_stale_packs(&dir);
     git(&dir, &["fetch", "-q", "--no-tags", &url, &format!("+refs/heads/{branch}:{base_ref}")], None)
         .await
         .with_context(|| format!("fetching {from}'s {branch}"))?;
@@ -337,10 +351,13 @@ async fn import(
     let Some(diff) = git_capped(&dir, &diff_args, MAX_DIFF).await? else {
         bail!("the diff is bigger than {} MB; that's too big to review here", MAX_DIFF / 1024 / 1024);
     };
+    // Named after its commit as well: two versions of a draft sent at once each keep their own
+    // diff, so a record's diff is always that of its own commits (06-7).
+    let diff_file = diff_file.with_extension(format!("{}.diff", sha.get(..12).unwrap_or(&sha)));
     if let Some(p) = diff_file.parent() {
         tokio::fs::create_dir_all(p).await?;
     }
-    tokio::fs::write(diff_file, &diff).await?;
+    tokio::fs::write(&diff_file, &diff).await?;
     Ok(Code {
         git_ref: git_ref.to_owned(),
         sha,
@@ -1451,6 +1468,27 @@ mod tests {
         assert_eq!(all.len(), 1_500_000);
         let err = git_capped(d, &["show", "HEAD:nothing.txt"], 1024).await.unwrap_err().to_string();
         assert!(err.starts_with("git show:") && err.contains("nothing.txt"), "{err}");
+    }
+
+    /// A fetch stopped by the time limit leaves its partial pack: the next fetch removes it, but
+    /// never the files of a fetch still running, or the packs themselves (06-9, 07-14).
+    #[test]
+    fn partial_packs_are_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let packs = dir.path().join("objects").join("pack");
+        std::fs::create_dir_all(&packs).unwrap();
+        let hour_ago = std::time::SystemTime::now() - Duration::from_secs(3600);
+        for name in ["tmp_pack_left", "pack-1.pack", "tmp_pack_running"] {
+            let f = std::fs::File::create(packs.join(name)).unwrap();
+            if name != "tmp_pack_running" {
+                f.set_modified(hour_ago).unwrap();
+            }
+        }
+        remove_stale_packs(dir.path());
+        let mut left: Vec<String> =
+            std::fs::read_dir(&packs).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        assert_eq!(left, ["pack-1.pack", "tmp_pack_running"]);
     }
 
     #[test]
