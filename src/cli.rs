@@ -55,6 +55,19 @@ pub fn server_url(config_path: &Path, args: &ClientArgs) -> anyhow::Result<Strin
     Ok(Config::load(config_path)?.public_url)
 }
 
+/// Claude Code ends a hook after 15 s ("timeout": 15, in onboard.rs), and then nothing it printed
+/// reaches the agent, not even that AgentFlow is unreachable. So the hooks' requests give up well
+/// before: a connection that gets no answer (the WireGuard peer down) after 3 s, a server that
+/// takes it and stays silent after 10.
+const HOOK_CONNECT: std::time::Duration = std::time::Duration::from_secs(3);
+const HOOK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// All of a hook's requests together, leaving it time to print.
+const HOOK_BUDGET: std::time::Duration = std::time::Duration::from_secs(13);
+
+fn hook_http(total: std::time::Duration) -> reqwest::Result<reqwest::blocking::Client> {
+    reqwest::blocking::Client::builder().connect_timeout(HOOK_CONNECT.min(total)).timeout(total).build()
+}
+
 /// An HTTP client for the server, with the caller's token.
 pub struct Client {
     pub base: String,
@@ -78,6 +91,12 @@ impl Client {
             }
         }
         Self::new(config_path, args)
+    }
+
+    /// For the hooks' commands (`hello`, `news`): they give up before Claude Code ends the hook
+    /// (see [`HOOK_TIMEOUT`]). Only these: `flow remote`, `publish` and the rest wait longer.
+    pub fn for_hook(config_path: &Path, args: &ClientArgs) -> anyhow::Result<Self> {
+        Ok(Self { http: hook_http(HOOK_TIMEOUT)?, ..Self::new(config_path, args)? })
     }
 
     pub fn new(config_path: &Path, args: &ClientArgs) -> anyhow::Result<Self> {
@@ -256,24 +275,38 @@ pub fn hello(config_path: &Path, args: ClientArgs, mut a: HelloArgs) -> anyhow::
     }
     let part = if a.part == HelloPart::Doc { "doc" } else { "" };
     let body = serde_json::json!({"session": a.session, "machine": a.machine, "model": a.model, "effort": a.effort, "source": source, "part": part});
-    let client = Client::new(config_path, &args);
+    let started = std::time::Instant::now();
+    let client = Client::for_hook(config_path, &args);
     match client.as_ref().map_err(|e| anyhow::anyhow!("{e:#}")).and_then(|c| c.post_json("/api/hello", &body)) {
         Ok(reply) => {
             print!("{}", hello_text(&reply, &source, a.part));
-            // Once per session start: the handbook's copy on this machine (D-209). Quietly: a
-            // failure leaves the copy as it was.
+            // Once per session start: the handbook's copy on this machine (D-209), in what's left
+            // of the hook's time. Quietly: a failure leaves the copy as it was.
             if a.part != HelloPart::Doc
                 && let Ok(c) = &client
-                && let Err(e) = sync_handbook(c)
             {
-                eprintln!("flow: the handbook's copy wasn't updated: {e:#}");
+                let left = HOOK_BUDGET.saturating_sub(started.elapsed());
+                let synced = if left < std::time::Duration::from_secs(2) {
+                    Err(anyhow::anyhow!("no time left in the hook; the next session start brings it"))
+                } else {
+                    hook_http(left)
+                        .map_err(anyhow::Error::from)
+                        .and_then(|http| sync_handbook(&Client { http, base: c.base.clone(), token: c.token.clone() }))
+                };
+                if let Err(e) = synced {
+                    eprintln!("flow: the handbook's copy wasn't updated: {e:#}");
+                }
             }
         }
-        // The doc part says it once for both.
+        // The doc part says it in full, for both.
         Err(e) if a.part != HelloPart::NoDoc => {
             println!("{}", unreachable_text(&e, "your project's document, where you are and the news"))
         }
-        Err(_) => {}
+        // This part can fail alone (it's the heavy one): a line, so the agent knows what's missing.
+        Err(e) => println!(
+            "AgentFlow couldn't be reached ({e:#}), so where you are and the news didn't load. Tell the owner that \
+             AgentFlow is unreachable."
+        ),
     }
     Ok(())
 }
@@ -559,7 +592,7 @@ pub fn news(config_path: &Path, args: ClientArgs, again: Option<String>) -> anyh
         }
         None => "/api/news".to_owned(),
     };
-    let res = match Client::new(config_path, &args).and_then(|c| c.get(&path)) {
+    let res = match Client::for_hook(config_path, &args).and_then(|c| c.get(&path)) {
         Ok(r) => r,
         Err(e) => {
             println!("{}", unreachable_text(&e, "the news since you last looked"));
@@ -1507,4 +1540,28 @@ pub fn run(config_path: &Path, a: RunArgs) -> anyhow::Result<()> {
     use std::os::unix::process::CommandExt;
     let err = std::process::Command::new(&path).args(&a.args).current_dir(&dir).exec();
     Err(anyhow::anyhow!("starting {}: {err}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// T-182: the hooks give `flow` 15 seconds (onboard.rs, "timeout": 15). A server that takes the
+    /// connection and never answers must fail well inside that, so "AgentFlow is unreachable"
+    /// still reaches the agent.
+    #[test]
+    fn a_silent_server_fails_inside_the_hooks_time() {
+        // Takes the connection (the kernel's backlog does) and never answers.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let token = dir.path().join("t.token");
+        std::fs::write(&token, "af_prj_x\n").unwrap();
+        let args =
+            ClientArgs { url: Some(format!("http://{}", silent.local_addr().unwrap())), token_file: Some(token) };
+        let started = std::time::Instant::now();
+        let res = Client::for_hook(&dir.path().join("none.toml"), &args).unwrap().get("/api/news");
+        let took = started.elapsed();
+        assert!(res.is_err());
+        assert!(took < std::time::Duration::from_secs(12), "flow waited {took:?}; the hook is ended at 15 s");
+    }
 }
