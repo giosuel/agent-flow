@@ -527,7 +527,9 @@ mod tests {
             updated_at: 0,
             author: String::new(),
         };
-        let anchors: Vec<String> = super::section_views(&f).into_iter().map(|s| s.anchor).collect();
+        let db = crate::db::Db::open_memory();
+        let mentions = db.call_blocking(|c| crate::markdown::Mentions::load(c, None, &[])).unwrap();
+        let anchors: Vec<String> = super::section_views(&f, &mentions).into_iter().map(|s| s.anchor).collect();
         assert_eq!(anchors, ["", "notes", "notes-1"]);
     }
 }
