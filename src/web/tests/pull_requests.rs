@@ -120,6 +120,39 @@ async fn prs_are_listed_read_only_and_merged_on_github() {
     assert!(what.contains("#48 merged") && what.contains("Push tag v0.0.6-m5") && what.contains("done"), "{what}");
 }
 
+/// A PR stacked on one that can't be merged yet (a draft, failing CI) waits for it: no place in
+/// the order and no "ready", or merging it first would put it into that PR's branch (03-1).
+#[test]
+fn a_pr_stacked_on_a_draft_waits_for_it() {
+    use crate::github::fake::pr;
+    let db = crate::db::Db::open_memory();
+    db.call_blocking(|c| {
+        let p = crate::projects::create(c, "v", "V", "t")?;
+        let mut draft = pr(10, "main", "b10");
+        draft.draft = true;
+        let mut failing = pr(20, "main", "b20");
+        failing.ci = "failing".into();
+        for info in
+            [draft, pr(11, "b10", "b11"), pr(12, "b11", "b12"), failing, pr(21, "b20", "b21"), pr(30, "main", "b30")]
+        {
+            crate::prs::sync(c, &p, "o/r", &info, "poller")?;
+        }
+        let lines = crate::web::buttons::pr_lines(c, p.id)?;
+        let shown = |n: i64| {
+            let l = lines.iter().find(|l| l.number == n).unwrap();
+            (l.position, l.chip.clone())
+        };
+        assert_eq!(shown(11), (0, "waits for #10".to_owned()));
+        assert_eq!(shown(12), (0, "waits for #10".to_owned()), "down the whole stack");
+        assert_eq!(shown(20), (1, "CI failing".to_owned()));
+        assert_eq!(shown(21), (0, "waits for #20".to_owned()));
+        assert_eq!(shown(30), (2, "ready".to_owned()));
+        assert_eq!(shown(10), (0, "draft".to_owned()));
+        Ok(())
+    })
+    .unwrap();
+}
+
 /// A release's tag pushed by hand, outside AgentFlow: the poller sees it on GitHub, marks the
 /// release tagged, closes its milestone and withdraws the Push tag button, which would collide
 /// (the consultant, 2026-11-19: Imaginarium's R-1).
