@@ -37,68 +37,6 @@ const GAP_MS: i64 = 30 * 60_000;
 /// Messages longer than this fold to a preview (briefs and reports run to pages).
 const FOLD_AT: usize = 1200;
 
-/// Record ids in a message become links that open the record (the owner, 2026-11-19, D-230: "so i can
-/// click on the link and go to the note directly"): "N-58" in the conversation's project,
-/// "imaginarium/D-290" in the one it names. Not inside code, paths, URLs or links already made.
-pub fn link_records(md: &str, slug: &str) -> String {
-    const KINDS: [&str; 12] = ["ADR", "PR", "TT", "Q", "D", "T", "R", "B", "F", "C", "S", "N"];
-    let b = md.as_bytes();
-    let word = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'/' | b'.' | b':' | b'[' | b'#');
-    // At i: an id, as (its length, the project, the id).
-    let id_at = |i: usize| -> Option<(usize, String, String)> {
-        let mut j = i;
-        let mut project = String::new();
-        if b[j].is_ascii_lowercase() {
-            let start = j;
-            while j < b.len() && (b[j].is_ascii_lowercase() || b[j].is_ascii_digit() || b[j] == b'-') {
-                j += 1;
-            }
-            if j >= b.len() || b[j] != b'/' {
-                return None;
-            }
-            project = md[start..j].to_owned();
-            j += 1;
-        }
-        let kind = KINDS.iter().find(|k| md[j..].starts_with(&format!("{k}-")))?;
-        let digits_from = j + kind.len() + 1;
-        let mut k = digits_from;
-        while k < b.len() && b[k].is_ascii_digit() {
-            k += 1;
-        }
-        if k == digits_from || (k < b.len() && (b[k].is_ascii_alphanumeric() || b[k] == b'-' || b[k] == b'_')) {
-            return None;
-        }
-        // A file's name ("N-1.md") isn't an id.
-        if k + 1 < b.len() && b[k] == b'.' && b[k + 1].is_ascii_alphanumeric() {
-            return None;
-        }
-        let project = if project.is_empty() { slug.to_owned() } else { project };
-        (!project.is_empty()).then(|| (k - i, project, md[j..k].to_owned()))
-    };
-    let mut out = String::with_capacity(md.len() + 64);
-    let mut code = false;
-    let mut i = 0;
-    while i < b.len() {
-        let c = b[i];
-        if c == b'`' {
-            code = !code;
-        } else if !code
-            && (c.is_ascii_uppercase() || c.is_ascii_lowercase())
-            && (i == 0 || !word(b[i - 1]))
-            && !md[..i].ends_with("](")
-            && let Some((len, project, id)) = id_at(i)
-        {
-            out.push_str(&format!("[{}](/p/{project}/{id})", &md[i..i + len]));
-            i += len;
-            continue;
-        }
-        let ch = md[i..].chars().next().unwrap_or(' ');
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
 fn preview(body: &str) -> Option<String> {
     if body.len() <= FOLD_AT {
         return None;
@@ -244,6 +182,9 @@ struct MessageView {
     verb: &'static str,
     at: String,
     avatar: Avatar,
+    /// The message as written (Markdown).
+    body: String,
+    /// Filled in by `link_messages`.
     body_html: String,
     preview: Option<String>,
     relayed: bool,
@@ -299,6 +240,8 @@ struct Selected {
     older: Option<(String, String)>,
     /// "conversation" or "run".
     noun: &'static str,
+    /// The project an id without one is in; "" for none.
+    slug: String,
 }
 
 /// A choice of a filter's menu: (label, count, href, picked), with an avatar for Participant.
@@ -648,6 +591,9 @@ async fn page(
             selected = Some(sel);
         }
     }
+    if let Some(sel) = selected.as_mut() {
+        link_messages(&state, sel).await?;
+    }
 
     let label = |picked: &[String]| match picked.len() {
         0 => "All".to_owned(),
@@ -894,8 +840,9 @@ fn selected_view(
                 to: shown_to,
                 verb,
                 at: tz.hm(m.at),
-                body_html: markdown::to_html(&link_records(&body, &slug)),
                 preview: preview(&body),
+                body,
+                body_html: String::new(),
                 relayed,
             }
         })
@@ -983,7 +930,21 @@ fn selected_view(
         newer: newer.map(link),
         older: older.map(link),
         noun,
+        slug,
     }
+}
+
+/// Record ids in the messages shown open the record (the owner, 2026-11-19, D-230: "so i can click
+/// on the link and go to the note directly"): "N-58" in the conversation's project,
+/// "imaginarium/D-290" in the one it names, when it exists (D-271), looked up in one go.
+async fn link_messages(state: &AppState, sel: &mut Selected) -> AppResult<()> {
+    let texts: Vec<&str> = sel.messages.iter().map(|m| m.body.as_str()).collect();
+    let ids = markdown::Ids::of(Some(sel.slug.as_str()).filter(|s| !s.is_empty()), &texts);
+    let mentions = state.db.call(move |c| ids.load(c)).await?;
+    for m in &mut sel.messages {
+        m.body_html = mentions.html(&m.body);
+    }
+    Ok(())
 }
 
 fn minutes(ms: i64) -> String {
@@ -1028,20 +989,5 @@ mod tests {
         assert!(!matches(&m, &[("to".into(), "office".into())]));
         let h = Here { who: vec!["agent-flow".into()], t: "pair:a|b".into(), c: 2, ..Default::default() };
         assert_eq!(h.href(), "/conversations?t=pair:a%7Cb&who=agent-flow&c=2");
-    }
-
-    /// D-230: record ids in a message link to the record; code, paths and file names don't.
-    #[test]
-    fn record_ids_become_links() {
-        let l = |md: &str| link_records(md, "imaginarium");
-        assert_eq!(
-            l("Handover in N-58, see T-127."),
-            "Handover in [N-58](/p/imaginarium/N-58), see [T-127](/p/imaginarium/T-127)."
-        );
-        assert_eq!(l("and agent-flow/D-12"), "and [agent-flow/D-12](/p/agent-flow/D-12)");
-        assert_eq!(l("`T-127` stays"), "`T-127` stays");
-        assert_eq!(l("/tmp/x/N-58 and N-58.md and SNT-1 and T-12a"), "/tmp/x/N-58 and N-58.md and SNT-1 and T-12a");
-        assert_eq!(l("[T-1](/p/x/T-1)"), "[T-1](/p/x/T-1)");
-        assert_eq!(link_records("N-1", ""), "N-1", "no project, no link");
     }
 }

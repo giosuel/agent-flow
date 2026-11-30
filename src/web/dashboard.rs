@@ -117,7 +117,10 @@ async fn dashboard(
             let name = |slug: &str| names.get(slug).cloned().unwrap_or_else(|| slug.to_owned());
 
             let featured = match w.questions.first() {
-                Some(q) => Some(featured(q, name(&q.project), waiting::blocked(c, q)?, now)),
+                Some(q) => {
+                    let mentions = markdown::Mentions::load(c, Some(&q.project), &[&q.body])?;
+                    Some(featured(q, name(&q.project), waiting::blocked(c, q)?, now, &mentions))
+                }
                 None => None,
             };
             let mut groups = Vec::new();
@@ -381,7 +384,8 @@ async fn dashboard(
     })
 }
 
-fn featured(q: &Record, project: String, blocks: Vec<Record>, now: i64) -> Featured {
+/// The question on top, the record ids in its text linked (D-271).
+fn featured(q: &Record, project: String, blocks: Vec<Record>, now: i64, mentions: &markdown::Mentions) -> Featured {
     let rec = q.data.get("recommended").and_then(Value::as_u64).unwrap_or(0) as usize;
     let options = q
         .data
@@ -406,7 +410,7 @@ fn featured(q: &Record, project: String, blocks: Vec<Record>, now: i64) -> Featu
         when: format!("asked {}", ago(q.created_at, now)),
         blocks: blocks.iter().map(|r| (r.short_id(), r.title.clone(), r.url())).collect(),
         title: q.title.clone(),
-        body_html: markdown::to_html(&q.body),
+        body_html: mentions.html(&q.body),
         options,
     }
 }

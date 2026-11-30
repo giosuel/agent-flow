@@ -1797,10 +1797,11 @@ struct RecordPage {
     state: String,
     tags: Vec<String>,
     body_html: String,
-    owner_words: String,
+    /// The owner's words and the answer, as HTML: escaped, the record ids in them linked (D-271).
+    owner_words_html: String,
     words_line: String,
     options: Vec<OptionView>,
-    answer: String,
+    answer_html: String,
     answer_line: String,
     can_answer: bool,
     /// "2: Icons with labels" when the agent goes ahead with that option until the owner answers.
@@ -2118,9 +2119,28 @@ async fn load_record_page(
         (session_url, draft, draft_notice, to_test, time, timings, scope, path, note_place),
     ) = page;
     let me = actor.person();
-    let names = state.db.call(move |c| crate::people::Names::load(c, me)).await?;
+    // A note's text: a text note's, or its file's when the page shows it.
+    let note_text = if r.kind == Kind::Note { super::notes::text_of(&state.config.data_dir(), &r) } else { None };
+    // Its body as the page shows it: a draft for someone else's repository has its own view, and a
+    // note's page shows its text instead.
+    let body = if draft.is_some() || r.kind == Kind::Note { "" } else { r.body.as_str() };
+    // The records its text mentions (D-271): its body, the owner's words, the answer and a note's
+    // Markdown, looked up in one go.
+    let ids = markdown::Ids::of(
+        Some(&project.slug),
+        &[
+            body,
+            r.str("owner_words"),
+            r.str("answer"),
+            match &note_text {
+                Some((t, true)) => t.as_str(),
+                _ => "",
+            },
+        ],
+    );
+    let (names, mentions) = state.db.call(move |c| Ok((crate::people::Names::load(c, me)?, ids.load(c)?))).await?;
     let note = (r.kind == Kind::Note).then(|| {
-        let mut n = super::notes::page(&state.config.data_dir(), &r);
+        let mut n = super::notes::page(&r, note_text, &mentions);
         n.by = byline(&r, &project, &names);
         n.added = tz.short(r.created_at);
         n.milestone = note_place;
@@ -2169,6 +2189,16 @@ async fn load_record_page(
             Some(g) => g.items.push(item),
             None => groups.push(LinkGroup { label: l.label.clone(), items: vec![item] }),
         }
+    }
+    // The records its text mentions (D-271), unless linked above already.
+    let mentioned: Vec<(RecordRow, bool)> = mentions
+        .found
+        .iter()
+        .filter(|m| m.id != r.id && !links.iter().any(|l| l.other.id == m.id))
+        .map(|m| (RecordRow::new(m, m.state.clone()), m.project != r.project))
+        .collect();
+    if !mentioned.is_empty() {
+        groups.push(LinkGroup { label: "Mentioned".into(), items: mentioned });
     }
 
     let options: Vec<OptionView> = r
@@ -2270,12 +2300,7 @@ async fn load_record_page(
             .up(&path),
         path,
         session_url,
-        // A text note's body is its text, shown in its own section.
-        body_html: if draft.is_some() || (r.kind == Kind::Note && r.str("ext").is_empty()) {
-            String::new()
-        } else {
-            markdown::to_html(&r.body)
-        },
+        body_html: mentions.html(body),
         draft,
         draft_notice,
         to_test,
@@ -2287,9 +2312,9 @@ async fn load_record_page(
         title: r.title.clone(),
         state: r.state.clone(),
         tags: r.tags.clone(),
-        owner_words: r.str("owner_words").into(),
+        owner_words_html: mentions.text_html(r.str("owner_words")),
         words_line,
-        answer: r.str("answer").into(),
+        answer_html: mentions.text_html(r.str("answer")),
         answer_line,
         can_answer: is_owner && r.kind == Kind::Question && r.state == "open",
         scope,

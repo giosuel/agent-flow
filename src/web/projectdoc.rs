@@ -61,14 +61,15 @@ struct DocPage {
     notice: Option<(bool, String)>,
 }
 
-pub fn section_views(text: &str) -> Vec<SectionView> {
+/// The document's sections, the record ids in them linked (D-271).
+pub fn section_views(text: &str, mentions: &crate::markdown::Mentions) -> Vec<SectionView> {
     projectdoc::sections(text)
         .into_iter()
         .enumerate()
         .map(|(index, (title, body))| {
             let intro = !body.starts_with("## ");
             let rest = if intro { body.as_str() } else { body.split_once('\n').map(|x| x.1).unwrap_or("") };
-            SectionView { index, title, intro, html: crate::markdown::to_html(rest) }
+            SectionView { index, title, intro, html: mentions.html(rest) }
         })
         .collect()
 }
@@ -119,7 +120,7 @@ async fn page(
     let owner = actor.is_owner();
     let now = now_ms();
     let s = slug.clone();
-    let (p, d, history, old) = state
+    let (p, d, history, old, sections) = state
         .db
         .call(move |c| {
             let p = crate::projects::require(c, &s)?;
@@ -133,10 +134,18 @@ async fn page(
                 Vec::new()
             };
             let old = match q.rev {
-                Some(r) if r > 0 && r < d.rev => projectdoc::revision_text(c, p.id, r)?.map(|t| (r, section_views(&t))),
+                Some(r) if r > 0 && r < d.rev => projectdoc::revision_text(c, p.id, r)?.map(|t| (r, t)),
                 _ => None,
             };
-            Ok((p, d, history, old))
+            // The ids of both versions shown, looked up together.
+            let mentions = crate::markdown::Mentions::load(
+                c,
+                Some(&p.slug),
+                &[&d.text, old.as_ref().map(|(_, t)| t.as_str()).unwrap_or("")],
+            )?;
+            let old = old.map(|(r, t)| (r, section_views(&t, &mentions)));
+            let sections = section_views(&d.text, &mentions);
+            Ok((p, d, history, old, sections))
         })
         .await?;
     let editor =
@@ -150,7 +159,7 @@ async fn page(
         rev: d.rev,
         line: line(&d, now),
         bytes: format!("{:.1} KB of {} KB", d.text.len() as f64 / 1024.0, projectdoc::MAX_BYTES / 1024),
-        sections: section_views(&d.text),
+        sections,
         editor,
         history,
         old,

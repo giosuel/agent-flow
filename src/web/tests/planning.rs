@@ -317,7 +317,8 @@ async fn a_subagents_model_note_and_links_show() {
     assert!(notes.contains(r#"<span class="chip info""#), "{notes}");
     let conv = owner_page(&s, &cookie, "/conversations?kind=sub").await;
     assert!(conv.contains(r#"<span class="tag line">Fable 5.2</span>"#), "{conv}");
-    assert!(conv.contains(r#"<a href="/p/vinculum/N-1">N-1</a>"#), "{conv}");
+    // The id links to the note, which exists (D-271); its title shows on hover.
+    assert!(conv.contains(r#"<a href="/p/vinculum/N-1" title="Handover">N-1</a>"#), "{conv}");
 }
 
 #[tokio::test]

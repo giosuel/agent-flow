@@ -302,6 +302,33 @@ pub fn find_str(conn: &Connection, id: &str, default_project: Option<&str>) -> a
     find(conn, &RecordRef::parse(id)?, default_project)
 }
 
+/// The records with these ids (project, kind, number) in one query, in the order asked; ids of
+/// records that don't exist are left out. For the ids a page mentions (crate::markdown).
+pub fn find_many(conn: &Connection, ids: &[(String, Kind, i64)]) -> anyhow::Result<Vec<Record>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let values: Vec<String> =
+        (0..ids.len()).map(|i| format!("(?{}, ?{}, ?{})", 3 * i + 1, 3 * i + 2, 3 * i + 3)).collect();
+    let sql = format!(
+        "WITH want(slug, kind, number) AS (VALUES {}) {RECORD_SELECT}
+         JOIN want w ON w.slug = p.slug AND w.kind = r.kind AND w.number = r.number",
+        values.join(", ")
+    );
+    let params = ids.iter().flat_map(|(project, kind, number)| {
+        [
+            rusqlite::types::Value::Text(project.clone()),
+            rusqlite::types::Value::Text(kind.as_str().to_owned()),
+            rusqlite::types::Value::Integer(*number),
+        ]
+    });
+    let mut stmt = conn.prepare(&sql)?;
+    let mut found: Vec<Record> =
+        stmt.query_map(rusqlite::params_from_iter(params), record_from_row)?.collect::<Result<_, _>>()?;
+    found.sort_by_key(|r| ids.iter().position(|(p, k, n)| *p == r.project && *k == r.kind && *n == r.number));
+    Ok(found)
+}
+
 fn normalize_tags(tags: &[String]) -> String {
     let mut clean: Vec<String> =
         tags.iter().map(|t| t.trim().to_lowercase().replace([' ', ','], "-")).filter(|t| !t.is_empty()).collect();

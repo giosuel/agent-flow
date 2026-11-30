@@ -774,13 +774,13 @@ pub fn subagent_line(r: &records::Record) -> String {
     if parts.is_empty() { "subagent".into() } else { parts.join(" · ") }
 }
 
-/// A note's page (D-264): its text the way a file is shown, a text note as N-12.md (D-267). Who
-/// wrote it, when and where it belongs are filled in by the record page.
-pub fn page(data_dir: &std::path::Path, r: &records::Record) -> NotePage {
+/// A note's page (D-264): its text (`text_of`) the way a file is shown, a text note as N-12.md
+/// (D-267), the record ids in Markdown linked (D-271). Who wrote it, when and where it belongs are
+/// filled in by the record page.
+pub fn page(r: &records::Record, text: Option<(String, bool)>, mentions: &crate::markdown::Mentions) -> NotePage {
     let ext = r.str("ext");
-    let text = text_of(data_dir, r);
     let (text_html, lines, more) = match &text {
-        Some((t, true)) => (crate::markdown::to_html(t), Vec::new(), 0),
+        Some((t, true)) => (mentions.html(t), Vec::new(), 0),
         Some((t, false)) => {
             let all: Vec<&str> = t.strip_suffix('\n').unwrap_or(t).split('\n').collect();
             let lines = all
