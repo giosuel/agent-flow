@@ -383,16 +383,21 @@ pub fn archive_old_reads(conn: &mut Connection, data_dir: &Path, now: i64) -> an
         by_month.entry(month_of(r.at)).or_default().push(r);
     }
     for (month, list) in &by_month {
+        let path = archive_file(data_dir, month);
         let had = month_count(data_dir, month);
-        let file = std::fs::OpenOptions::new().create(true).append(true).open(archive_file(data_dir, month))?;
-        let mut enc = zstd::Encoder::new(file, 9)?;
-        for r in list {
-            serde_json::to_writer(&mut enc, r)?;
-            enc.write_all(b"\n")?;
+        // No count while the month grows: if this stops halfway, the month is counted again
+        // rather than keeping a count these rows aren't in (T-191).
+        let _ = std::fs::remove_file(count_file(data_dir, month));
+        let file = std::fs::OpenOptions::new().create(true).append(true).open(&path)?;
+        let len = file.metadata()?.len();
+        if let Err(e) = append_frame(file, list) {
+            // A frame cut short (a full disk) would hide every frame after it from readers: cut
+            // it off, and the rows, still in the database, go in whole next time (07-9).
+            if std::fs::OpenOptions::new().write(true).open(&path).and_then(|f| f.set_len(len)).is_ok() {
+                store_count(data_dir, month, had);
+            }
+            return Err(e);
         }
-        let file = enc.finish()?;
-        // On disk before the rows leave the database.
-        file.sync_all()?;
         store_count(data_dir, month, had + list.len() as u64);
     }
     let tx = conn.transaction()?;
@@ -400,6 +405,19 @@ pub fn archive_old_reads(conn: &mut Connection, data_dir: &Path, now: i64) -> an
     tx.execute("DELETE FROM log WHERE action = 'read' AND at < ?1 AND seq <= ?2", [cutoff, last])?;
     tx.commit()?;
     Ok(rows.len())
+}
+
+/// Appends the rows to a month's file as one zstd frame, on disk before it returns.
+fn append_frame(file: std::fs::File, rows: &[&LogRow]) -> anyhow::Result<()> {
+    let mut enc = zstd::Encoder::new(file, 9)?;
+    for r in rows {
+        serde_json::to_writer(&mut enc, r)?;
+        enc.write_all(b"\n")?;
+    }
+    let file = enc.finish()?;
+    // On disk before the rows leave the database.
+    file.sync_all()?;
+    Ok(())
 }
 
 /// The archive's months, newest first, with how many reads each holds (for the page's footer).
