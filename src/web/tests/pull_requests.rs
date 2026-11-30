@@ -542,6 +542,37 @@ async fn drafts_for_other_repositories_go_out_only_when_the_owner_sends_them() {
     assert_eq!(s.poster.posted.lock().unwrap().len(), 2);
 }
 
+/// Review of #195, item 2: "AgentFlow restarted while this was being sent" goes with the next
+/// version of a new issue or PR, as it does for a comment.
+#[tokio::test]
+async fn a_new_version_of_an_interrupted_draft_has_no_restart_note() {
+    let s = TestServer::start().await;
+    let agent = s.token(TokenKind::Project, Some("imaginarium")).await;
+    let cookie = s.owner_cookie().await;
+    let ts = mcp_session(&s, &agent).await;
+    let draft = json!({"type": "issue", "repo": "loro-dev/loro", "title": "Slow redo", "body": "Redo gets slower."});
+    let (ok, r) = mcp_tool(&s, &agent, &ts, "draft_contribution", draft.clone()).await;
+    assert!(ok, "{r}");
+    // AgentFlow restarted while it was being sent: back with the owner, with the note.
+    s.db.call(|c| {
+        c.execute("UPDATE records SET state = 'approved' WHERE kind = 'contribution'", [])?;
+        assert_eq!(crate::outgoing::recover_interrupted(c)?, 1);
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let page = owner_page(&s, &cookie, "/p/imaginarium/C-1").await;
+    assert!(page.contains("AgentFlow restarted while"), "{page}");
+    // The agent sends a new version.
+    let mut again = draft;
+    again["revise"] = "C-1".into();
+    again["body"] = "Redo gets slower with every undo.".into();
+    let (ok, r) = mcp_tool(&s, &agent, &ts, "draft_contribution", again).await;
+    assert!(ok, "{r}");
+    let page = owner_page(&s, &cookie, "/p/imaginarium/C-1").await;
+    assert!(page.contains("with every undo") && !page.contains("AgentFlow restarted while"), "{page}");
+}
+
 /// The owner presses Send on the phone and the connection drops while GitHub is still answering:
 /// the send finishes anyway and is recorded, like a button press (A-8, T-172). Before, the
 /// request's future was dropped with the connection, and the draft said "being sent" for good.
