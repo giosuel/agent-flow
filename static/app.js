@@ -1342,6 +1342,9 @@ document.addEventListener("click", (e) => {
 
 // The desktop bar (the owner, 2026-11-19, D-232). Its menus close like every menu (above). The
 // project's tabs that don't fit fold into More, from the last one; the current tab folded marks More.
+// All of them when even the first doesn't fit: one left half shown was cut mid-word, and while the
+// tabs still shrank the project's name gave a little too (flex-shrink is a ratio, not an order), so
+// it ended in "…" beside them (06-9). Folded away, they take no room, and only then does the name.
 (() => {
   const fold = () => {
     const bar = document.querySelector(".btabs");
@@ -1358,7 +1361,7 @@ document.addEventListener("click", (e) => {
     }
     more.hidden = false;
     let n = tabs.length;
-    while (n > 1 && bar.scrollWidth > bar.clientWidth) tabs[--n].hidden = true;
+    while (n > 0 && bar.scrollWidth > bar.clientWidth) tabs[--n].hidden = true;
     items.forEach((i, k) => (i.hidden = k < n));
     more.classList.toggle("on", tabs.slice(n).some((t) => t.classList.contains("on")));
   };
