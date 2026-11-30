@@ -206,6 +206,23 @@ async fn upload(
     if let Err(e) = builds::check_history(built_at.is_some(), q.number, !features.is_empty()) {
         return json_error(StatusCode::BAD_REQUEST, format!("{e:#}"));
     }
+    // Checked with the rest, before the pre-check answers and before any of the upload is kept: a
+    // refusal after it left the archive on disk with no record to remove it by.
+    let platform =
+        if q.platform.trim().is_empty() { builds::DEFAULT_PLATFORM.to_owned() } else { q.platform.trim().to_owned() };
+    if let Err(e) = builds::check_platform(&platform) {
+        return json_error(StatusCode::BAD_REQUEST, format!("{e:#}"));
+    }
+    let needs: Vec<String> = if q.needs.trim().is_empty() {
+        Vec::new()
+    } else {
+        match serde_json::from_str::<Vec<String>>(&q.needs) {
+            Ok(n) if n.len() <= 12 && n.iter().all(|x| x.chars().count() <= 200) => {
+                n.into_iter().map(|x| x.trim().to_owned()).filter(|x| !x.is_empty()).collect()
+            }
+            _ => return json_error(StatusCode::BAD_REQUEST, "needs is a list of up to 12 short lines"),
+        }
+    };
     let (a, product, project_arg) = (actor.clone(), q.product.clone(), q.project.clone());
     let project = match state.db.call(move |c| product_project(c, &a, &product, project_arg.as_deref())).await {
         Ok(p) => p,
@@ -294,6 +311,13 @@ async fn upload(
     if let Err(e) = tokio::fs::create_dir_all(&dir).await {
         return json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}"));
     }
+    // A withdrawn build's files are gone, but its name is never given again: the owner's machines
+    // keep the builds they ran by name, and would start the withdrawn one instead (07-10).
+    let product = q.product.clone();
+    let used = match state.db.call(move |c| names_of(c, &product)).await {
+        Ok(u) => u,
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
+    };
     // The name is taken atomically: a hard link fails if it exists, so two uploads in the same
     // minute from the same commit never share one, and a build never changes.
     let base =
@@ -301,14 +325,16 @@ async fn upload(
     let mut name = base.clone();
     let mut n = 1;
     loop {
-        match std::fs::hard_link(&tmp.0, builds::archive_path(&builds_dir(&state), &q.product, &name)) {
-            Ok(()) => break,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n < 100 => {
-                n += 1;
-                name = format!("{base}-{n}");
-            }
-            Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")),
+        let free = !used.contains(&name);
+        match free.then(|| std::fs::hard_link(&tmp.0, builds::archive_path(&builds_dir(&state), &q.product, &name))) {
+            Some(Ok(())) => break,
+            None if n < 100 => {}
+            Some(Err(e)) if e.kind() == std::io::ErrorKind::AlreadyExists && n < 100 => {}
+            None => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "no free name for this build"),
+            Some(Err(e)) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")),
         }
+        n += 1;
+        name = format!("{base}-{n}");
     }
     drop(tmp);
     let archive = builds::archive_path(&builds_dir(&state), &q.product, &name);
@@ -332,21 +358,6 @@ async fn upload(
         })
         .filter(|(t, _)| !t.is_empty())
         .collect();
-    let platform =
-        if q.platform.trim().is_empty() { builds::DEFAULT_PLATFORM.to_owned() } else { q.platform.trim().to_owned() };
-    if let Err(e) = builds::check_platform(&platform) {
-        return json_error(StatusCode::BAD_REQUEST, format!("{e:#}"));
-    }
-    let needs: Vec<String> = if q.needs.trim().is_empty() {
-        Vec::new()
-    } else {
-        match serde_json::from_str::<Vec<String>>(&q.needs) {
-            Ok(n) if n.len() <= 12 && n.iter().all(|x| x.chars().count() <= 200) => {
-                n.into_iter().map(|x| x.trim().to_owned()).filter(|x| !x.is_empty()).collect()
-            }
-            _ => return json_error(StatusCode::BAD_REQUEST, "needs is a list of up to 12 short lines"),
-        }
-    };
     let (a, p, nm, ent) = (actor.clone(), project.clone(), name.clone(), entry.clone());
     let created = state
         .db
@@ -412,6 +423,16 @@ async fn upload(
         format!("download it from {}{}", state.config.public_url.trim_end_matches('/'), r.url())
     };
     Json(json!({"id": r.ref_id, "number": r.number, "name": name, "run": run})).into_response()
+}
+
+/// Every name a build of this product has had, withdrawn ones included.
+fn names_of(c: &Connection, product: &str) -> anyhow::Result<std::collections::HashSet<String>> {
+    let mut stmt = c.prepare(
+        "SELECT json_extract(data, '$.name') FROM records
+         WHERE kind = 'build' AND json_extract(data, '$.product') = ?1 AND json_extract(data, '$.name') IS NOT NULL",
+    )?;
+    let names = stmt.query_map([product], |r| r.get::<_, String>(0))?.collect::<Result<_, _>>()?;
+    Ok(names)
 }
 
 fn number_taken(c: &Connection, project_id: i64, number: i64) -> anyhow::Result<bool> {
