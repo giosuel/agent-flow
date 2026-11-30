@@ -422,7 +422,8 @@ async fn machines_are_an_overview_and_a_page_each() {
     assert_eq!(html.matches(r#"<tr><th scope="row" data-v=""#).count(), 1, "{html}");
     assert!(html.contains(r#"<span class="chip ">waiting</span>"#), "{html}");
     let html = get("/machines/box-2").await.text().await.unwrap();
-    assert!(html.contains("No jobs yet: agents build here with flow remote --server box-2."), "{html}");
+    // The command as it works: every job needs a name (D-275).
+    assert!(html.contains("No jobs yet: agents build here with flow remote --server box-2 --name … -- …"), "{html}");
     assert_eq!(get("/machines/nowhere").await.status(), StatusCode::NOT_FOUND);
 
     // The old addresses lead to the new ones.

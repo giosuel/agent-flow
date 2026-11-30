@@ -600,7 +600,10 @@ async fn machine_page(
             }
         },
         empty: match show {
-            remote::Show::All => format!("No jobs yet: agents build here with flow remote --server {name}."),
+            // Every job needs a name (D-275).
+            remote::Show::All => {
+                format!("No jobs yet: agents build here with flow remote --server {name} --name … -- …")
+            }
             remote::Show::Failed => "No job failed here.".to_owned(),
             remote::Show::Running => "Nothing runs or waits here now.".to_owned(),
         },
