@@ -45,6 +45,8 @@ notifications need one), [Claude Code](https://claude.com/claude-code) where the
    </TabItem>
    <TabItem label="From source">
    ```sh
+   # Rust 1.90 or newer, a C compiler, pkg-config and OpenSSL's headers
+   # (Debian, Ubuntu: sudo apt install build-essential pkg-config libssl-dev; Arch: base-devel openssl)
    git clone https://github.com/giosuel/agent-flow && cd agent-flow
    cargo build --release --locked
    sudo install -m 755 target/release/{agentflow,flow,agentflow-builder} /usr/local/bin/

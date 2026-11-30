@@ -53,7 +53,8 @@ curl -LO https://github.com/giosuel/agent-flow/releases/download/v0.1.0/agentflo
 tar -xzf agentflow-0.1.0-linux-x86_64.tar.gz && cd agentflow-0.1.0-linux-x86_64
 sudo install -m 755 agentflow flow agentflow-builder /usr/local/bin/
 
-# From source (Rust 1.90 or newer)
+# From source: Rust 1.90 or newer, a C compiler, pkg-config and OpenSSL's headers
+# (Debian, Ubuntu: build-essential pkg-config libssl-dev; Arch: base-devel openssl)
 git clone https://github.com/giosuel/agent-flow && cd agent-flow
 cargo build --release --locked
 sudo install -m 755 target/release/{agentflow,flow,agentflow-builder} /usr/local/bin/
