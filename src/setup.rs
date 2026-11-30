@@ -160,7 +160,11 @@ fn check_binary(bin: &Path) -> anyhow::Result<()> {
 }
 
 /// Copies a single-user data folder: the database as a consistent copy, everything else as is.
+/// A file with several names (each backup's `files-<date>/` is hard links to the notes and
+/// screenshots) is copied once and linked again, as `rsync -aH` does: 50 backups would otherwise
+/// become 50 full copies on the disk.
 fn import(from: &Path, to: &Path) -> anyhow::Result<()> {
+    use std::os::unix::fs::MetadataExt;
     let db = from.join("flow.db");
     if !db.exists() {
         bail!("{} has no flow.db", from.display());
@@ -168,7 +172,9 @@ fn import(from: &Path, to: &Path) -> anyhow::Result<()> {
     std::fs::create_dir_all(to)?;
     let src = rusqlite::Connection::open(&db)?;
     src.execute("VACUUM INTO ?1", [to.join("flow.db").to_string_lossy()])?;
-    fn copy(from: &Path, to: &Path) -> anyhow::Result<()> {
+    /// (device, inode) of a file with several names → its first copy.
+    type Linked = std::collections::HashMap<(u64, u64), PathBuf>;
+    fn copy(from: &Path, to: &Path, linked: &mut Linked) -> anyhow::Result<()> {
         for e in std::fs::read_dir(from)? {
             let e = e?;
             let name = e.file_name();
@@ -176,16 +182,27 @@ fn import(from: &Path, to: &Path) -> anyhow::Result<()> {
                 continue;
             }
             let t = e.file_type()?;
+            let dst = to.join(&name);
             if t.is_dir() {
-                std::fs::create_dir_all(to.join(&name))?;
-                copy(&e.path(), &to.join(&name))?;
+                std::fs::create_dir_all(&dst)?;
+                copy(&e.path(), &dst, linked)?;
             } else if t.is_file() {
-                std::fs::copy(e.path(), to.join(&name))?;
+                let m = e.metadata()?;
+                let key = (m.dev(), m.ino());
+                if m.nlink() > 1 {
+                    if let Some(first) = linked.get(&key)
+                        && std::fs::hard_link(first, &dst).is_ok()
+                    {
+                        continue;
+                    }
+                    linked.insert(key, dst.clone());
+                }
+                std::fs::copy(e.path(), &dst)?;
             }
         }
         Ok(())
     }
-    copy(from, to)
+    copy(from, to, &mut Linked::new())
 }
 
 pub fn setup(a: SetupArgs) -> anyhow::Result<()> {
@@ -320,5 +337,31 @@ mod tests {
         assert_eq!(n, 1);
         assert_eq!(std::fs::read_to_string(to.path().join("vapid.key")).unwrap(), "k");
         assert!(to.path().join("builds/vinculum/b.tar.zst").exists());
+    }
+
+    /// Review of #191, item 4: a backup's files folder is hard links to the notes and screenshots,
+    /// and stays that after the import instead of becoming a full copy per backup.
+    #[test]
+    fn an_import_keeps_a_backups_hard_links() {
+        use std::os::unix::fs::MetadataExt;
+        let from = tempfile::tempdir().unwrap();
+        crate::db::Db::open(&from.path().join("flow.db")).unwrap();
+        let note = from.path().join("notes/vinculum/N-1.md");
+        std::fs::create_dir_all(note.parent().unwrap()).unwrap();
+        std::fs::write(&note, "report").unwrap();
+        let backups = ["backups/files-2026-11-29/notes/vinculum", "backups/files-2026-11-30/notes/vinculum"];
+        for b in backups {
+            std::fs::create_dir_all(from.path().join(b)).unwrap();
+            std::fs::hard_link(&note, from.path().join(b).join("N-1.md")).unwrap();
+        }
+        let to = tempfile::tempdir().unwrap();
+        import(from.path(), to.path()).unwrap();
+        let copied = std::fs::metadata(to.path().join("notes/vinculum/N-1.md")).unwrap();
+        assert_eq!(copied.nlink(), 3, "one file under three names");
+        assert_ne!(copied.ino(), std::fs::metadata(&note).unwrap().ino(), "a copy, not a link to the old folder");
+        for b in backups {
+            let m = std::fs::metadata(to.path().join(b).join("N-1.md")).unwrap();
+            assert_eq!(m.ino(), copied.ino(), "{b}");
+        }
     }
 }

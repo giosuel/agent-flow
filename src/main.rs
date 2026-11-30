@@ -82,7 +82,7 @@ fn main() -> anyhow::Result<()> {
         }
         Command::Restore { file } => {
             let config = config::Config::load(&config_path)?;
-            agentflow::backup::refuse_if_running(config.listen)?;
+            agentflow::backup::refuse_if_running(config.listen, &config.admin_socket())?;
             let r = agentflow::backup::restore(&config.data_dir(), &config.db_path(), &file)?;
             println!("restored {}", file.display());
             if let Some(b) = &r.before {
