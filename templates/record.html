@@ -49,10 +49,10 @@
     </section>
     {% endif %}
     {% if !timings.is_empty() %}{% include "timings.html" %}{% endif %}
-    {% if !owner_words.is_empty() %}
+    {% if !owner_words_html.is_empty() %}
     <section class="stack-sm" aria-labelledby="words-h">
       <h2 class="label" id="words-h">The owner's words</h2>
-      <blockquote class="quote">“{{ owner_words }}”</blockquote>
+      <blockquote class="quote">“{{ owner_words_html|safe }}”</blockquote>
       <p class="sub">{{ words_line }}</p>
     </section>
     {% endif %}
@@ -139,7 +139,7 @@
         {% if !options.is_empty() %}
         <ol class="plain opts-ro">{% for o in options %}<li class="{% if o.chosen %}chosen{% endif %}"><span class="mono">{{ o.n }}</span> {{ o.title }}{% if o.recommended %} <span class="chip">recommended</span>{% endif %}{% if o.chosen %} <span class="chip ok">chosen</span>{% endif %}</li>{% endfor %}</ol>
         {% endif %}
-        {% if !answer.is_empty() %}<blockquote class="quote">“{{ answer }}”</blockquote>{% endif %}
+        {% if !answer_html.is_empty() %}<blockquote class="quote">“{{ answer_html|safe }}”</blockquote>{% endif %}
         {% if !answer_line.is_empty() %}<p class="sub">{{ answer_line }}</p>{% if state == "answered" && is_owner %}<p class="sub">Changed your mind? An answer stays as sent, since the agent may have acted on it already. Tell it in a conversation or on the task it belongs to.</p>{% endif %}{% else %}<p class="sub">{% if state == "open" %}Waiting for the owner.{% else %}{{ state }}{% endif %}</p>{% endif %}
       {% endif %}
       </div>

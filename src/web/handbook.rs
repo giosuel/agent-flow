@@ -115,7 +115,8 @@ fn without_heading(text: &str) -> &str {
     }
 }
 
-fn section_views(f: &handbook::File) -> Vec<SectionView> {
+/// The file's sections; ids that name their project (agentflow/D-294) link to the record (D-271).
+fn section_views(f: &handbook::File, mentions: &markdown::Mentions) -> Vec<SectionView> {
     f.sections
         .iter()
         .enumerate()
@@ -123,7 +124,7 @@ fn section_views(f: &handbook::File) -> Vec<SectionView> {
             index: i,
             title: s.title.clone(),
             intro: s.level < 2,
-            html: local_links(&markdown::to_html(if s.level < 2 { &s.text } else { without_heading(&s.text) })),
+            html: local_links(&mentions.html(if s.level < 2 { &s.text } else { without_heading(&s.text) })),
         })
         .collect()
 }
@@ -187,7 +188,7 @@ async fn page(
     actor.require_owner()?;
     let picked = q.f.as_deref().is_some_and(handbook::is_page);
     let want = q.f.clone().filter(|f| handbook::is_page(f));
-    let (rows, file, history, old) = state
+    let (rows, file, history, old, sections) = state
         .db
         .call(move |c| {
             let names = handbook::pages(c)?;
@@ -206,20 +207,27 @@ async fn page(
                 _ => Vec::new(),
             };
             let old = match (&file, q.rev) {
-                (Some(f), Some(r)) if r > 0 && r < f.rev => handbook::revision_text(c, &f.name, r)?.map(|t| {
-                    let g = handbook::File {
+                (Some(f), Some(r)) if r > 0 && r < f.rev => {
+                    handbook::revision_text(c, &f.name, r)?.map(|t| handbook::File {
                         name: f.name.clone(),
                         sections: handbook::split(&t),
                         text: t,
                         rev: r,
                         updated_at: 0,
                         author: String::new(),
-                    };
-                    (r, section_views(&g))
-                }),
+                    })
+                }
                 _ => None,
             };
-            Ok((rows, file, history, old))
+            // The handbook is no project's: only ids that name theirs, of both versions shown.
+            let mentions = markdown::Mentions::load(
+                c,
+                None,
+                &[file.as_ref().map_or("", |f| f.text.as_str()), old.as_ref().map_or("", |g| g.text.as_str())],
+            )?;
+            let old = old.map(|g| (g.rev, section_views(&g, &mentions)));
+            let sections = file.as_ref().map(|f| section_views(f, &mentions)).unwrap_or_default();
+            Ok((rows, file, history, old, sections))
         })
         .await?;
     let editor = match (&file, q.edit) {
@@ -253,7 +261,7 @@ async fn page(
             .as_ref()
             .map(|f| format!("rev {} · edited {} by {}", f.rev, crate::util::ago(f.updated_at, now), f.author))
             .unwrap_or_default(),
-        sections: file.as_ref().map(section_views).unwrap_or_default(),
+        sections,
         rev: file.as_ref().map(|f| f.rev).unwrap_or(0),
         file: file.map(|f| f.name),
         editor,

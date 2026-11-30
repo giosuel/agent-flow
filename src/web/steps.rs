@@ -184,11 +184,13 @@ async fn step(
                 .filter(|r| r.kind == crate::records::Kind::Note && r.milestone_id == Some(m.id))
                 .map(|r| Link { short: r.short_id(), url: r.url(), title: r.title.clone(), sub: r.str("category").to_owned() })
                 .collect();
-            Ok(Some((p, m, parent, tasks, (times, timings, decisions, follow_ups, with_owner, review, notes))))
+            // The record ids its summary mentions (D-271).
+            let mentions = markdown::Mentions::load(c, Some(&p.slug), &[&m.summary])?;
+            Ok(Some((p, m, parent, tasks, (times, timings, decisions, follow_ups, with_owner, review, notes, mentions))))
         })
         .await?
         .ok_or(AppError::NotFound)?;
-    let (p, m, parent, mut tasks, (times, timings, decisions, follow_ups, with_owner, review, notes)) = page;
+    let (p, m, parent, mut tasks, (times, timings, decisions, follow_ups, with_owner, review, notes, mentions)) = page;
     // A review's findings by importance (high first), then in the agent's order.
     if review.is_some() {
         let rank = |t: &Record| match t.str("importance") {
@@ -273,7 +275,7 @@ async fn step(
         title: m.title.clone(),
         state: state_word,
         when,
-        summary_html: markdown::to_html(&m.summary),
+        summary_html: mentions.html(&m.summary),
         description: m.description.clone(),
         rows,
         est_total: crate::times::fmt_min(est_total),

@@ -498,3 +498,70 @@ async fn the_owner_edits_a_projects_details() {
         s.http.post(s.url("/p/vinculum/settings")).bearer_auth(&token).form(&[("name", "x")]).send().await.unwrap();
     assert!(res.status().is_client_error());
 }
+
+/// D-271: record ids written in a text link to their records when they exist, also into another
+/// project; and a record's page lists them under Linked records, "Mentioned", without the ones
+/// linked already.
+#[tokio::test]
+async fn record_ids_in_texts_link_to_their_records_and_show_as_mentioned() {
+    use crate::records::{self, Kind, NewRecord};
+    let s = TestServer::start().await;
+    let cookie = s.owner_cookie().await;
+    s.db.call(|c| {
+        let im = crate::projects::create(c, "im", "Imaginarium", "test")?;
+        let li = crate::projects::create(c, "lituus", "Lituus", "test")?;
+        let new = |kind, title: &str, body: &str| NewRecord {
+            kind: Some(kind),
+            title: title.into(),
+            body: body.into(),
+            ..Default::default()
+        };
+        records::create(c, im.id, "im", new(Kind::Task, "Draw the tray icon", ""))?;
+        let d1 = records::create(c, im.id, "im", new(Kind::Decision, "Icons with labels", ""))?;
+        records::create(c, li.id, "lituus", new(Kind::Task, "Port the theme", ""))?;
+        let text = "See T-1, D-1 and lituus/T-1; not T-9, `T-1` or [T-1](https://example.com).";
+        let note = records::create(c, im.id, "im", new(Kind::Note, "Handover", text))?;
+        records::link(c, &note, &d1, "relates", "im")?;
+        let mut words = new(Kind::Decision, "Labels everywhere", "Why: D-1.");
+        words.data.insert("owner_words".into(), json!("Yes, like T-1 <b>"));
+        records::create(c, im.id, "im", words)?;
+        records::create(c, im.id, "im", new(Kind::Question, "Which icon?", "For T-1."))?;
+        crate::projectdoc::set(c, im.id, "# Imaginarium\n\nStart with T-1 and lituus/T-1.\n", "im", "test")?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let t1 = r#"<a href="/p/im/T-1" title="Draw the tray icon">T-1</a>"#;
+    let lituus = r#"<a href="/p/lituus/T-1" title="Port the theme">lituus/T-1</a>"#;
+    // Text of the group under its label, to the end of its list.
+    let group = |page: &str, label: &str| -> String {
+        let Some(at) = page.find(&format!(r#"<span class="sub">{label}</span>"#)) else { return String::new() };
+        page[at..].split("</ul>").next().unwrap().to_owned()
+    };
+
+    let page = owner_page(&s, &cookie, "/p/im/N-1").await;
+    assert!(page.contains(t1) && page.contains(lituus), "{page}");
+    assert!(page.contains(r#"<a href="/p/im/D-1" title="Icons with labels">D-1</a>"#), "{page}");
+    assert!(page.contains("not T-9, <code>T-1</code> or <a href=\"https://example.com\">T-1</a>."), "{page}");
+    let mentioned = group(&page, "Mentioned");
+    assert!(mentioned.contains(r#"href="/p/im/T-1""#) && mentioned.contains(r#"href="/p/lituus/T-1""#), "{page}");
+    assert!(mentioned.contains(">lituus/T-1</span>"), "another project's by its full id: {mentioned}");
+    assert!(!mentioned.contains("/p/im/D-1"), "D-1 is linked already: {mentioned}");
+    assert!(group(&page, "Related").contains("/p/im/D-1"), "{page}");
+
+    // The owner's words are escaped, their ids linked; the body is Markdown.
+    let page = owner_page(&s, &cookie, "/p/im/D-2").await;
+    assert!(page.contains(&format!("“Yes, like {t1} &lt;b&gt;”")), "{page}");
+    assert!(page.contains(r#"Why: <a href="/p/im/D-1" title="Icons with labels">D-1</a>."#), "{page}");
+    let mentioned = group(&page, "Mentioned");
+    assert!(mentioned.contains("/p/im/T-1") && mentioned.contains("/p/im/D-1"), "{page}");
+    // Nothing mentioned, no group; T-9 doesn't exist, so it's nowhere.
+    let page = owner_page(&s, &cookie, "/p/im/T-1").await;
+    assert!(group(&page, "Mentioned").is_empty() && page.contains("Nothing linked yet."), "{page}");
+
+    // The project document, and the question on the Dashboard.
+    let page = owner_page(&s, &cookie, "/p/im/doc").await;
+    assert!(page.contains(t1) && page.contains(lituus), "{page}");
+    let page = owner_page(&s, &cookie, "/").await;
+    assert!(page.contains(&format!("For {t1}.")), "{page}");
+}
