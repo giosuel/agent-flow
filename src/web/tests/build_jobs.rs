@@ -129,7 +129,20 @@ async fn jobs_run_on_a_builder_and_bring_back_what_was_asked() {
         .await
         .unwrap();
     assert_eq!(unnamed.status(), StatusCode::BAD_REQUEST);
-    assert!(unnamed.text().await.unwrap().contains("give the job a name"));
+    // A flow from before names can't add --name: it's told to update first (02-5).
+    let why = unnamed.text().await.unwrap();
+    assert!(why.contains("give the job a name") && why.contains("flow update"), "{why}");
+    let empty = s
+        .http
+        .post(s.url("/api/remote/jobs"))
+        .bearer_auth(&agent)
+        .json(&json!({"name": " ", "dir": "/x", "command": ["true"], "setup": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(empty.status(), StatusCode::BAD_REQUEST);
+    let why = empty.text().await.unwrap();
+    assert!(why.contains("give the job a name") && !why.contains("flow update"), "{why}");
     let res = start(work.join("crate"), agent.clone()).await;
     assert_eq!(res.status(), StatusCode::OK, "{}", res.text().await.unwrap());
     let id = res.json::<Value>().await.unwrap()["id"].as_i64().unwrap();
