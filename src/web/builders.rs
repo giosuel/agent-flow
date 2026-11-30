@@ -374,14 +374,14 @@ async fn result_out(
     let Actor::Project { project_id, .. } = actor else {
         return json_error(StatusCode::FORBIDDEN, "for projects' agents");
     };
-    let mine = state
-        .db
-        .call(move |c| crate::remote::get(c, id))
-        .await
-        .ok()
-        .flatten()
-        .is_some_and(|j| j.project_id == project_id);
-    if !mine || name.contains('/') || name.starts_with('.') {
+    let Some(job) = state.db.call(move |c| crate::remote::get(c, id)).await.ok().flatten() else {
+        return json_error(StatusCode::NOT_FOUND, "no such result");
+    };
+    // Another project's job is refused as that, like its output and stopping it.
+    if job.project_id != project_id {
+        return json_error(StatusCode::FORBIDDEN, "not your job");
+    }
+    if name.contains('/') || name.starts_with('.') {
         return json_error(StatusCode::NOT_FOUND, "no such result");
     }
     match tokio::fs::File::open(results_dir(&state, id).join(&name)).await {

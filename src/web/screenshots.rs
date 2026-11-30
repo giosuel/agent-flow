@@ -46,6 +46,14 @@ async fn upload(
     Query(q): Query<UploadQuery>,
     body: Bytes,
 ) -> Response {
+    // A project's token naming another project: refused as that, before anything else is looked
+    // at (it was a 400 among the input's errors, after the file was taken in).
+    if let (Actor::Project { slug, .. }, Some(p)) = (&actor, q.project.as_deref().map(str::trim))
+        && !p.is_empty()
+        && p != slug
+    {
+        return json_error(StatusCode::FORBIDDEN, format!("your token can change only {slug}"));
+    }
     let name = q.name.split_whitespace().collect::<Vec<_>>().join(" ");
     if name.is_empty() || name.chars().count() > 120 {
         return json_error(StatusCode::BAD_REQUEST, "give it a name (up to 120 characters)");
