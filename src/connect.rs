@@ -654,6 +654,32 @@ pub fn project_setup(
         && st["who"]["kind"] == "project"
     {
         let slug = s(&st["who"]["name"]);
+        // The settings are the folder's own word (a cloned repository may bring them, naming
+        // another project's token file here): the server says where that project is set up.
+        // Anywhere else, its token isn't given to this folder's agent unasked (T-181).
+        let checkout = Client::with_token(&url, &token)
+            .get("/api/projects")
+            .ok()
+            .and_then(|v| {
+                v["projects"].as_array()?.iter().find(|p| p["slug"] == slug.as_str()).map(|p| s(&p["checkout"]))
+            })
+            .unwrap_or_default();
+        if !same_folder(&checkout, &folder) {
+            let what = format!(
+                "{}'s settings name {slug}'s token, but {slug} is set up in {}",
+                folder.display(),
+                if checkout.is_empty() { "no folder yet" } else { checkout.as_str() }
+            );
+            if !interactive {
+                bail!(
+                    "{what}. Not set up here as {slug}: run flow project setup in a terminal to confirm it, or with a setup code from the project's page"
+                );
+            }
+            let answer = ask(&format!("{what}. Set this folder up as {slug} too? (y/n)"), "n")?;
+            if !matches!(answer.to_lowercase().as_str(), "y" | "yes") {
+                bail!("left as it is");
+            }
+        }
         println!("{} is set up already as {slug} on {url}; refreshing its setup.", folder.display());
         // The name its hooks give the session stays (Imaginarium's agent, 2026-11-18: a refresh
         // had turned "--session Imaginarium" into the slug).
@@ -761,7 +787,18 @@ fn check_setup(
         return Err(format!("{} isn't one of this machine's AgentFlow tokens", file.display()));
     }
     let token = crate::cli::read_token(&file).map_err(|e| format!("{e:#}"))?;
+    // A folder is a project's: its settings never pick the consultant's token, or a machine's or
+    // a builder's, which may lie in a token folder too.
+    if !token.starts_with("af_prj_") {
+        return Err(format!("{} isn't a project's token", file.display()));
+    }
     Ok(Some((url.to_owned(), token)))
+}
+
+/// Is `folder` where the server says the project is set up (its checkout)?
+fn same_folder(checkout: &str, folder: &Path) -> bool {
+    let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_owned());
+    !checkout.trim().is_empty() && real(&expand_home(checkout.trim())) == real(folder)
 }
 
 /// The server and token of a folder's setup, when it's this machine's own (see [`check_setup`]).
@@ -953,6 +990,27 @@ mod tests {
         assert_eq!(found(Some(ours)), None);
         set(&tokens.join("gh.token"), ours);
         assert_eq!(found(Some(ours)), None, "a file that isn't an AgentFlow token was read");
+        // Review of #194, item 5: nor a token of the token folder that isn't a project's.
+        for (file, token) in [("consultant.token", "af_adm_x"), ("builder.token", "af_bld_x"), ("token", "af_dev_x")] {
+            std::fs::write(tokens.join(file), format!("{token}\n")).unwrap();
+            set(&tokens.join(file), ours);
+            assert_eq!(found(Some(ours)), None, "{file} was picked by a folder's settings");
+        }
+    }
+
+    /// Review of #194, item 5: a refresh goes on unasked only in the folder the server knows as
+    /// the project's.
+    #[test]
+    fn a_refresh_is_for_the_projects_own_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, other) = (dir.path().join("app"), dir.path().join("cloned"));
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let checkout = app.display().to_string();
+        assert!(same_folder(&checkout, &app));
+        assert!(same_folder(&format!("{checkout}/"), &dir.path().join("cloned/../app")));
+        assert!(!same_folder(&checkout, &other));
+        assert!(!same_folder("", &app), "a project without a folder yet");
     }
 
     #[test]
