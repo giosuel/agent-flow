@@ -278,10 +278,14 @@ async fn page(
         _ => None,
     };
     let now = crate::util::now_ms();
+    // `taken` comes from the address: only the file's own section titles are shown (03-3).
+    let taken = q.taken.as_deref().and_then(|t| {
+        super::editor::known_sections(t, file.iter().flat_map(|f| f.sections.iter().map(|s| s.title.as_str())))
+    });
     let notice = match (q.saved, q.error.as_deref()) {
         (Some(r), _) => Some((
             true,
-            match q.taken.as_deref().filter(|t| !t.is_empty()) {
+            match taken.as_deref() {
                 Some(t) => {
                     format!("Saved as rev {r}, with the newer version of {t} merged in. Agents read it from now on.")
                 }

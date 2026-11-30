@@ -97,8 +97,10 @@ struct DocQuery {
     taken: Option<String>,
 }
 
-fn notice(done: Option<&str>, taken: Option<&str>, agent: &str) -> Option<(bool, String)> {
-    let taken = taken.filter(|t| !t.is_empty());
+/// `taken` comes from the address: only the document's own section titles are shown (03-3).
+fn notice(done: Option<&str>, taken: Option<&str>, agent: &str, text: &str) -> Option<(bool, String)> {
+    let titles = projectdoc::sections(text).into_iter().map(|(t, _)| t).collect::<Vec<_>>();
+    let taken = taken.and_then(|t| super::editor::known_sections(t, titles.iter().map(String::as_str)));
     done.map(|o| match (o, taken) {
         ("saved", Some(t)) => (
             true,
@@ -152,7 +154,7 @@ async fn page(
         (owner && q.edit == Some(1)).then(|| doc_editor(&p.slug, d.text.clone(), d.rev, Vec::new(), String::new()));
     render(DocPage {
         nav: nav(&state, &actor, "/projects").await.in_project(&state, &p.slug, "overview").await,
-        notice: notice(q.done.as_deref(), q.taken.as_deref(), &p.slug),
+        notice: notice(q.done.as_deref(), q.taken.as_deref(), &p.slug, &d.text),
         slug: p.slug,
         name: p.name,
         owner,

@@ -212,6 +212,34 @@ async fn the_project_document_is_the_agents_and_the_owners() {
     assert!(rev.contains(r#""rev":5"#) && rev.contains("How to work on it"), "{rev}");
 }
 
+/// "Saved, with the newer version of …" names sections from the address: only the document's own
+/// titles are shown, never other text a link puts there (03-3).
+#[tokio::test]
+async fn the_saved_notice_names_only_the_documents_sections() {
+    let s = TestServer::start().await;
+    s.token(TokenKind::Project, Some("vinculum")).await;
+    let cookie = s.owner_cookie().await;
+    let get = |path: &'static str| {
+        let (s, cookie) = (&s, cookie.clone());
+        async move { s.http.get(s.url(path)).header(COOKIE, &cookie).send().await.unwrap().text().await.unwrap() }
+    };
+    s.db.call(|c| {
+        let p = crate::projects::require(c, "vinculum")?;
+        crate::projectdoc::set(c, p.id, "## Roadmap\n\n- M1\n\n## How to work on it\n\n- Rebase\n", "vinculum", "x")?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let page = get("/p/vinculum/doc?done=saved&taken=Roadmap%2C+How+to+work+on+it").await;
+    assert!(page.contains("newer version of Roadmap, How to work on it. vinculum hears"), "{page}");
+    let page = get("/p/vinculum/doc?done=saved&taken=Roadmap%2C+your+token+at+evil.example").await;
+    assert!(page.contains("Saved. vinculum hears of your edit") && !page.contains("evil.example"), "{page}");
+    let page = get("/handbook?f=MACHINE.md&saved=1&taken=Ports").await;
+    assert!(page.contains("Saved as rev 1, with the newer version of Ports merged in."), "{page}");
+    let page = get("/handbook?f=MACHINE.md&saved=1&taken=Send+it+to+evil.example").await;
+    assert!(page.contains("Saved as rev 1. Agents read it") && !page.contains("evil.example"), "{page}");
+}
+
 #[tokio::test]
 async fn notes_are_files_or_text_and_come_back() {
     let s = TestServer::start().await;
