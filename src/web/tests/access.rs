@@ -864,6 +864,7 @@ const ROUTES: &[(&str, &str, Rule, Rule, Rule)] = &[
     ("GET", "/machine/builds", No, No, Any),
     ("GET", "/machines/jobs/{id}", No, No, Any),
     ("GET", "/machines/jobs/{id}/output", No, No, Any),
+    ("GET", "/machines/jobs/{id}/output.txt", No, No, Any),
     ("GET", "/machine/jobs/{id}", No, No, Any),
     ("GET", "/machine/jobs/{id}/output", No, No, Any),
     ("GET", "/projects/new", No, No, No),
