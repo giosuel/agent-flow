@@ -1697,7 +1697,9 @@ ol.lrows { padding: 0; margin: 0; list-style: none; gap: 0; }
 .me-pop form { margin: 0; }
 @media (max-width: 700px) {
   .me-btn { width: 36px; height: 36px; }
-  .me-menu[open]::before { content: ""; position: fixed; inset: 0; z-index: 29; background: var(--scrim); }
+  /* The scrim is the summary's: a tap on it (beside the sheet, or where the icon is) is a tap on the
+     summary, which closes the menu (06-2). On the details itself, a tap did nothing. */
+  .me-menu[open] > .me-btn::before { content: ""; position: fixed; inset: 0; z-index: 29; background: var(--scrim); cursor: default; }
   .me-pop { position: fixed; top: auto; left: 8px; right: 8px; bottom: max(8px, env(safe-area-inset-bottom)); width: auto; padding: 8px; border-radius: var(--r-xl); }
   .me-item { min-height: 48px; font-size: var(--fs-body); }
 }

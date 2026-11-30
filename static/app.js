@@ -779,8 +779,8 @@ document.addEventListener("change", (e) => {
       box.el.classList.remove("busy");
     }
   };
-  const open = (url, soft) => {
-    d = window.afDlg.open({ size: "lg", cls: "sdlg", title: "Settings", closed: () => { d = null; } });
+  const open = (url, soft, opener) => {
+    d = window.afDlg.open({ size: "lg", cls: "sdlg", title: "Settings", opener, closed: () => { d = null; } });
     d.body.innerHTML = '<p class="sub sdlg-wait">Loading…</p>';
     // Inside: section links load in place; forms post and show the section they come back to.
     d.el.addEventListener("click", (e) => {
@@ -815,8 +815,12 @@ document.addEventListener("change", (e) => {
     e.preventDefault();
     // From the bell's panel: that closes first.
     window.afDlg.closePop();
+    // From the "you" menu: that closes too, so it isn't back over the page when Settings closes,
+    // and focus goes back to its icon, not to an item hidden in it (06-2, 07-3).
+    const menu = a.closest("details[data-menu]");
+    if (menu) menu.open = false;
     const u = new URL(a.href, location.href);
-    if (d) load(u.pathname + u.search); else open(u.pathname + u.search);
+    if (d) load(u.pathname + u.search); else open(u.pathname + u.search, false, menu ? menu.querySelector("summary") : null);
   });
 })();
 
