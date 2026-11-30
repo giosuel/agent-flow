@@ -152,7 +152,18 @@ fn read_json(read: &Read) -> anyhow::Result<Value> {
 /// The conversation file Claude Code names on a hook's stdin, checked to be one of the project
 /// folder's own: a project's token never carries another folder's sessions.
 fn hook_files(input: &Value) -> anyhow::Result<(PathBuf, Vec<PathBuf>)> {
-    let cwd = input["cwd"].as_str().map(PathBuf::from).or_else(|| std::env::current_dir().ok()).context("no folder")?;
+    hook_files_in(input, std::env::var_os("CLAUDE_PROJECT_DIR").filter(|d| !d.is_empty()).map(PathBuf::from))
+}
+
+/// [`hook_files`], given the folder the session was started in (`CLAUDE_PROJECT_DIR`, which Claude
+/// Code gives its hooks). The input's `cwd` follows the agent's `cd`, into a worktree in its
+/// scratchpad say, while the conversation stays filed under the folder it started in; asked from
+/// the `cwd` alone, nothing was sent while the agent worked elsewhere (08-7).
+fn hook_files_in(input: &Value, started: Option<PathBuf>) -> anyhow::Result<(PathBuf, Vec<PathBuf>)> {
+    let cwd = started
+        .or_else(|| input["cwd"].as_str().map(PathBuf::from))
+        .or_else(|| std::env::current_dir().ok())
+        .context("no folder")?;
     let project_dir = project_dir_from(&cwd);
     let mine = folder_of(&project_dir);
     let mut files = Vec::new();
@@ -290,5 +301,25 @@ fn detach(args: &ClientArgs, files: &[PathBuf]) -> anyhow::Result<()> {
     match cmd.spawn() {
         Ok(_) => Ok(()),
         Err(e) => bail!("starting the sync: {e}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 08-7: a session working in a worktree elsewhere still sends its conversation.
+    #[test]
+    fn a_session_in_a_worktree_still_syncs() {
+        let project = PathBuf::from("/home/u/proj");
+        let t = folder_of(&project).join("abc.jsonl");
+        let input = json!({"cwd": "/tmp/claude-1000/x/scratchpad/wt-a", "transcript_path": t});
+        assert_eq!(hook_files_in(&input, Some(project)).unwrap().1, vec![t.clone()]);
+        // Without the folder it started in, the cwd decides, as before: not that folder's.
+        assert!(hook_files_in(&input, None).unwrap().1.is_empty());
+        // And a transcript of another folder is never taken.
+        let other =
+            json!({"cwd": "/home/u/proj", "transcript_path": folder_of(Path::new("/home/u/else")).join("x.jsonl")});
+        assert!(hook_files_in(&other, Some(PathBuf::from("/home/u/proj"))).unwrap().1.is_empty());
     }
 }

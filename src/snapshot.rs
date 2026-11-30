@@ -9,7 +9,7 @@ use std::time::Duration;
 use anyhow::{Context, bail};
 use serde_json::json;
 
-use crate::blobs::{Entry, Manifest};
+use crate::blobs::{Entry, Link, Manifest};
 use crate::cli::Client;
 
 fn git(dir: &Path, args: &[&str]) -> anyhow::Result<std::process::Output> {
@@ -41,19 +41,36 @@ fn cache_path(top: &Path) -> PathBuf {
         .join(format!("{}.json", crate::usage::folder_for(&top.display().to_string())))
 }
 
-/// Every file git would see here (tracked and new, not ignored, that exists), by content.
+/// Every file and link git would see here (tracked and new, not ignored, that exists), files by
+/// content.
 pub fn manifest(top: &Path) -> anyhow::Result<Manifest> {
+    manifest_with(top, &cache_path(top))
+}
+
+fn manifest_with(top: &Path, cp: &Path) -> anyhow::Result<Manifest> {
     use std::os::unix::fs::MetadataExt;
     let listed = git_text(top, &["ls-files", "-z", "--cached", "--others", "--exclude-standard"])?;
     let mut paths: Vec<&str> = listed.split('\0').filter(|p| !p.is_empty()).collect();
     paths.sort_unstable();
     paths.dedup();
-    let cp = cache_path(top);
-    let mut cache: Cache = std::fs::read(&cp).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let mut cache: Cache = std::fs::read(cp).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     let mut files = Vec::new();
+    let (mut links, mut outside) = (Vec::new(), Vec::new());
     for p in paths {
         let full = top.join(p);
         let Ok(md) = std::fs::symlink_metadata(&full) else { continue };
+        // A link travels as itself (T-184): one into the checkout is made there too; one that
+        // leads out of it would mean nothing on the builder.
+        if md.file_type().is_symlink() {
+            let target = std::fs::read_link(&full)?;
+            match target.to_str() {
+                Some(t) if crate::blobs::link_inside(p, t).is_ok() => {
+                    links.push(Link { path: p.to_owned(), target: t.to_owned() })
+                }
+                _ => outside.push(p),
+            }
+            continue;
+        }
         if !md.file_type().is_file() {
             continue;
         }
@@ -71,9 +88,25 @@ pub fn manifest(top: &Path) -> anyhow::Result<Manifest> {
     if let Some(d) = cp.parent() {
         let _ = std::fs::create_dir_all(d);
     }
-    let _ = std::fs::write(&cp, serde_json::to_vec(&cache)?);
+    let _ = std::fs::write(cp, serde_json::to_vec(&cache)?);
+    if !outside.is_empty() {
+        let n = outside.len();
+        let s = if n == 1 { "" } else { "s" };
+        eprintln!(
+            "{}",
+            crate::ui::note(&format!("· left out {n} link{s} that lead out of the checkout: {}", outside.join(", ")))
+        );
+    }
     let commit = git_text(top, &["rev-parse", "HEAD"]).map(|s| s.trim().to_owned()).unwrap_or_default();
-    Ok(Manifest { commit, files })
+    Ok(Manifest { commit, files, links })
+}
+
+/// A temporary file next to the user's cache, not in /tmp: results and packs can be gigabytes,
+/// and /tmp is often a small RAM disk that every session shares (08-6).
+pub(crate) fn cache_tempfile() -> std::io::Result<tempfile::NamedTempFile> {
+    let dir = crate::util::expand_home("~/.cache/agentflow");
+    let _ = std::fs::create_dir_all(&dir);
+    tempfile::NamedTempFile::new_in(&dir).or_else(|_| tempfile::NamedTempFile::new())
 }
 
 /// New commits and tags since `base` (all of them if the builder has none), or None.
@@ -81,7 +114,7 @@ fn bundle(top: &Path, base: &str, commit: &str) -> anyhow::Result<Option<Vec<u8>
     if commit.is_empty() || base == commit {
         return Ok(None);
     }
-    let tmp = tempfile::NamedTempFile::new()?;
+    let tmp = cache_tempfile()?;
     let path = tmp.path().display().to_string();
     let known = !base.is_empty() && git(top, &["cat-file", "-e", &format!("{base}^{{commit}}")])?.status.success();
     let mut args = vec!["bundle", "create", "-q", path.as_str(), "HEAD", "--tags"];
@@ -103,15 +136,27 @@ pub struct Uploaded {
     pub sent_files: usize,
 }
 
-/// Where a job would run: (`kind`, online) of the builder, None when the server doesn't say.
-pub fn target(client: &Client, server: Option<&str>) -> Option<(String, bool, String)> {
-    let v =
-        client.get(&format!("/api/remote/base{}", server.map(|s| format!("?server={s}")).unwrap_or_default())).ok()?;
-    Some((
+/// Where a job would run: (`kind`, online, the commit it has) of the builder; None when the server
+/// doesn't say (an older one). An error when AgentFlow can't be reached at all, which isn't "the
+/// server doesn't say": the job would go without a snapshot and be refused for it (08-8).
+pub fn target(client: &Client, server: Option<&str>) -> anyhow::Result<Option<(String, bool, String)>> {
+    let v = match client.get(&format!("/api/remote/base{}", server.map(|s| format!("?server={s}")).unwrap_or_default()))
+    {
+        Ok(v) => v,
+        Err(e) if unreachable(&e) => return Err(e),
+        Err(_) => return Ok(None),
+    };
+    Ok(Some((
         v["kind"].as_str().unwrap_or("").to_owned(),
         v["online"].as_bool().unwrap_or(false),
         v["commit"].as_str().unwrap_or("").to_owned(),
-    ))
+    )))
+}
+
+/// Whether a request failed for want of an answer (no connection, or none in time) rather than
+/// with one.
+pub fn unreachable(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.downcast_ref::<reqwest::Error>().is_some_and(|r| r.is_connect() || r.is_timeout()))
 }
 
 pub fn upload(client: &Client, top: &Path, base: &str) -> anyhow::Result<Uploaded> {
@@ -145,8 +190,7 @@ pub fn upload(client: &Client, top: &Path, base: &str) -> anyhow::Result<Uploade
     }
     if !files.is_empty() || !extra.is_empty() {
         // Files first, then the small ones, in one pack.
-        let tmp = tempfile::NamedTempFile::new_in(crate::util::expand_home("~/.cache/agentflow"))
-            .or_else(|_| tempfile::NamedTempFile::new())?;
+        let tmp = cache_tempfile()?;
         {
             let enc = zstd::stream::write::Encoder::new(std::fs::File::create(tmp.path())?, 3)?.auto_finish();
             let mut tar = tar::Builder::new(enc);
@@ -191,7 +235,7 @@ pub fn fetch_results(
         if !results.contains(&name) {
             continue;
         }
-        let tmp = tempfile::NamedTempFile::new()?;
+        let tmp = cache_tempfile()?;
         client.download(&format!("/api/remote/jobs/{id}/results/{name}"), tmp.path())?;
         let parent = top.join(Path::new(f).parent().unwrap_or(Path::new("")));
         std::fs::create_dir_all(&parent)?;
@@ -228,4 +272,51 @@ pub fn fetch_results(
         got.push(f.clone());
     }
     Ok(got)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 08-8: no answer at all is told apart from an answer that refuses.
+    #[test]
+    fn an_unreachable_server_is_told_apart() {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", closed.local_addr().unwrap());
+        drop(closed);
+        let client = Client::with_token(&url, "af_prj_x");
+        assert!(target(&client, None).is_err(), "nobody listens there");
+        assert!(!unreachable(&anyhow::anyhow!("404 Not Found: request failed")));
+    }
+
+    /// 08-6: packs, bundles and results are written next to the user's cache, not to /tmp.
+    #[test]
+    fn big_files_stay_out_of_tmp() {
+        assert!(cache_tempfile().unwrap().path().starts_with(crate::util::expand_home("~/.cache/agentflow")));
+    }
+
+    /// T-184: a link git tracks belongs to the snapshot.
+    #[test]
+    fn tracked_links_are_in_the_snapshot() {
+        let d = tempfile::tempdir().unwrap();
+        let git = |a: &[&str]| std::process::Command::new("git").arg("-C").arg(d.path()).args(a).output().unwrap();
+        git(&["init", "-q"]);
+        std::fs::write(d.path().join("README.md"), "hi").unwrap();
+        std::fs::create_dir(d.path().join("sub")).unwrap();
+        std::os::unix::fs::symlink("../README.md", d.path().join("sub/README.md")).unwrap();
+        std::os::unix::fs::symlink("/etc/hostname", d.path().join("host")).unwrap();
+        git(&["add", "."]);
+        let cache = tempfile::tempdir().unwrap();
+        let m = manifest_with(d.path(), &cache.path().join("hashes.json")).unwrap();
+        let paths: Vec<&str> = m.files.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(paths, ["README.md"]);
+        assert_eq!(
+            m.links,
+            [Link { path: "sub/README.md".into(), target: "../README.md".into() }],
+            "out of it: left out"
+        );
+        // Without links, a manifest is written as before (older builders read it the same).
+        let plain = Manifest { commit: "c".into(), files: Vec::new(), links: Vec::new() };
+        assert_eq!(serde_json::to_string(&plain).unwrap(), r#"{"commit":"c","files":[]}"#);
+    }
 }

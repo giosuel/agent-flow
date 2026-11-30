@@ -437,7 +437,8 @@ async fn render_page(
     // Passkeys, browsers and devices are the person's own (D-270).
     let me = actor.person().unwrap_or(0);
     let now = now_ms();
-    let (passkeys, devices, toggles, tokens, sessions, projects) = state
+    let token_dir = state.config.token_dir();
+    let (passkeys, devices, toggles, tokens, rotatable, sessions, projects) = state
         .db
         .call(move |c| {
             let passkeys = passkey::list(c, me)?;
@@ -447,6 +448,7 @@ async fn render_page(
                 .map(|&k| Ok((k, push::is_enabled(c, Some(me), k)?)))
                 .collect::<anyhow::Result<Vec<_>>>()?;
             let tokens = auth::list_tokens(c)?;
+            let rotatable = tokens::rotatable(c, &token_dir)?;
             let mut stmt = c.prepare(
                 "SELECT id, method, user_agent, last_seen_at FROM web_sessions
                  WHERE revoked_at IS NULL AND expires_at > ?1 AND person_id = ?2 ORDER BY last_seen_at DESC",
@@ -462,16 +464,12 @@ async fn render_page(
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
             let projects = crate::projects::list(c)?;
-            Ok((passkeys, devices, toggles, tokens, sessions, projects))
+            Ok((passkeys, devices, toggles, tokens, rotatable, sessions, projects))
         })
         .await?;
 
     let when = |t: Option<i64>| t.map(|t| ago(t, now)).unwrap_or_else(|| "never".into());
     let active = tokens.into_iter().filter(|t| t.revoked_at.is_none());
-    let machine_of = |slug: &Option<String>| {
-        let slug = slug.as_deref()?;
-        projects.iter().find(|p| p.slug == slug).map(|p| p.machine.clone())
-    };
     let (device_tokens, agent_tokens): (Vec<_>, Vec<_>) = active
         .map(|t| TokenView {
             id: t.id,
@@ -485,10 +483,7 @@ async fn render_page(
                 "builder" => "builder: runs builds on its machine",
                 _ => "read, CLI and viber-run",
             },
-            rotate: t
-                .kind
-                .parse::<auth::TokenKind>()
-                .is_ok_and(|k| tokens::rotates_here(k, machine_of(&t.project).as_deref())),
+            rotate: rotatable.contains(&t.id),
             used: when(t.last_used_at),
             added: ago(t.created_at, now),
             from: t.last_used_from.clone().unwrap_or_default(),

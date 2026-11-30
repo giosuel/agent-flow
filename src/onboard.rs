@@ -257,8 +257,14 @@ pub fn create_files(
         std::fs::create_dir_all(folder).with_context(|| format!("creating {}", folder.display()))?;
         steps.push(format!("Created {}.", folder.display()));
     }
-    if folder.join(".git").exists() {
-        steps.push("It's a git repository already.".into());
+    // Asked of git, not of a `.git` here: a folder inside a repository (a monorepo's app) is part
+    // of that one, and a repository of its own would take the agent's commits away from it.
+    if let Some(top) = repo_top(folder) {
+        if std::fs::canonicalize(folder).is_ok_and(|f| f == top) {
+            steps.push("It's a git repository already.".into());
+        } else {
+            steps.push(format!("It's in the git repository at {} already.", top.display()));
+        }
     } else {
         let out = std::process::Command::new("git")
             .arg("-C")
@@ -319,7 +325,7 @@ pub fn create_files(
 pub fn hook_commands(token_file: &Path, name: &str, public_url: &str) -> Vec<(&'static str, Vec<String>)> {
     let bin = bin();
     // The server and token are named, so the hooks don't depend on a config file being found.
-    let tf = format!("{} --url {}", token_file.display(), shell_word(public_url.trim_end_matches('/')));
+    let tf = format!("{} --url {}", path_word(token_file), shell_word(public_url.trim_end_matches('/')));
     let session = shell_word(name);
     vec![
         (
@@ -342,20 +348,41 @@ pub fn statusline_command(token_file: &Path, public_url: &str) -> String {
     format!(
         "{} statusline --token-file {} --url {}",
         bin(),
-        token_file.display(),
+        path_word(token_file),
         shell_word(public_url.trim_end_matches('/'))
     )
 }
 
 fn is_ours_statusline(command: &str) -> bool {
-    let program = command.split_whitespace().next().unwrap_or("");
-    let name = Path::new(program).file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let program = first_word(command);
+    let name = Path::new(&program).file_name().and_then(|n| n.to_str()).unwrap_or("");
     name == "flow" && command.contains(" statusline")
 }
 
-/// The `flow` program the hooks and the MCP sign-in call: installed next to the server.
+/// The `flow` program the hooks and the MCP sign-in call: installed next to the server. As a
+/// shell word, like every path in these commands: Claude Code runs them through a shell, so a
+/// space in a home folder or the token folder would split it (08-11).
 fn bin() -> String {
-    crate::util::flow_path().display().to_string()
+    path_word(&crate::util::flow_path())
+}
+
+fn path_word(path: &Path) -> String {
+    shell_word(&path.display().to_string())
+}
+
+/// A command's first word, read back as [`shell_word`] writes it.
+fn first_word(command: &str) -> String {
+    let mut word = String::new();
+    let mut chars = command.trim_start().chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => word.extend(chars.by_ref().take_while(|&c| c != '\'')),
+            '\\' => word.extend(chars.next()),
+            c if c.is_whitespace() => break,
+            c => word.push(c),
+        }
+    }
+    word
 }
 
 /// AgentFlow's entry in the folder's `.mcp.json`: the token is read from its file whenever
@@ -364,12 +391,12 @@ fn mcp_server(token_file: &Path, public_url: &str) -> serde_json::Value {
     serde_json::json!({
         "type": "http",
         "url": format!("{}/mcp", public_url.trim_end_matches('/')),
-        "headersHelper": format!("{} mcp-headers --token-file {}", bin(), token_file.display()),
+        "headersHelper": format!("{} mcp-headers --token-file {}", bin(), path_word(token_file)),
     })
 }
 
 /// A word for the shell: as it is when it's plain, single-quoted otherwise.
-fn shell_word(s: &str) -> String {
+pub(crate) fn shell_word(s: &str) -> String {
     if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_.:/".contains(c)) {
         s.to_owned()
     } else {
@@ -380,8 +407,8 @@ fn shell_word(s: &str) -> String {
 /// One of AgentFlow's own hooks (any version of them: `flow hello` from before the split,
 /// `flow hello` since), found by its command.
 fn is_ours(command: &str) -> bool {
-    let program = command.split_whitespace().next().unwrap_or("");
-    let name = Path::new(program).file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let program = first_word(command);
+    let name = Path::new(&program).file_name().and_then(|n| n.to_str()).unwrap_or("");
     matches!(name, "agentflow" | "flow")
         && command.contains("--token-file")
         && (command.contains(" hello ") || command.contains(" news ") || command.contains(" sync "))
@@ -409,11 +436,27 @@ fn read_object(path: &Path) -> anyhow::Result<serde_json::Map<String, serde_json
 }
 
 fn write_json(path: &Path, v: serde_json::Map<String, serde_json::Value>) -> anyhow::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
+    // The file keeps its mode: other MCP servers' keys or personal env in it may be kept private
+    // (08-12). A new one gets the usual mode.
+    let mode = std::fs::metadata(path).ok().map(|m| m.permissions().mode() & 0o777);
     let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_string_pretty(&serde_json::Value::Object(v))? + "\n")?;
+    let _ = std::fs::remove_file(&tmp);
+    let mut open = std::fs::OpenOptions::new();
+    open.write(true).create_new(true);
+    if let Some(m) = mode {
+        open.mode(m);
+    }
+    let mut f = open.open(&tmp)?;
+    f.write_all((serde_json::to_string_pretty(&serde_json::Value::Object(v))? + "\n").as_bytes())?;
+    if let Some(m) = mode {
+        f.set_permissions(std::fs::Permissions::from_mode(m))?;
+    }
+    drop(f);
     std::fs::rename(&tmp, path)?;
     Ok(())
 }
@@ -430,6 +473,37 @@ fn write_json(path: &Path, v: serde_json::Map<String, serde_json::Value>) -> any
 /// repository commits is left alone. Claude's own `~/.claude.json` is never touched: running
 /// sessions rewrite it all the time.
 pub fn write_setup(folder: &Path, token_file: &Path, name: &str, public_url: &str) -> anyhow::Result<String> {
+    write_setup_with(folder, token_file, name, public_url, &user_settings())
+}
+
+/// Claude Code's user settings: `settings.json` in CLAUDE_CONFIG_DIR, or in `~/.claude`.
+fn user_settings() -> PathBuf {
+    // The tests don't read the settings of whoever runs them.
+    if cfg!(test) {
+        return PathBuf::from("/nonexistent/.claude/settings.json");
+    }
+    match std::env::var_os("CLAUDE_CONFIG_DIR") {
+        Some(d) if !d.is_empty() => PathBuf::from(d).join("settings.json"),
+        _ => crate::util::home_dir().join(".claude/settings.json"),
+    }
+}
+
+/// A status line someone else set (not `flow statusline`) in these settings.
+fn their_statusline(settings: &serde_json::Map<String, serde_json::Value>) -> bool {
+    settings
+        .get("statusLine")
+        .and_then(|v| v.get("command"))
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|c| !is_ours_statusline(c))
+}
+
+fn write_setup_with(
+    folder: &Path,
+    token_file: &Path,
+    name: &str,
+    public_url: &str,
+    user_settings: &Path,
+) -> anyhow::Result<String> {
     use serde_json::{Map, Value, json};
     let mut did = Vec::new();
     // The MCP server.
@@ -488,16 +562,22 @@ pub fn write_setup(folder: &Path, token_file: &Path, name: &str, public_url: &st
     if !approved.iter().any(|v| v == "agentflow") {
         approved.push("agentflow".into());
     }
-    // The status line: the plan's windows, sent to AgentFlow (M13). One the owner set stays.
-    let status = statusline_command(token_file, public_url);
-    let theirs = settings
-        .get("statusLine")
-        .and_then(|v| v.get("command"))
-        .and_then(Value::as_str)
-        .is_some_and(|c| !is_ours_statusline(c));
-    if !theirs {
-        settings.insert("statusLine".into(), json!({"type": "command", "command": status, "padding": 0}));
-    }
+    // The status line: the plan's windows, sent to AgentFlow (M13). One the owner set stays: here,
+    // in the repository's shared settings or in their user settings. Local settings win over the
+    // other two, so ours here would hide theirs (08-5).
+    let elsewhere = [user_settings.to_owned(), folder.join(".claude/settings.json")]
+        .iter()
+        .any(|p| read_object(p).is_ok_and(|o| their_statusline(&o)));
+    let status = if their_statusline(&settings) {
+        "your own status line kept (so the plan's usage isn't sent)"
+    } else if elsewhere {
+        settings.remove("statusLine");
+        "your own status line kept (so the plan's usage isn't sent)"
+    } else {
+        let line = statusline_command(token_file, public_url);
+        settings.insert("statusLine".into(), json!({"type": "command", "command": line, "padding": 0}));
+        "the status line (the plan's usage)"
+    };
     let env = settings.entry("env").or_insert_with(|| json!({}));
     let Some(env) = env.as_object_mut() else {
         bail!("\"env\" in {} isn't an object, so it was left alone", path.display())
@@ -506,7 +586,7 @@ pub fn write_setup(folder: &Path, token_file: &Path, name: &str, public_url: &st
     env.insert("AGENTFLOW_URL".into(), public_url.trim_end_matches('/').into());
     write_json(&path, settings)?;
     did.push(format!(
-        "in {}: the hooks (hello on every start, resume, /clear and compaction; the news before each of your prompts; the conversations sent after each reply), the status line (the plan's usage), the server approved, and AGENTFLOW_TOKEN_FILE and AGENTFLOW_URL for its `flow` commands{}",
+        "in {}: the hooks (hello on every start, resume, /clear and compaction; the news before each of your prompts; the conversations sent after each reply), {status}, the server approved, and AGENTFLOW_TOKEN_FILE and AGENTFLOW_URL for its `flow` commands{}",
         path.display(),
         keep_out_of_git(folder, ".claude/settings.local.json")?
     ));
@@ -528,13 +608,24 @@ pub fn setup_present(folder: &Path, token_file: &Path, name: &str, public_url: &
         .ok()
         .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
         .is_some_and(|m| m["mcpServers"]["agentflow"] == mcp_server(token_file, public_url));
-    let status = settings["statusLine"]["command"].as_str().is_some();
+    let status = settings["statusLine"]["command"].as_str().is_some()
+        || [user_settings(), folder.join(".claude/settings.json")]
+            .iter()
+            .any(|p| read_object(p).is_ok_and(|o| their_statusline(&o)));
     hooks && approved && env && mcp && status
+}
+
+/// The top folder of the git repository a folder is in (itself or one above it), if any.
+fn repo_top(folder: &Path) -> Option<PathBuf> {
+    let out =
+        std::process::Command::new("git").arg("-C").arg(folder).args(["rev-parse", "--show-toplevel"]).output().ok()?;
+    let top = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    (out.status.success() && !top.is_empty()).then(|| PathBuf::from(top))
 }
 
 /// Whether git tracks this file in the folder's repository.
 fn tracked(folder: &Path, rel: &str) -> bool {
-    folder.join(".git").exists()
+    repo_top(folder).is_some()
         && std::process::Command::new("git")
             .arg("-C")
             .arg(folder)
@@ -546,7 +637,7 @@ fn tracked(folder: &Path, rel: &str) -> bool {
 /// Makes git ignore a file in the folder's repository, through `.git/info/exclude` (local, never
 /// committed). Returns a few words for the step.
 fn keep_out_of_git(folder: &Path, rel: &str) -> anyhow::Result<String> {
-    if !folder.join(".git").exists() {
+    if repo_top(folder).is_none() {
         return Ok(String::new());
     }
     let git = |args: &[&str]| {
@@ -567,16 +658,34 @@ fn keep_out_of_git(folder: &Path, rel: &str) -> anyhow::Result<String> {
     }
     let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
     let exclude = if Path::new(&path).is_absolute() { PathBuf::from(path) } else { folder.join(path) };
+    // The pattern is from the repository's top: the folder may be one inside it.
+    let out = git(&["rev-parse", "--show-prefix"]).context("running git rev-parse")?;
+    if !out.status.success() {
+        bail!("git rev-parse: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    let prefix = String::from_utf8_lossy(&out.stdout).trim().to_owned();
     let mut text = std::fs::read_to_string(&exclude).unwrap_or_default();
     if !text.is_empty() && !text.ends_with('\n') {
         text.push('\n');
     }
-    text.push_str(&format!("/{rel}\n"));
+    text.push_str(&format!("/{}\n", exclude_pattern(&format!("{prefix}{rel}"))));
     if let Some(dir) = exclude.parent() {
         std::fs::create_dir_all(dir)?;
     }
     std::fs::write(&exclude, text)?;
     Ok(" (added to .git/info/exclude, so git ignores it without a commit)".into())
+}
+
+/// A path as a gitignore pattern that matches only itself: wildcards and spaces escaped.
+fn exclude_pattern(path: &str) -> String {
+    let mut out = String::new();
+    for c in path.chars() {
+        if "\\*?[ ".contains(c) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// The owner's one command for a project's folder: start the agent there. Everything else is
@@ -614,6 +723,74 @@ mod tests {
         assert!(!is_ours("/usr/bin/notflow hello --token-file /t"));
         assert!(is_ours("/home/v/.local/bin/flow sync --token-file /t"));
         assert!(!is_ours("echo agentflow hello --token-file"));
+        assert!(is_ours("'/home/a b/.local/bin/flow' news --token-file '/home/a b/t.token'"));
+    }
+
+    /// 08-11: Claude Code runs these commands through a shell; a path with a space stays one word.
+    #[test]
+    fn paths_in_the_commands_are_shell_words() {
+        let token = Path::new("/home/a b/.config/agentflow/tokens/x.token");
+        let all = hook_commands(token, "X", "https://f");
+        for c in all.iter().flat_map(|(_, c)| c).chain([&statusline_command(token, "https://f")]) {
+            assert!(c.contains("--token-file '/home/a b/.config/agentflow/tokens/x.token' --url https://f"), "{c}");
+        }
+        let helper = mcp_server(token, "https://f")["headersHelper"].as_str().unwrap().to_owned();
+        assert!(helper.ends_with(" mcp-headers --token-file '/home/a b/.config/agentflow/tokens/x.token'"), "{helper}");
+        assert_eq!(first_word(r"'/home/it'\''s/flow' news"), "/home/it's/flow");
+        // Written again, the earlier hooks and status line are known as ours and replaced.
+        let home = tempfile::tempdir().unwrap();
+        let folder = home.path().join("x");
+        std::fs::create_dir_all(&folder).unwrap();
+        write_setup(&folder, token, "X", "https://f").unwrap();
+        let line = |c: &str| format!("'/home/a b/.local/bin/flow' {}", c.split_once(' ').unwrap().1);
+        let settings = settings_path(&folder);
+        let mut v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+        let moved = line(v["statusLine"]["command"].as_str().unwrap());
+        v["statusLine"]["command"] = moved.into();
+        let news = line(v["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"].as_str().unwrap());
+        v["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"] = news.into();
+        std::fs::write(&settings, v.to_string()).unwrap();
+        write_setup(&folder, token, "X", "https://f").unwrap();
+        let text = std::fs::read_to_string(&settings).unwrap();
+        assert_eq!(text.matches(" news --token-file").count(), 1, "{text}");
+        assert!(!text.contains("/home/a b/.local/bin/flow' statusline"), "{text}");
+    }
+
+    /// T-183: a project folder inside a repository is part of that repository.
+    #[test]
+    fn a_subfolder_of_a_repository_gets_no_repository_of_its_own() {
+        let home = tempfile::tempdir().unwrap();
+        let outer = home.path().join("mono");
+        std::fs::create_dir_all(outer.join("my app")).unwrap();
+        let out = std::process::Command::new("git").arg("-C").arg(&outer).args(["init", "-q"]).output().unwrap();
+        assert!(out.status.success());
+        let p = NewProject { name: "App".into(), slug: "app".into(), ..Default::default() };
+        let folder = outer.join("my app");
+        let done = create_files(
+            &p,
+            &folder,
+            "af_prj_x",
+            &home.path().join("tokens"),
+            &home.path().join("claude"),
+            "https://f",
+        )
+        .unwrap();
+        assert!(!folder.join(".git").exists(), "a nested repository was made: {:?}", done.steps);
+        assert!(done.steps.iter().any(|s| s.contains("in the git repository at")), "{:?}", done.steps);
+        // Its setup stays out of the repository it's in; the rest of the folder, and the top's
+        // own files of the same names, don't.
+        std::fs::write(folder.join("main.rs"), "").unwrap();
+        std::fs::write(outer.join(".mcp.json"), "{}").unwrap();
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&outer)
+            .args(["status", "--porcelain", "--untracked-files=all"])
+            .output()
+            .unwrap();
+        let status = String::from_utf8_lossy(&out.stdout);
+        let mut lines: Vec<&str> = status.lines().collect();
+        lines.sort_unstable();
+        assert_eq!(lines, ["?? \"my app/main.rs\"", "?? .mcp.json"], "{status}");
     }
 
     #[test]
@@ -758,6 +935,52 @@ mod tests {
         assert!(step.contains("is committed in the repository"), "{step}");
         assert_eq!(std::fs::read_to_string(other.join(".mcp.json")).unwrap(), "{}\n");
         assert!(!setup_present(&other, &token, "Other", url));
+    }
+
+    /// 08-12: rewriting the files keeps their mode.
+    #[test]
+    fn rewritten_settings_keep_their_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let folder = home.path().join("x");
+        std::fs::create_dir_all(folder.join(".claude")).unwrap();
+        let files = [folder.join(".mcp.json"), settings_path(&folder)];
+        for f in &files {
+            std::fs::write(f, "{}").unwrap();
+            std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        write_setup(&folder, &home.path().join("t.token"), "X", "https://f").unwrap();
+        for f in &files {
+            assert_eq!(std::fs::metadata(f).unwrap().permissions().mode() & 0o777, 0o600, "{}", f.display());
+        }
+    }
+
+    /// 08-5: a status line the owner set in their user settings, or the repository in its shared
+    /// ones, isn't hidden by ours (local settings win over both).
+    #[test]
+    fn the_owners_own_status_line_stays() {
+        let home = tempfile::tempdir().unwrap();
+        let folder = home.path().join("x");
+        std::fs::create_dir_all(folder.join(".claude")).unwrap();
+        let (token, url) = (home.path().join("t.token"), "https://f");
+        let user = home.path().join("user.json");
+        let line = || {
+            let text = std::fs::read_to_string(settings_path(&folder)).unwrap();
+            serde_json::from_str::<serde_json::Value>(&text).unwrap()["statusLine"]["command"].clone()
+        };
+        let step = write_setup_with(&folder, &token, "X", url, &user).unwrap();
+        assert!(line().as_str().unwrap().contains(" statusline "), "nobody else set one");
+        assert!(step.contains("the status line (the plan's usage)"), "{step}");
+        // Set since in their user settings: ours goes from the local file.
+        std::fs::write(&user, r#"{"statusLine": {"type": "command", "command": "~/bin/my-line"}}"#).unwrap();
+        let step = write_setup_with(&folder, &token, "X", url, &user).unwrap();
+        assert_eq!(line(), serde_json::Value::Null);
+        assert!(step.contains("your own status line kept"), "{step}");
+        // The same for one the repository shares.
+        std::fs::remove_file(&user).unwrap();
+        std::fs::write(folder.join(".claude/settings.json"), r#"{"statusLine": {"command": "repo-line"}}"#).unwrap();
+        write_setup_with(&folder, &token, "X", url, &user).unwrap();
+        assert_eq!(line(), serde_json::Value::Null);
     }
 
     #[test]

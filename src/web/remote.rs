@@ -47,9 +47,10 @@ pub fn job_url(id: i64) -> String {
 
 #[derive(Deserialize)]
 struct StartJob {
-    /// What it is, in a few words ("Tests for PR #170"): its title (D-275). Required.
+    /// What it is, in a few words ("Tests for PR #170"): its title (D-275). Required; missing
+    /// only from a flow older than names.
     #[serde(default)]
-    name: String,
+    name: Option<String>,
     /// The checkout (or a folder in it) the command runs in, on this machine.
     dir: String,
     command: Vec<String>,
@@ -111,6 +112,13 @@ async fn start(State(state): State<AppState>, Extension(actor): Extension<Actor>
         )
             .into_response();
     }
+    // A flow from before names sends none and has no --name to add: it needs updating first (02-5).
+    let Some(name) = s.name else {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "give the job a name: this flow is older than job names, so update it (flow update), then flow remote --name \"…\" -- …",
+        );
+    };
     // The builder takes a snapshot: what runs comes with the job, the server reads no checkout.
     let new = {
         if !s.setup && s.manifest.is_empty() {
@@ -129,7 +137,7 @@ async fn start(State(state): State<AppState>, Extension(actor): Extension<Actor>
             return json_error(StatusCode::BAD_REQUEST, "subdir is a folder inside the checkout");
         }
         NewJob {
-            name: s.name,
+            name,
             server: server.name.clone(),
             project_id: *project_id,
             actor: slug.clone(),

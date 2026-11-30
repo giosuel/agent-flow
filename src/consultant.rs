@@ -155,7 +155,12 @@ pub fn write_folder(data_dir: &Path, token: &str, public_url: &str, flow: &Path)
     let mcp = json!({"mcpServers": {"agentflow": {
         "type": "http",
         "url": format!("{}/mcp", public_url.trim_end_matches('/')),
-        "headersHelper": format!("{} mcp-headers --token-file {}", flow.display(), token_file.display()),
+        // Shell words: Claude Code runs it through a shell (08-11).
+        "headersHelper": format!(
+            "{} mcp-headers --token-file {}",
+            crate::onboard::shell_word(&flow.display().to_string()),
+            crate::onboard::shell_word(&token_file.display().to_string())
+        ),
     }}});
     std::fs::write(d.join(".mcp.json"), serde_json::to_string_pretty(&mcp)? + "\n")?;
     let settings = json!({

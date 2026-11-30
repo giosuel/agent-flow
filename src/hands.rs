@@ -43,6 +43,11 @@ pub enum Job {
     TokenExists {
         path: PathBuf,
     },
+    /// Whether a token file holds the token with this hash (see `tokens::rotates_here`).
+    TokenHolds {
+        path: PathBuf,
+        hash: Vec<u8>,
+    },
     /// A project's Claude Code setup in its folder: `.mcp.json` and `.claude/settings.local.json`.
     WriteSetup {
         folder: PathBuf,
@@ -171,6 +176,7 @@ impl Job {
             Job::Exec { argv, cwd, timeout_s } => to_value(exec(&argv, cwd.as_deref(), timeout_s)?),
             Job::WriteToken { path, secret } => to_value(crate::tokens::write_token_file_here(&path, &secret)?),
             Job::TokenExists { path } => to_value(path.exists()),
+            Job::TokenHolds { path, hash } => to_value(crate::tokens::file_holds(&path, &hash)),
             Job::WriteSetup { folder, token_file, name, public_url } => {
                 to_value(crate::onboard::write_setup(&folder, &token_file, &name, &public_url)?)
             }

@@ -702,13 +702,16 @@ async fn failed_passkey_sign_ins_dont_fill_the_log() {
 
 #[tokio::test]
 async fn rotate_is_offered_only_where_the_token_file_is() {
-    let s = TestServer::start().await;
+    let s = TestServer::start_with(|c, data| c.token_dir = data.join("tokens").display().to_string()).await;
     let cookie = s.owner_cookie().await;
-    s.token(TokenKind::Project, Some("herelocal")).await;
+    // A token whose file is in this machine's token folder; the project's machine label says
+    // nothing about that (T-190).
+    let local = s.token(TokenKind::Project, Some("herelocal")).await;
+    crate::tokens::write_token_file_here(&s.state.config.token_dir().join("herelocal.token"), &local).unwrap();
     s.token(TokenKind::Project, Some("faraway")).await;
     let builder =
         s.db.call(|c| {
-            c.execute("UPDATE projects SET machine = 'not-this-host' WHERE slug = 'faraway'", [])?;
+            c.execute("UPDATE projects SET machine = 'not-this-host' WHERE slug = 'herelocal'", [])?;
             Ok(auth::create_token(c, TokenKind::Builder, "bigbox", None)?.0)
         })
         .await
@@ -716,7 +719,7 @@ async fn rotate_is_offered_only_where_the_token_file_is() {
     let page =
         s.http.get(s.url("/settings?s=agents")).header(COOKIE, &cookie).send().await.unwrap().text().await.unwrap();
     assert!(page.contains("herelocal") && page.contains("faraway") && page.contains("bigbox"), "{page}");
-    assert_eq!(page.matches("/rotate\"").count(), 1, "only the local project's token has Rotate");
+    assert_eq!(page.matches("/rotate\"").count(), 1, "only the token whose file is here has Rotate");
     // And the endpoint refuses the others.
     let res = s
         .http
@@ -727,4 +730,378 @@ async fn rotate_is_offered_only_where_the_token_file_is() {
         .await
         .unwrap();
     assert!(!res.status().is_redirection() && !res.status().is_success(), "{}", res.status());
+}
+
+// ---------------------------------------------------------------------------------------------
+// Every route, and who it refuses (A-3). Each handler checks who may call it itself, so nothing in
+// the router makes a new route fail closed: this table does. A route without a row fails the test.
+
+/// What a credential must get on a route.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Rule {
+    /// Refused: 401, 403, or sent to the sign-in page.
+    No,
+    /// Let through on purpose (the handler may still answer 400 or 404 to the dummy input).
+    Yes,
+    /// Not asserted here.
+    Any,
+}
+use Rule::{Any, No, Yes};
+
+/// (method, route as the router names it, no credentials, a builder's token, another project's
+/// token). The paths are filled in with the project "mine" and dummy ids; the project token is the
+/// project "other"'s. A project token reads every project, so `Any` stands in its column on what
+/// agents may read or do for their own project; `No` on what is for people only and on writes that
+/// name the project "mine".
+const ROUTES: &[(&str, &str, Rule, Rule, Rule)] = &[
+    // Public on purpose: signing in, one-time links, static files, the PWA's files, asking for an
+    // approval, redeeming a setup code, and the downloads of flow itself.
+    ("GET", "/login", Yes, Any, Any),
+    ("GET", "/login/link/{secret}", Yes, Any, Any),
+    ("POST", "/login/link/{secret}", Yes, Any, Any),
+    ("POST", "/login/passkey/start", Yes, Any, Any),
+    ("POST", "/login/passkey/finish", Yes, Any, Any),
+    ("GET", "/setup/{secret}", Yes, Any, Any),
+    ("POST", "/setup/{secret}", Yes, Any, Any),
+    ("POST", "/setup/{secret}/passkey/start", Yes, Any, Any),
+    ("POST", "/setup/{secret}/passkey/finish", Yes, Any, Any),
+    ("GET", "/invite/{secret}", Yes, Any, Any),
+    ("POST", "/invite/{secret}", Yes, Any, Any),
+    ("POST", "/invite/{secret}/passkey/start", Yes, Any, Any),
+    ("POST", "/invite/{secret}/passkey/finish", Yes, Any, Any),
+    ("GET", "/device/{secret}", Yes, Any, Any),
+    ("POST", "/device/{secret}", Yes, Any, Any),
+    ("POST", "/device/{secret}/passkey/start", Yes, Any, Any),
+    ("POST", "/device/{secret}/passkey/finish", Yes, Any, Any),
+    ("GET", "/static/{*path}", Yes, Any, Any),
+    ("GET", "/favicon.svg", Yes, Any, Any),
+    ("GET", "/manifest.webmanifest", Yes, Any, Any),
+    ("GET", "/sw.js", Yes, Any, Any),
+    ("POST", "/api/approvals", Yes, Any, Any),
+    ("POST", "/api/approvals/poll", Yes, Any, Any),
+    ("POST", "/api/setup/redeem", Yes, Any, Any),
+    ("GET", "/install.sh", Yes, Any, Any),
+    ("GET", "/download/flow", Yes, Any, Any),
+    ("GET", "/download/agentflow", Yes, Any, Any),
+    ("GET", "/download/flow.sha256", Yes, Any, Any),
+    ("GET", "/download/agentflow-builder", Yes, Any, Any),
+    ("GET", "/download/agentflow-builder.sha256", Yes, Any, Any),
+    // Builders' own endpoints: the only ones a builder's token opens. (`Any` for the builder: the
+    // test's builder token has no build server behind it, so these refuse it too.)
+    ("GET", "/api/builders/connect", No, Any, No),
+    ("POST", "/api/builders/blobs", No, Any, No),
+    ("POST", "/api/builders/results/{job}/{name}", No, Any, No),
+    ("DELETE", "/api/builders/self", No, Any, No),
+    // Managing builders: a connected machine or a person.
+    ("GET", "/api/builders", No, No, No),
+    ("PATCH", "/api/builders/edit/{name}", No, No, No),
+    ("GET", "/api/builders/status/{name}", No, No, No),
+    ("POST", "/api/builders/pause/{name}", No, No, No),
+    // MCP: a builder's token never gets there (its tools check the project themselves).
+    ("POST", "/mcp", No, No, Any),
+    // The agents' API: a project token acts for its own project.
+    ("GET", "/api/wait", No, No, Any),
+    ("GET", "/api/news", No, No, Any),
+    ("POST", "/api/hello", No, No, Any),
+    ("POST", "/api/timings", No, No, Any),
+    ("GET", "/api/status", No, No, Any),
+    ("GET", "/api/whoami", No, No, Any),
+    ("GET", "/api/tokens", No, No, No),
+    ("GET", "/api/projects", No, No, Any),
+    ("DELETE", "/api/tokens/self", No, No, Any),
+    ("POST", "/api/setup/done", No, No, Any),
+    ("POST", "/api/remote/blobs/missing", No, No, Any),
+    ("POST", "/api/remote/blobs", No, No, Any),
+    ("GET", "/api/remote/base", No, No, Any),
+    ("GET", "/api/remote/jobs/{id}/results/{name}", No, No, Any),
+    ("POST", "/api/remote/jobs", No, No, Any),
+    ("GET", "/api/remote/jobs/{id}/output", No, No, Any),
+    ("POST", "/api/remote/jobs/{id}/cancel", No, No, Any),
+    ("GET", "/api/builds", No, No, Any),
+    ("POST", "/api/builds", No, No, Any),
+    // Naming another project in a write is refused.
+    ("POST", "/api/builds?project=mine&product=mine&summary=x", No, No, No),
+    ("GET", "/api/builds/{product}", No, No, Any),
+    ("GET", "/api/builds/{product}/{number}", No, No, Any),
+    ("GET", "/api/builds/{product}/{number}/archive", No, No, Any),
+    ("POST", "/api/notes", No, No, Any),
+    ("POST", "/api/screenshots", No, No, Any),
+    ("POST", "/api/contributions", No, No, Any),
+    ("GET", "/api/contributions/{slug}/{id}", No, No, Any),
+    ("GET", "/api/handbook", No, No, Any),
+    ("POST", "/api/sync/state", No, No, Any),
+    ("POST", "/api/sync", No, No, Any),
+    ("POST", "/api/sync/split", No, No, Any),
+    ("POST", "/api/usage/plan", No, No, Any),
+    ("GET", "/api/usage", No, No, Any),
+    // Pages: reading. A project token reads every project's records and files; the rest is for
+    // people.
+    ("GET", "/", No, No, Any),
+    ("GET", "/projects", No, No, Any),
+    ("GET", "/p/{slug}", No, No, Any),
+    ("GET", "/p/{slug}/plan", No, No, Any),
+    ("GET", "/p/{slug}/plan/{ms}", No, No, Any),
+    ("GET", "/p/{slug}/{id}", No, No, Any),
+    ("GET", "/p/{slug}/steps/{id}", No, No, Any),
+    ("GET", "/p/{slug}/doc", No, No, Any),
+    ("GET", "/p/{slug}/doc/rev", No, No, No),
+    ("GET", "/p/{slug}/settings", No, No, No),
+    ("GET", "/p/{slug}/{id}/download", No, No, Any),
+    ("GET", "/p/{slug}/{id}/file", No, No, Any),
+    ("GET", "/p/{slug}/{id}/image", No, No, Any),
+    ("GET", "/p/{slug}/{id}/diff", No, No, Any),
+    ("GET", "/approve/{code}", No, No, No),
+    ("GET", "/conversations", No, No, No),
+    ("GET", "/handbook", No, No, No),
+    ("GET", "/handbook/rev", No, No, No),
+    ("GET", "/log", No, No, No),
+    ("GET", "/log/rows", No, No, No),
+    ("GET", "/log/stream", No, No, No),
+    ("GET", "/machines", No, No, No),
+    ("GET", "/machines/{name}", No, No, No),
+    ("GET", "/machine", No, No, Any),
+    ("GET", "/machine/now", No, No, Any),
+    ("GET", "/machine/builds", No, No, Any),
+    ("GET", "/machines/jobs/{id}", No, No, Any),
+    ("GET", "/machines/jobs/{id}/output", No, No, Any),
+    ("GET", "/machine/jobs/{id}", No, No, Any),
+    ("GET", "/machine/jobs/{id}/output", No, No, Any),
+    ("GET", "/projects/new", No, No, No),
+    // Only a redirect to the Dashboard.
+    ("GET", "/notifications", No, No, Any),
+    ("GET", "/notifications/panel", No, No, No),
+    ("GET", "/more", No, No, No),
+    ("GET", "/welcome", No, No, No),
+    ("GET", "/settings", No, No, No),
+    ("GET", "/ui", No, No, No),
+    ("GET", "/usage", No, No, No),
+    ("GET", "/usage/tasks", No, No, No),
+    // Pages: changing things. For people only; no token does these.
+    ("POST", "/logout", No, No, No),
+    ("POST", "/approve/{code}", No, No, No),
+    ("POST", "/actions/{id}/run", No, No, No),
+    ("POST", "/settings/consultant/on", No, No, No),
+    ("POST", "/settings/consultant/off", No, No, No),
+    ("POST", "/handbook", No, No, No),
+    ("POST", "/handbook/preview", No, No, No),
+    ("POST", "/projects/new", No, No, No),
+    ("POST", "/notifications/read", No, No, No),
+    ("POST", "/welcome", No, No, No),
+    ("POST", "/settings/profile", No, No, No),
+    ("POST", "/p/{slug}/doc", No, No, No),
+    ("POST", "/p/{slug}/doc/preview", No, No, No),
+    ("POST", "/p/{slug}/{id}/answer", No, No, No),
+    ("POST", "/p/{slug}/status", No, No, No),
+    ("POST", "/p/{slug}/setup-code", No, No, No),
+    ("POST", "/p/{slug}/settings", No, No, No),
+    ("POST", "/p/{slug}/{id}/feedback", No, No, No),
+    ("POST", "/p/{slug}/{id}/send", No, No, No),
+    ("POST", "/p/{slug}/{id}/changes", No, No, No),
+    ("POST", "/p/{slug}/{id}/drop", No, No, No),
+    ("POST", "/p/{slug}/{id}/mockup-state", No, No, No),
+    ("POST", "/p/{slug}/{id}/try", No, No, No),
+    ("POST", "/machines/jobs/{id}/cancel", No, No, No),
+    ("POST", "/machines/{name}/pause", No, No, No),
+    ("POST", "/machines/{name}/resume", No, No, No),
+    ("POST", "/machine/jobs/{id}/cancel", No, No, No),
+    ("POST", "/machine/servers/{name}/pause", No, No, No),
+    ("POST", "/machine/servers/{name}/resume", No, No, No),
+    ("POST", "/settings/build-servers/{name}/limits", No, No, No),
+    ("POST", "/settings/build-servers/{name}/rename", No, No, No),
+    ("POST", "/settings/build-servers/{name}/remove", No, No, No),
+    ("POST", "/settings/passkeys/start", No, No, No),
+    ("POST", "/settings/passkeys/finish", No, No, No),
+    ("POST", "/settings/passkeys/{id}/remove", No, No, No),
+    ("POST", "/settings/push/subscribe", No, No, No),
+    ("POST", "/settings/push/{id}/remove", No, No, No),
+    ("POST", "/settings/push/test", No, No, No),
+    ("POST", "/settings/notify", No, No, No),
+    ("POST", "/settings/github", No, No, No),
+    ("POST", "/settings/github/remove", No, No, No),
+    ("POST", "/settings/tokens/{id}/revoke", No, No, No),
+    ("POST", "/settings/tokens/{id}/rotate", No, No, No),
+    ("POST", "/settings/sessions/{id}/end", No, No, No),
+    ("POST", "/settings/passkeys/link", No, No, No),
+    ("POST", "/settings/people/invite", No, No, No),
+    ("POST", "/settings/people/{id}/link", No, No, No),
+    ("POST", "/settings/people/{id}/remove", No, No, No),
+    ("POST", "/settings/links/{id}/withdraw", No, No, No),
+    ("POST", "/transcripts/read", No, No, No),
+];
+
+/// Input that gets a request past the handler's extractors (a form, a JSON body or a query), so
+/// the answer is the handler's own check and not "422, a field is missing". Bodies starting with
+/// `{` are sent as JSON, the others as a form.
+fn route_input(method: &str, route: &str) -> (&'static str, &'static str) {
+    match (method, route) {
+        ("GET", "/handbook/rev") => ("?f=MACHINE.md&since=0", ""),
+        ("GET", "/p/{slug}/doc/rev") => ("?since=0", ""),
+        ("GET", "/log/stream") => ("?after=0", ""),
+        ("POST", "/approve/{code}") => ("", "decision=approve"),
+        ("POST", "/actions/{id}/run") => ("", "hash=x"),
+        ("POST", "/handbook") => ("", "f=MACHINE.md&base_rev=1&text=x"),
+        ("POST", "/handbook/preview" | "/p/{slug}/doc/preview") => ("", "text=x"),
+        ("POST", "/projects/new") => ("", "name=Matrix"),
+        ("POST", "/welcome" | "/settings/profile") => ("", "username=x&email=x%40example.org"),
+        ("POST", "/p/{slug}/doc") => ("", "base_rev=0&text=x"),
+        ("POST", "/p/{slug}/status") => ("", "status=archived"),
+        ("POST", "/p/{slug}/settings") => {
+            ("", "name=x&description=&repo=&checkout=&machine=&model=&effort=&ports=&build_product=")
+        }
+        ("POST", "/p/{slug}/{id}/mockup-state") => ("", "state=approved"),
+        ("POST", "/settings/build-servers/{name}/limits") => {
+            ("", "min_threads=1&min_memory_gb=1&reserve_memory_gb=1&keep_days=1")
+        }
+        ("POST", "/settings/build-servers/{name}/rename") => ("", "name=x"),
+        ("POST", "/settings/github" | "/settings/github/remove") => ("", "which=own"),
+        ("POST", "/api/builders/pause/{name}") => ("", r#"{"paused":true}"#),
+        ("POST", "/api/builders/blobs") => ("", r#"{"shas":[]}"#),
+        ("POST", "/settings/push/subscribe") => (
+            "",
+            r#"{"device":"x","subscription":{"endpoint":"https://push.example/x","keys":{"p256dh":"x","auth":"x"}}}"#,
+        ),
+        _ => ("", ""),
+    }
+}
+
+/// Routes whose body the test can't make (a passkey's attestation): there a 400, 415 or 422 from
+/// the extractor stands in for a refusal. The handler's own check is `settings::not_owner`.
+const BODY_UNMADE: &[&str] = &["/settings/passkeys/finish"];
+
+/// The route with the project "mine" and dummy ids in its placeholders.
+fn route_path(route: &str) -> String {
+    let record = if route.ends_with("/file") {
+        "N-999"
+    } else if route.ends_with("/image") || route.ends_with("/mockup-state") {
+        "F-999"
+    } else if route.ends_with("/download") || route.ends_with("/feedback") {
+        "B-999"
+    } else {
+        "Q-999"
+    };
+    let id = if route.starts_with("/p/") && !route.contains("/steps/") { record } else { "999" };
+    route
+        .replace("{slug}", "mine")
+        .replace("{id}", id)
+        .replace("{job}", "999")
+        .replace("{number}", "999")
+        .replace("{*path}", "app.css")
+        .replace("{secret}", "nosuchsecret")
+        .replace("{code}", "AAAA-BBBB")
+        .replace("{name}", "nobody")
+        .replace("{product}", "nothing")
+        .replace("{ms}", "m999")
+}
+
+/// Every `.route("…")` in src/web, read from the source. (The one-time links' routes are built
+/// with format!, so their rows are written by hand.)
+fn routes_in_source() -> Vec<String> {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/web");
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if !path.is_file() || path.extension().is_none_or(|e| e != "rs") {
+            continue;
+        }
+        let src = std::fs::read_to_string(&path).unwrap();
+        for part in src.split(".route(").skip(1) {
+            if let Some(rest) = part.trim_start().strip_prefix('"')
+                && let Some(end) = rest.find('"')
+            {
+                found.push(rest[..end].to_owned());
+            }
+        }
+    }
+    found
+}
+
+#[tokio::test]
+async fn every_route_refuses_who_it_should() {
+    let s = TestServer::start().await;
+    s.token(TokenKind::Project, Some("mine")).await;
+    s.token(TokenKind::Project, Some("other")).await;
+
+    let listed: std::collections::BTreeSet<&str> = ROUTES.iter().map(|r| r.1.split('?').next().unwrap()).collect();
+    let missing: Vec<String> = routes_in_source().into_iter().filter(|r| !listed.contains(r.as_str())).collect();
+    assert!(missing.is_empty(), "routes without a row in ROUTES: {missing:?}");
+
+    let mut wrong = Vec::new();
+    let mut seen = String::new();
+    for &(method, route, anon, builder, other) in ROUTES {
+        let (query, body) = route_input(method, route);
+        let path = format!("{}{query}", route_path(route));
+        let mut line = format!("{method:6} {route:42}");
+        // A fresh token each time: some routes revoke the one they're called with.
+        let creds = [
+            ("nobody", anon, None),
+            ("builder", builder, Some(s.token(TokenKind::Builder, None).await)),
+            ("other project", other, Some(s.token(TokenKind::Project, Some("other")).await)),
+            ("own project", Any, Some(s.token(TokenKind::Project, Some("mine")).await)),
+            ("device", Any, Some(s.token(TokenKind::Device, None).await)),
+            ("admin token", Any, Some(s.token(TokenKind::Admin, None).await)),
+        ];
+        for (who, rule, token) in creds {
+            let send = |json: bool| {
+                let mut req = s
+                    .http
+                    .request(reqwest::Method::from_bytes(method.as_bytes()).unwrap(), s.url(&path))
+                    .header(ORIGIN, &s.base)
+                    .timeout(std::time::Duration::from_secs(2));
+                if let Some(t) = &token {
+                    req = req.bearer_auth(t);
+                }
+                if route == "/api/builders/connect" {
+                    // A WebSocket's opening request.
+                    req = req
+                        .header("connection", "upgrade")
+                        .header("upgrade", "websocket")
+                        .header("sec-websocket-version", "13")
+                        .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==");
+                }
+                if method != "GET" && !body.is_empty() {
+                    let kind =
+                        if body.starts_with('{') { "application/json" } else { "application/x-www-form-urlencoded" };
+                    req = req.header(CONTENT_TYPE, kind).body(body);
+                } else if method != "GET" {
+                    req = if json {
+                        req.header(CONTENT_TYPE, "application/json").body("{}")
+                    } else {
+                        req.header(CONTENT_TYPE, "application/x-www-form-urlencoded").body("")
+                    };
+                }
+                req.send()
+            };
+            // A long poll or a stream that stays open was let through: 0.
+            let status = |r: reqwest::Result<reqwest::Response>| match r {
+                Ok(r) => {
+                    let to_login = r.status().is_redirection()
+                        && r.headers().get(LOCATION).is_some_and(|l| l.to_str().unwrap_or("").starts_with("/login"));
+                    if to_login { 401 } else { r.status().as_u16() }
+                }
+                Err(_) => 0,
+            };
+            let mut code = status(send(false).await);
+            if [400, 415, 422].contains(&code) && method != "GET" {
+                let again = status(send(true).await);
+                if ![400, 415, 422].contains(&again) {
+                    code = again;
+                }
+            }
+            let unmade = BODY_UNMADE.contains(&route) && [400, 415, 422].contains(&code);
+            let refused = code == 401 || code == 403 || unmade;
+            line.push_str(&format!(" {code:3}"));
+            let ok = match rule {
+                No => refused,
+                Yes => !refused,
+                Any => true,
+            };
+            if !ok {
+                wrong.push(format!("{method} {path} as {who}: {code}, expected {rule:?}"));
+            }
+        }
+        seen.push_str(&line);
+        seen.push('\n');
+    }
+    println!("method route: nobody, builder, other project, own project, device, admin token\n{seen}");
+    assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
 }

@@ -51,29 +51,62 @@ pub(crate) fn write_token_file_here(path: &Path, secret: &str) -> anyhow::Result
     Ok(())
 }
 
-/// Whether [`rotate`] reaches a token's holder: only tokens whose file is in this machine's token
-/// folder. A machine's and a builder's token live on their own machines, and so does the token of
-/// a project set up elsewhere (`machine` is its project's): a new one written here would cut the
-/// holder off, and leave a builder's token where every local agent can read it.
-pub fn rotates_here(kind: TokenKind, machine: Option<&str>) -> bool {
+/// Whether a token file holds this token (by its hash, as the database keeps it).
+pub(crate) fn file_holds(path: &Path, hash: &[u8]) -> bool {
+    std::fs::read_to_string(path).is_ok_and(|t| crate::util::hash_secret(t.trim()) == hash)
+}
+
+/// Whether [`rotate`] reaches a token's holder: only a token whose file in this machine's token
+/// folder holds it, since that is where its holder reads it. Decided per token, by the file
+/// (T-190): a project has a token for each machine it was set up on but one `machine`, the last
+/// one set up (and free text besides), and an admin token handed to the machine that asked for it
+/// has no file here. A machine's and a builder's token live on their own machines. A new token
+/// written here for any of those would cut its holder off.
+pub fn rotates_here(kind: TokenKind, file: &Path, hash: &[u8]) -> bool {
     match kind {
         TokenKind::Device | TokenKind::Builder => false,
-        TokenKind::Admin => true,
-        // Projects from before machines were recorded have none: they're local.
-        TokenKind::Project => {
-            machine.map(str::trim).is_none_or(|m| m.is_empty() || m.eq_ignore_ascii_case(&crate::machine::hostname()))
+        // The file is the agents' user's: on a system install only its helper reads it.
+        TokenKind::Admin | TokenKind::Project => {
+            crate::hands::run(crate::hands::Job::TokenHolds { path: file.to_owned(), hash: hash.to_vec() })
+                .unwrap_or(false)
         }
     }
 }
 
+/// The active tokens [`rotate`] reaches (Settings offers Rotate for those).
+pub fn rotatable(conn: &Connection, dir: &Path) -> anyhow::Result<std::collections::HashSet<i64>> {
+    let mut stmt = conn.prepare(
+        "SELECT t.id, t.kind, t.name, p.slug, t.hash FROM tokens t LEFT JOIN projects p ON p.id = t.project_id
+         WHERE t.revoked_at IS NULL AND t.kind IN ('project', 'admin')",
+    )?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, Vec<u8>>(4)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows
+        .into_iter()
+        .filter(|(_, kind, name, project, hash)| {
+            kind.parse().is_ok_and(|k| rotates_here(k, &token_path(dir, project.as_deref(), name), hash))
+        })
+        .map(|(id, ..)| id)
+        .collect())
+}
+
 /// Replaces a project or admin token with a new one, writes it to its file and revokes the old
-/// one. Tokens that live on other machines (see [`rotates_here`]) are replaced from there instead.
+/// one. Tokens that live elsewhere (see [`rotates_here`]) are replaced from there instead.
 /// The new one counts as approved by `by`, the person who pressed Rotate.
 pub fn rotate(conn: &mut Connection, id: i64, dir: &Path, by: Option<i64>) -> anyhow::Result<(i64, PathBuf)> {
     let tx = conn.transaction()?;
     let row = tx
         .query_row(
-            "SELECT t.kind, t.name, p.slug, p.machine FROM tokens t LEFT JOIN projects p ON p.id = t.project_id
+            "SELECT t.kind, t.name, p.slug, t.hash FROM tokens t LEFT JOIN projects p ON p.id = t.project_id
              WHERE t.id = ?1 AND t.revoked_at IS NULL",
             [id],
             |r| {
@@ -81,20 +114,24 @@ pub fn rotate(conn: &mut Connection, id: i64, dir: &Path, by: Option<i64>) -> an
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
                     r.get::<_, Option<String>>(2)?,
-                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Vec<u8>>(3)?,
                 ))
             },
         )
         .optional()?;
-    let Some((kind, name, project, machine)) = row else { bail!("no active token {id}") };
+    let Some((kind, name, project, hash)) = row else { bail!("no active token {id}") };
     let kind: TokenKind = kind.parse()?;
-    if !rotates_here(kind, machine.as_deref()) {
+    if !rotates_here(kind, &token_path(dir, project.as_deref(), &name), &hash) {
         match kind {
             TokenKind::Device => bail!("device tokens can't be rotated here; revoke it and add a new one"),
             TokenKind::Builder => bail!("a builder's token is on its own machine; run flow builder add there again"),
-            _ => bail!(
-                "this project is set up on {}; run flow project setup there for a new token",
-                machine.unwrap_or_default()
+            TokenKind::Project => bail!(
+                "this token's file isn't in {} here: the project was set up with it on another machine; run flow project setup there for a new token",
+                dir.display()
+            ),
+            TokenKind::Admin => bail!(
+                "this token's file isn't in {} here: it was handed to the machine that asked for it; run flow token rotate {id} there",
+                dir.display()
             ),
         }
     }
@@ -128,6 +165,7 @@ mod tests {
         db.call_blocking(|c| {
             c.execute("INSERT INTO projects (slug, name, created_at) VALUES ('vinculum', 'Vinculum', 0)", [])?;
             let (old, old_secret) = auth::create_token(c, TokenKind::Project, "Vinculum agent", Some("vinculum"))?;
+            write_token_file_here(&dir.path().join("vinculum.token"), &old_secret)?;
             let (new, path) = rotate(c, old, dir.path(), None)?;
             assert_ne!(old, new);
             assert_eq!(path, dir.path().join("vinculum.token"));
@@ -139,7 +177,9 @@ mod tests {
 
             let (dev, _) = auth::create_token(c, TokenKind::Device, "laptop", None)?;
             assert!(rotate(c, dev, dir.path(), None).is_err());
-            let (adm, _) = auth::create_token(c, TokenKind::Admin, "Viber Consultant", None)?;
+            let (adm, adm_secret) = auth::create_token(c, TokenKind::Admin, "Viber Consultant", None)?;
+            assert!(rotate(c, adm, dir.path(), None).is_err(), "an admin token without its file here");
+            write_token_file_here(&dir.path().join("viber-consultant.token"), &adm_secret)?;
             assert_eq!(rotate(c, adm, dir.path(), None)?.1, dir.path().join("viber-consultant.token"));
             Ok(())
         })
@@ -169,6 +209,41 @@ mod tests {
             let (a, _) = auth::create_token(c, TokenKind::Admin, "Faraway", None)?;
             assert!(rotate(c, a, dir.path(), None).is_err(), "an admin token named like a project");
             assert!(!dir.path().join("faraway.token").exists());
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// T-190: a project has one token per machine but one `machine`, the last one set up.
+    #[test]
+    fn rotate_is_decided_per_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open_memory();
+        db.call_blocking(|c| {
+            let here = crate::machine::hostname();
+            c.execute("INSERT INTO projects (slug, name, created_at) VALUES ('lituus', 'Lituus', 0)", [])?;
+            let id: i64 = c.query_row("SELECT id FROM projects WHERE slug = 'lituus'", [], |r| r.get(0))?;
+            // Set up here, then on mothman (its own token, as redeem_setup_code names it), then
+            // here again: `machine` is this host once more.
+            let (local, local_secret) = auth::create_token(c, TokenKind::Project, "Lituus", Some("lituus"))?;
+            write_token_file_here(&dir.path().join("lituus.token"), &local_secret)?;
+            let (far, far_secret) =
+                auth::create_token(c, TokenKind::Project, "Lituus on viber@mothman", Some("lituus"))?;
+            crate::onboard::mark_set_up(c, id, "/home/viber/lituus", "viber@mothman")?;
+            crate::onboard::mark_set_up(c, id, "/home/viber/lituus", &format!("viber@{here}"))?;
+            // Rotating mothman's token here would overwrite the local agent's file and cut mothman
+            // off.
+            assert!(rotate(c, far, dir.path(), None).is_err(), "mothman's token was rotated here");
+            assert!(auth::token_actor(c, &far_secret, "x")?.is_some());
+            assert_eq!(std::fs::read_to_string(dir.path().join("lituus.token"))?.trim(), local_secret);
+            assert_eq!(
+                rotatable(c, dir.path())?,
+                std::collections::HashSet::from([local]),
+                "Settings offers the local one"
+            );
+            // The label is free text ("e.g. giosuel.ch"); the token's file is here all the same.
+            c.execute("UPDATE projects SET machine = 'giosuel.ch' WHERE id = ?1", [id])?;
+            assert!(rotate(c, local, dir.path(), None).is_ok(), "the token's file is in this machine's token folder");
             Ok(())
         })
         .unwrap();

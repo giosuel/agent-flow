@@ -19,7 +19,7 @@ pub struct ClientArgs {
     pub token_file: Option<PathBuf>,
 }
 
-fn read_token(path: &Path) -> anyhow::Result<String> {
+pub(crate) fn read_token(path: &Path) -> anyhow::Result<String> {
     let text = std::fs::read_to_string(path).with_context(|| format!("reading the token from {}", path.display()))?;
     let token = text.trim();
     if !token.starts_with("af_") {
@@ -55,6 +55,19 @@ pub fn server_url(config_path: &Path, args: &ClientArgs) -> anyhow::Result<Strin
     Ok(Config::load(config_path)?.public_url)
 }
 
+/// Claude Code ends a hook after 15 s ("timeout": 15, in onboard.rs), and then nothing it printed
+/// reaches the agent, not even that AgentFlow is unreachable. So the hooks' requests give up well
+/// before: a connection that gets no answer (the WireGuard peer down) after 3 s, a server that
+/// takes it and stays silent after 10.
+const HOOK_CONNECT: std::time::Duration = std::time::Duration::from_secs(3);
+const HOOK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// All of a hook's requests together, leaving it time to print.
+const HOOK_BUDGET: std::time::Duration = std::time::Duration::from_secs(13);
+
+fn hook_http(total: std::time::Duration) -> reqwest::Result<reqwest::blocking::Client> {
+    reqwest::blocking::Client::builder().connect_timeout(HOOK_CONNECT.min(total)).timeout(total).build()
+}
+
 /// An HTTP client for the server, with the caller's token.
 pub struct Client {
     pub base: String,
@@ -67,13 +80,23 @@ impl Client {
     /// project's own when run in its folder (as its hooks do; the owner ran `flow sync --all` there
     /// by hand), else as [`Client::new`].
     pub fn for_project(config_path: &Path, args: &ClientArgs, dir: &Path) -> anyhow::Result<Self> {
-        if args.token_file.is_none()
-            && let Some((url, token)) = dir.ancestors().find_map(crate::connect::existing_setup)
-        {
-            let base = args.url.clone().unwrap_or(url);
-            return Ok(Self::with_token(&base, &token));
+        if args.token_file.is_none() {
+            // Only this machine's own setup, for the server it uses (see connect::check_setup).
+            let server = server_url(config_path, args).ok();
+            let dirs = crate::connect::token_dirs(config_path);
+            if let Some((url, token)) =
+                dir.ancestors().find_map(|d| crate::connect::existing_setup(d, &dirs, server.as_deref()))
+            {
+                return Ok(Self::with_token(&url, &token));
+            }
         }
         Self::new(config_path, args)
+    }
+
+    /// For the hooks' commands (`hello`, `news`): they give up before Claude Code ends the hook
+    /// (see [`HOOK_TIMEOUT`]). Only these: `flow remote`, `publish` and the rest wait longer.
+    pub fn for_hook(config_path: &Path, args: &ClientArgs) -> anyhow::Result<Self> {
+        Ok(Self { http: hook_http(HOOK_TIMEOUT)?, ..Self::new(config_path, args)? })
     }
 
     pub fn new(config_path: &Path, args: &ClientArgs) -> anyhow::Result<Self> {
@@ -252,24 +275,38 @@ pub fn hello(config_path: &Path, args: ClientArgs, mut a: HelloArgs) -> anyhow::
     }
     let part = if a.part == HelloPart::Doc { "doc" } else { "" };
     let body = serde_json::json!({"session": a.session, "machine": a.machine, "model": a.model, "effort": a.effort, "source": source, "part": part});
-    let client = Client::new(config_path, &args);
+    let started = std::time::Instant::now();
+    let client = Client::for_hook(config_path, &args);
     match client.as_ref().map_err(|e| anyhow::anyhow!("{e:#}")).and_then(|c| c.post_json("/api/hello", &body)) {
         Ok(reply) => {
             print!("{}", hello_text(&reply, &source, a.part));
-            // Once per session start: the handbook's copy on this machine (D-209). Quietly: a
-            // failure leaves the copy as it was.
+            // Once per session start: the handbook's copy on this machine (D-209), in what's left
+            // of the hook's time. Quietly: a failure leaves the copy as it was.
             if a.part != HelloPart::Doc
                 && let Ok(c) = &client
-                && let Err(e) = sync_handbook(c)
             {
-                eprintln!("flow: the handbook's copy wasn't updated: {e:#}");
+                let left = HOOK_BUDGET.saturating_sub(started.elapsed());
+                let synced = if left < std::time::Duration::from_secs(2) {
+                    Err(anyhow::anyhow!("no time left in the hook; the next session start brings it"))
+                } else {
+                    hook_http(left)
+                        .map_err(anyhow::Error::from)
+                        .and_then(|http| sync_handbook(&Client { http, base: c.base.clone(), token: c.token.clone() }))
+                };
+                if let Err(e) = synced {
+                    eprintln!("flow: the handbook's copy wasn't updated: {e:#}");
+                }
             }
         }
-        // The doc part says it once for both.
+        // The doc part says it in full, for both.
         Err(e) if a.part != HelloPart::NoDoc => {
             println!("{}", unreachable_text(&e, "your project's document, where you are and the news"))
         }
-        Err(_) => {}
+        // This part can fail alone (it's the heavy one): a line, so the agent knows what's missing.
+        Err(e) => println!(
+            "AgentFlow couldn't be reached ({e:#}), so where you are and the news didn't load. Tell the owner that \
+             AgentFlow is unreachable."
+        ),
     }
     Ok(())
 }
@@ -555,7 +592,7 @@ pub fn news(config_path: &Path, args: ClientArgs, again: Option<String>) -> anyh
         }
         None => "/api/news".to_owned(),
     };
-    let res = match Client::new(config_path, &args).and_then(|c| c.get(&path)) {
+    let res = match Client::for_hook(config_path, &args).and_then(|c| c.get(&path)) {
         Ok(r) => r,
         Err(e) => {
             println!("{}", unreachable_text(&e, "the news since you last looked"));
@@ -745,9 +782,9 @@ pub struct RemoteArgs {
 }
 
 /// Runs a build or test on a build server and prints its output as it comes; exits with its exit
-/// code. Exit code 75 means the server is offline: build here instead. Exit code 78 means the
-/// project has no build server picked; the message names the builders that are online, for
-/// `--server`.
+/// code. Exit code 75 means the build server (or AgentFlow) can't be reached: build here instead.
+/// Exit code 78 means the project has no build server picked; the message names the builders that
+/// are online, for `--server`.
 #[derive(Args)]
 pub struct NoteArgs {
     #[command(flatten)]
@@ -886,7 +923,7 @@ pub fn time(config_path: &Path, a: TimeArgs) -> anyhow::Result<i32> {
     let wall_ms = start.elapsed().as_millis() as i64;
     let cpu_ms = children_cpu_ms();
     let peak_mb = (peak.load(std::sync::atomic::Ordering::Relaxed) / 1024) as i64;
-    let code = status.code().unwrap_or(1);
+    let code = exit_code(status);
     eprintln!(
         "flow time: wall {}, CPU {}, peak {} (sampled), exit {code}",
         crate::times::fmt_wall(wall_ms),
@@ -900,6 +937,13 @@ pub fn time(config_path: &Path, a: TimeArgs) -> anyhow::Result<i32> {
         Err(e) => eprintln!("flow time: not logged: {e:#}"),
     }
     Ok(code)
+}
+
+/// A command's exit code as a shell gives it: 128 + the signal for one that was killed (an OOM
+/// kill in a memory scope is 137), so it isn't taken for a compile error's 1 (08-8).
+fn exit_code(status: std::process::ExitStatus) -> i32 {
+    use std::os::unix::process::ExitStatusExt;
+    status.code().or_else(|| status.signal().map(|s| 128 + s)).unwrap_or(1)
 }
 
 pub fn remote(config_path: &Path, a: RemoteArgs) -> anyhow::Result<i32> {
@@ -928,14 +972,18 @@ pub fn remote(config_path: &Path, a: RemoteArgs) -> anyhow::Result<i32> {
         // anyway, so nothing travels for it. An SSH builder (or an older server that doesn't
         // say) gets one only when it's a daemon.
         match crate::snapshot::target(&client, a.server.as_deref()) {
-            Some((kind, false, _)) if kind == "daemon" => {
+            Err(e) => {
+                eprintln!("{}", crate::ui::note(&format!("· AgentFlow can't be reached ({e:#}); build here instead")));
+                return Ok(75);
+            }
+            Ok(Some((kind, false, _))) if kind == "daemon" => {
                 eprintln!("the build server is offline; build here instead");
                 return Ok(75);
             }
-            Some((kind, true, base)) if kind == "daemon" => {
+            Ok(Some((kind, true, base))) if kind == "daemon" => {
                 (top.clone(), sub, Some(crate::snapshot::upload(&client, &top, &base)?))
             }
-            _ => (top, sub, None),
+            Ok(_) => (top, sub, None),
         }
     };
     let body = serde_json::json!({
@@ -952,8 +1000,22 @@ pub fn remote(config_path: &Path, a: RemoteArgs) -> anyhow::Result<i32> {
         b["dir"] = serde_json::json!(dir);
         b
     };
-    let res =
-        client.http.post(format!("{}/api/remote/jobs", client.base)).bearer_auth(&client.token).json(&body).send()?;
+    let res = match client
+        .http
+        .post(format!("{}/api/remote/jobs", client.base))
+        .bearer_auth(&client.token)
+        .json(&body)
+        .send()
+    {
+        Ok(res) => res,
+        // Not reached at all, so no job was made: building here is safe, as when the builder is
+        // offline (08-8).
+        Err(e) if e.is_connect() => {
+            eprintln!("{}", crate::ui::note(&format!("· AgentFlow can't be reached ({e}); build here instead")));
+            return Ok(75);
+        }
+        Err(e) => return Err(e.into()),
+    };
     let status = res.status();
     let v: serde_json::Value = res.json().unwrap_or(serde_json::Value::Null);
     if status == reqwest::StatusCode::SERVICE_UNAVAILABLE {
@@ -1166,7 +1228,7 @@ pub fn contribute(config_path: &Path, a: ContributeArgs) -> anyhow::Result<()> {
             if count == "0" || count.is_empty() {
                 bail!("HEAD has no commits on top of {branch}");
             }
-            let tmp = tempfile::NamedTempFile::new_in(std::env::temp_dir())?;
+            let tmp = crate::snapshot::cache_tempfile()?;
             let ok = std::process::Command::new("git")
                 .arg("-C")
                 .arg(dir)
@@ -1362,8 +1424,8 @@ pub fn run(config_path: &Path, a: RunArgs) -> anyhow::Result<()> {
     // Only builds for this machine (a Windows exe is a download on its page).
     let here = crate::builds::this_platform();
     let for_here = |b: &serde_json::Value| b["platform"].as_str().unwrap_or(crate::builds::DEFAULT_PLATFORM) == here;
-    if let Some(want) = a.build.as_deref().filter(|w| *w != "list")
-        && let Some(b) = all.iter().find(|b| want.trim_start_matches('#').parse::<i64>().ok() == b["number"].as_i64())
+    if let Some(n) = a.build.as_deref().and_then(build_number)
+        && let Some(b) = all.iter().find(|b| b["number"].as_i64() == Some(n))
         && !for_here(b)
     {
         bail!(
@@ -1385,7 +1447,7 @@ pub fn run(config_path: &Path, a: RunArgs) -> anyhow::Result<()> {
             let name = b["name"].as_str().unwrap_or("");
             let (mark, tone) = if name == last.trim() {
                 (" ●", Tone::Good)
-            } else if cache_root.join(name).join(".verified").exists() {
+            } else if cached_build(&cache_root.join(name), b["number"].as_i64().unwrap_or(0)).is_some() {
                 (" ✓", Tone::Dim)
             } else {
                 ("  ", Tone::Plain)
@@ -1420,24 +1482,22 @@ pub fn run(config_path: &Path, a: RunArgs) -> anyhow::Result<()> {
         );
         return Ok(());
     }
-    let pick = match a.build.as_deref() {
-        None => builds.first(),
-        Some(want) => builds
-            .iter()
-            .find(|b| want.trim_start_matches('#').parse::<i64>().ok() == b["number"].as_i64())
-            .or_else(|| builds.iter().find(|b| b["name"].as_str().is_some_and(|n| n.contains(want)))),
-    }
-    .with_context(|| format!("no build of {product} matches {:?}", a.build.as_deref().unwrap_or("")))?;
+    let Some(pick) = pick_build(&builds, a.build.as_deref()) else {
+        let want = a.build.as_deref().unwrap_or("");
+        let newest = all.iter().filter_map(|b| b["number"].as_i64()).max().unwrap_or(0);
+        match build_number(want) {
+            Some(n) if n > newest => bail!("no build #{n} of {product} yet; the newest is #{newest}"),
+            Some(n) => bail!("{product} has no build #{n}; flow run {product} list shows them"),
+            None => bail!("no build of {product} matches {want:?}; flow run {product} list shows them"),
+        }
+    };
     let number = pick["number"].as_i64().unwrap_or(0);
     let name = pick["name"].as_str().unwrap_or("").to_owned();
     if name.is_empty() || name.contains('/') || name.starts_with('.') {
         bail!("the server sent an odd build name");
     }
     let dir = cache_root.join(&name);
-    // ".verified" holds the manifest the build was checked against; an old empty one doesn't count.
-    let cached: Option<crate::builds::Manifest> =
-        std::fs::read(dir.join(".verified")).ok().and_then(|b| serde_json::from_slice(&b).ok());
-    let manifest = match cached {
+    let manifest = match cached_build(&dir, number) {
         Some(m) => m,
         None => {
             let on_err = crate::ui::color(true);
@@ -1460,7 +1520,9 @@ pub fn run(config_path: &Path, a: RunArgs) -> anyhow::Result<()> {
             client.download(&format!("/api/builds/{product}/{number}/archive"), tmp.path())?;
             let staging = tempfile::tempdir_in(&cache_root)?;
             crate::builds::unpack_verified(std::fs::File::open(tmp.path())?, staging.path(), &manifest)?;
-            std::fs::write(staging.path().join(".verified"), serde_json::to_vec(&manifest)?)?;
+            let mut verified = serde_json::to_value(&manifest)?;
+            verified["number"] = number.into();
+            std::fs::write(staging.path().join(".verified"), serde_json::to_vec(&verified)?)?;
             let staged = staging.keep();
             if dir.exists() {
                 std::fs::remove_dir_all(&dir)?;
@@ -1498,9 +1560,168 @@ pub fn run(config_path: &Path, a: RunArgs) -> anyhow::Result<()> {
     if !summary.is_empty() {
         eprintln!("{}", wrap(2, Tone::Plain, summary, on_err));
     }
-    // The one started last, marked ● in the list.
+    // The one started last, marked ● in the list; started now, so the sweep keeps it among the
+    // latest.
     let _ = std::fs::write(cache_root.join(".last"), &name);
+    let _ = std::fs::File::open(&dir).and_then(|f| f.set_modified(std::time::SystemTime::now()));
+    sweep_builds(&cache_root, &name);
     use std::os::unix::process::CommandExt;
     let err = std::process::Command::new(&path).args(&a.args).current_dir(&dir).exec();
     Err(anyhow::anyhow!("starting {}: {err}", path.display()))
+}
+
+/// Which build `flow run <product> [build]` starts, of the builds for this machine (newest first):
+/// the newest, the one with that number, or the newest whose name holds the text. A number is
+/// only a number: names hold the date and time ("2026-11-06-1028-…"), so "28" started #9 while
+/// #28 didn't exist yet (T-234).
+fn pick_build<'a>(builds: &'a [serde_json::Value], want: Option<&str>) -> Option<&'a serde_json::Value> {
+    match want {
+        None => builds.first(),
+        Some(want) => match build_number(want) {
+            Some(n) => builds.iter().find(|b| b["number"].as_i64() == Some(n)),
+            None => builds.iter().find(|b| b["name"].as_str().is_some_and(|name| name.contains(want))),
+        },
+    }
+}
+
+/// "28" or "#28": a build's number.
+fn build_number(want: &str) -> Option<i64> {
+    let digits = want.strip_prefix('#').unwrap_or(want);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+/// A build an earlier `flow run` kept, if it's this one: the manifest it was checked against
+/// (".verified"), fetched as this number. A name a withdrawn build freed can come back on a new
+/// build (07-10), so the name alone doesn't say; a build kept before the number was written down
+/// is fetched again.
+fn cached_build(dir: &Path, number: i64) -> Option<crate::builds::Manifest> {
+    #[derive(serde::Deserialize)]
+    struct Kept {
+        #[serde(flatten)]
+        manifest: crate::builds::Manifest,
+        number: Option<i64>,
+    }
+    let kept: Kept = serde_json::from_slice(&std::fs::read(dir.join(".verified")).ok()?).ok()?;
+    (kept.number == Some(number)).then_some(kept.manifest)
+}
+
+/// How many builds of a product `flow run` keeps: those started (or fetched) last.
+const KEEP_BUILDS: usize = 5;
+
+/// Removes the builds of a product started longest ago, past the last [`KEEP_BUILDS`] (`keep`,
+/// the one starting now, among them), and what an interrupted download left (`.tmp…`, an hour
+/// old). They are a cache: a build that's gone is fetched again (08-9).
+fn sweep_builds(cache_root: &Path, keep: &str) {
+    let Ok(entries) = std::fs::read_dir(cache_root) else { return };
+    let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    let mut builds = Vec::new();
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Ok(md) = e.metadata() else { continue };
+        let modified = md.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        if name.starts_with(".tmp") {
+            if modified < hour_ago {
+                let _ = if md.is_dir() { std::fs::remove_dir_all(e.path()) } else { std::fs::remove_file(e.path()) };
+            }
+        } else if md.is_dir() && !name.starts_with('.') && name != keep {
+            builds.push((modified, e.path()));
+        }
+    }
+    builds.sort_by_key(|b| std::cmp::Reverse(b.0));
+    for (_, path) in builds.into_iter().skip(KEEP_BUILDS - 1) {
+        let _ = std::fs::remove_dir_all(path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 08-8: a killed command's code says so.
+    #[test]
+    fn a_killed_command_exits_with_its_signal() {
+        let run = |script: &str| exit_code(std::process::Command::new("sh").args(["-c", script]).status().unwrap());
+        assert_eq!(run("kill -9 $$"), 137);
+        assert_eq!(run("exit 3"), 3);
+    }
+
+    /// T-234: `flow run lituus 28` before #28 existed started #9, whose name holds "1028".
+    #[test]
+    fn a_number_picks_a_build_by_number_only() {
+        let builds = [
+            serde_json::json!({"number": 27, "name": "2026-11-29-0910-main-0a1b2c3"}),
+            serde_json::json!({"number": 9, "name": "2026-11-06-1028-ux-keyboard-4d5e6f7"}),
+            serde_json::json!({"number": 5, "name": "2026-11-03-1500-main-a28b9c0"}),
+        ];
+        assert_eq!(pick_build(&builds, None).unwrap()["number"], 27, "the newest");
+        assert_eq!(pick_build(&builds, Some("27")).unwrap()["number"], 27);
+        assert_eq!(pick_build(&builds, Some("#9")).unwrap()["number"], 9);
+        assert_eq!(pick_build(&builds, Some("ux-keyboard")).unwrap()["number"], 9, "names still match by text");
+        assert_eq!(pick_build(&builds, Some("a28b")).unwrap()["number"], 5);
+        assert_eq!(pick_build(&builds, Some("28")).map(|b| b["number"].clone()), None, "there is no build #28");
+        assert_eq!(pick_build(&builds, Some("#28")).map(|b| b["number"].clone()), None);
+    }
+
+    /// 07-10: a kept build counts only as the number it was fetched as.
+    #[test]
+    fn a_kept_build_is_used_only_for_its_own_number() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = serde_json::json!({"files": [], "total": 0});
+        std::fs::write(dir.path().join(".verified"), manifest.to_string()).unwrap();
+        assert!(cached_build(dir.path(), 3).is_none(), "kept before numbers were written down");
+        let mut kept = manifest.clone();
+        kept["number"] = 3.into();
+        std::fs::write(dir.path().join(".verified"), kept.to_string()).unwrap();
+        assert!(cached_build(dir.path(), 3).is_some());
+        assert!(cached_build(dir.path(), 4).is_none(), "another build under the same name");
+    }
+
+    /// 08-9: the builds started last stay, the rest go, and so do old partial downloads.
+    #[test]
+    fn flow_run_keeps_the_latest_builds() {
+        let root = tempfile::tempdir().unwrap();
+        let now = std::time::SystemTime::now();
+        let at = |path: &Path, ago_s: u64| {
+            let t = now - std::time::Duration::from_secs(ago_s);
+            std::fs::File::open(path).unwrap().set_modified(t).unwrap();
+        };
+        for i in 0..8u64 {
+            let d = root.path().join(format!("b{i}"));
+            std::fs::create_dir(&d).unwrap();
+            at(&d, 100 * i);
+        }
+        // The one starting now was started long ago before.
+        at(&root.path().join("b7"), 10_000);
+        std::fs::write(root.path().join(".last"), "b7").unwrap();
+        std::fs::write(root.path().join(".tmpOLD"), "half a build").unwrap();
+        at(&root.path().join(".tmpOLD"), 7200);
+        std::fs::create_dir(root.path().join(".tmpNEW")).unwrap();
+        sweep_builds(root.path(), "b7");
+        let mut left: Vec<String> =
+            std::fs::read_dir(root.path()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into()).collect();
+        left.sort();
+        assert_eq!(left, [".last", ".tmpNEW", "b0", "b1", "b2", "b3", "b7"]);
+    }
+
+    /// T-182: the hooks give `flow` 15 seconds (onboard.rs, "timeout": 15). A server that takes the
+    /// connection and never answers must fail well inside that, so "AgentFlow is unreachable"
+    /// still reaches the agent.
+    #[test]
+    fn a_silent_server_fails_inside_the_hooks_time() {
+        // Takes the connection (the kernel's backlog does) and never answers.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let token = dir.path().join("t.token");
+        std::fs::write(&token, "af_prj_x\n").unwrap();
+        let args =
+            ClientArgs { url: Some(format!("http://{}", silent.local_addr().unwrap())), token_file: Some(token) };
+        let started = std::time::Instant::now();
+        let res = Client::for_hook(&dir.path().join("none.toml"), &args).unwrap().get("/api/news");
+        let took = started.elapsed();
+        assert!(res.is_err());
+        assert!(took < std::time::Duration::from_secs(12), "flow waited {took:?}; the hook is ended at 15 s");
+    }
 }
