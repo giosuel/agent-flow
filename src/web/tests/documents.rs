@@ -55,6 +55,9 @@ async fn the_owner_and_the_consultant_edit_the_handbook_and_agents_read_it() {
     assert!(file.contains("127.0.0.1"));
     // The revision is by the person who saved it (it said "owner" for everyone).
     assert!(get("/handbook?f=MACHINE.md&history=1").await.contains("giosuel: Ports"));
+    // A link to "MACHINE.md#ports", written for GitHub, lands on the section.
+    let page = get("/handbook?f=MACHINE.md").await;
+    assert!(page.contains(r#"<h2 id="ports">Ports</h2>"#), "{page}");
     let preview = s
         .http
         .post(s.url("/handbook/preview"))

@@ -40,6 +40,8 @@ struct FileRow {
 struct SectionView {
     index: usize,
     title: String,
+    /// Its heading's id, as GitHub makes it, so "OWNER.md#how-they-like-work-done" lands on it.
+    anchor: String,
     /// The text before the first heading has no heading of its own.
     intro: bool,
     html: String,
@@ -117,19 +119,46 @@ fn without_heading(text: &str) -> &str {
 
 /// The file's sections; ids that name their project (agentflow/D-294) link to the record (D-271).
 fn section_views(f: &handbook::File, mentions: &markdown::Mentions) -> Vec<SectionView> {
+    let mut seen = std::collections::HashMap::<String, usize>::new();
     f.sections
         .iter()
         .enumerate()
         .map(|(i, s)| SectionView {
             index: i,
             title: s.title.clone(),
+            anchor: if s.level < 2 {
+                String::new()
+            } else {
+                // A second heading with the same title gets "-1", as on GitHub.
+                let a = anchor(&s.title);
+                let n = seen.entry(a.clone()).or_default();
+                *n += 1;
+                if *n == 1 { a } else { format!("{a}-{}", *n - 1) }
+            },
             intro: s.level < 2,
             html: local_links(&mentions.html(if s.level < 2 { &s.text } else { without_heading(&s.text) })),
         })
         .collect()
 }
 
-/// Links from one page to another ("[OWNER.md](OWNER.md)", "MACHINE.md#ports") open it here.
+/// GitHub's anchor for a heading ("How they like work done" → "how-they-like-work-done"): the
+/// handbook's links to a section of another page are written that way.
+fn anchor(title: &str) -> String {
+    title
+        .trim()
+        .to_lowercase()
+        .chars()
+        .filter_map(|c| match c {
+            ' ' => Some('-'),
+            c if c.is_alphanumeric() || c == '-' || c == '_' => Some(c),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Links from one page to another ("[OWNER.md](OWNER.md)", "MACHINE.md#ports") open it here. A
+/// link to one of the other files ("templates/x/README.md"), which have no page, becomes plain text
+/// that says where the file is, instead of a link that leads nowhere.
 fn local_links(html: &str) -> String {
     let mut out = String::with_capacity(html.len());
     let mut rest = html;
@@ -145,6 +174,20 @@ fn local_links(html: &str) -> String {
                 out.push('#');
                 out.push_str(anchor);
             }
+        } else if out.ends_with("<a href=\"")
+            && !handbook::is_page(file)
+            && handbook::check_path(file.trim_end_matches('/')).is_ok()
+            && let Some(open) = tail[end..].find('>')
+            && let Some(close) = tail[end + open + 1..].find("</a>")
+        {
+            // check_path allows only letters, digits and -_./, so the path is safe in the title.
+            out.truncate(out.len() - "<a href=\"".len());
+            let text = &tail[end + open + 1..end + open + 1 + close];
+            out.push_str(&format!(
+                "<span title=\"In the handbook's copy on every machine: ~/.local/share/agentflow/handbook/{file}\">{text}</span>"
+            ));
+            rest = &tail[end + open + 1 + close + "</a>".len()..];
+            continue;
         } else {
             out.push_str(target);
         }
@@ -463,5 +506,28 @@ mod tests {
             ),
             r#"<a href="/handbook?f=OWNER.md">x</a> <a href="https://x.y/a.md">y</a> <a href="/handbook?f=MACHINE.md#ports">z</a>"#
         );
+        // A file without a page of its own is named, not linked (it would be a 404); anchors stay.
+        assert_eq!(
+            super::local_links(
+                r##"(<a href="templates/w/README.md" title="t"><code>templates/w/</code></a>) <a href="#ports">p</a>"##
+            ),
+            r##"(<span title="In the handbook's copy on every machine: ~/.local/share/agentflow/handbook/templates/w/README.md"><code>templates/w/</code></span>) <a href="#ports">p</a>"##
+        );
+    }
+
+    #[test]
+    fn sections_get_githubs_anchors() {
+        assert_eq!(super::anchor("How they like work done"), "how-they-like-work-done");
+        assert_eq!(super::anchor("`flow remote` and C#/.NET"), "flow-remote-and-cnet");
+        let f = crate::handbook::File {
+            name: "OWNER.md".into(),
+            text: String::new(),
+            sections: crate::handbook::split("# OWNER\n\nIntro.\n\n## Notes\n\na\n\n## Notes\n\nb\n"),
+            rev: 1,
+            updated_at: 0,
+            author: String::new(),
+        };
+        let anchors: Vec<String> = super::section_views(&f).into_iter().map(|s| s.anchor).collect();
+        assert_eq!(anchors, ["", "notes", "notes-1"]);
     }
 }
