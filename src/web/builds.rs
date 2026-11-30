@@ -350,7 +350,9 @@ async fn upload(
     let (a, p, nm, ent) = (actor.clone(), project.clone(), name.clone(), entry.clone());
     let created = state
         .db
-        .call(move |c| {
+        // The build and its To test items together: a failure removes the archive below, and
+        // then no record may stay either.
+        .write(move |c| {
             let mut data = Map::new();
             data.insert("product".into(), q.product.clone().into());
             data.insert("name".into(), nm.clone().into());

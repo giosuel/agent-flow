@@ -1215,3 +1215,45 @@ async fn decisions_come_a_page_at_a_time() {
     let notes = get("/p/vinculum?tab=notes").await;
     assert!(notes.contains(r#"data-pager="25""#) && notes.contains(r#"<div class="pager" hidden>"#), "{notes}");
 }
+
+/// A task that was put away stays put away when a question names it in `blocks`: blocked, it came
+/// back as a todo (still marked archived) once the question was answered. Blocking one on purpose
+/// restores it first, like any other state.
+#[tokio::test]
+async fn a_question_doesnt_revive_tasks_that_were_put_away() {
+    let s = TestServer::start().await;
+    let token = s.token(TokenKind::Project, Some("vinculum")).await;
+    let sess = mcp_session(&s, &token).await;
+    let call = |name: &'static str, args: Value| {
+        let (s, token, sess) = (&s, token.clone(), sess.clone());
+        async move { mcp_tool(s, &token, &sess, name, args).await }
+    };
+    assert!(call("add_milestone", json!({"name": "M4", "title": "Keybinds"})).await.0);
+    for title in ["Record a bind", "Export binds", "List binds"] {
+        let (ok, t) = call("add_task", json!({"title": title, "milestone": "M4", "estimate": "1 h"})).await;
+        assert!(ok, "{t}");
+    }
+    assert!(call("update_task", json!({"id": "T-1", "state": "archived", "note": "not needed"})).await.0);
+    assert!(call("update_task", json!({"id": "T-2", "state": "skipped", "note": "out of scope"})).await.0);
+    let (ok, q) = call("ask_question", json!({"title": "Which binds?", "blocks": ["T-1", "T-2", "T-3"]})).await;
+    assert!(ok, "{q}");
+    let state = |id: &'static str| {
+        let call = &call;
+        async move { call("get_record", json!({"id": id})).await.1["state"].as_str().unwrap().to_owned() }
+    };
+    assert_eq!(
+        (state("T-1").await, state("T-2").await, state("T-3").await),
+        ("archived".into(), "skipped".into(), "blocked".into())
+    );
+    let (_, q1) = call("get_record", json!({"id": "Q-1"})).await;
+    assert_eq!(q1["links"].as_array().unwrap().iter().filter(|l| l["relation"] == "Blocks").count(), 3, "{q1}");
+
+    // Blocked on purpose: it's restored, not a blocked task that still says it's archived.
+    let (ok, t) = call("update_task", json!({"id": "T-1", "blocked_by": "Q-1"})).await;
+    assert!(ok && t["state"] == "blocked", "{t}");
+    let archived =
+        s.db.call(|c| Ok(crate::records::find_str(c, "vinculum/T-1", None)?.str("archived_from").to_owned()))
+            .await
+            .unwrap();
+    assert_eq!(archived, "");
+}

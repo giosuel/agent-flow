@@ -123,6 +123,29 @@ impl Db {
         result
     }
 
+    /// Runs `f` as one write: in a transaction that holds the write lock from its first statement,
+    /// committed when `f` returns Ok and rolled back when it returns an error (or panics). What
+    /// `f` reads is what it writes over, and nothing of it is left half done. `call` hands out a
+    /// connection in autocommit: fine for queries and single statements, but there a read and
+    /// the write that follows it are two steps another writer can get between.
+    ///
+    /// A refusal that should undo the closure's earlier writes must be an `Err`: an `Ok` commits.
+    pub async fn write<T, F>(&self, f: F) -> anyhow::Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&rusqlite::Transaction<'_>) -> anyhow::Result<T> + Send + 'static,
+    {
+        self.call(move |c| in_transaction(c, f)).await
+    }
+
+    /// `write` for code that isn't async.
+    pub fn write_blocking<T>(
+        &self,
+        f: impl FnOnce(&rusqlite::Transaction<'_>) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        self.call_blocking(|c| in_transaction(c, f))
+    }
+
     /// The same for code that isn't async (the CLI's local commands).
     pub fn call_blocking<T>(&self, f: impl FnOnce(&mut Connection) -> anyhow::Result<T>) -> anyhow::Result<T> {
         let mut conn = self.take()?;
@@ -138,6 +161,34 @@ impl Db {
             None => open_connection(&self.inner.path),
         }
     }
+}
+
+fn in_transaction<T>(
+    conn: &mut Connection,
+    f: impl FnOnce(&rusqlite::Transaction<'_>) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    // Immediate, like every transaction here (see `open_connection`).
+    let tx = conn.transaction()?;
+    let out = f(&tx)?;
+    tx.commit()?;
+    Ok(out)
+}
+
+/// Runs `f` as one unit on a connection that may or may not be in a transaction already: inside
+/// one (a `Db::write`, a caller's own) it just runs, and the caller's commit or rollback decides;
+/// in autocommit it gets a transaction of its own. For functions that read and then write, or
+/// write several rows that belong together, whoever calls them.
+pub fn atomic<T, E: From<rusqlite::Error>>(
+    conn: &Connection,
+    f: impl FnOnce(&Connection) -> Result<T, E>,
+) -> Result<T, E> {
+    if !conn.is_autocommit() {
+        return f(conn);
+    }
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    let out = f(&tx)?;
+    tx.commit()?;
+    Ok(out)
 }
 
 fn open_connection(path: &Path) -> anyhow::Result<Connection> {
@@ -168,17 +219,28 @@ fn open_connection(path: &Path) -> anyhow::Result<Connection> {
 }
 
 fn migrate(conn: &mut Connection) -> anyhow::Result<()> {
-    let done: usize = conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? as usize;
-    if done > MIGRATIONS.len() {
-        anyhow::bail!("the database is from a newer AgentFlow (schema {done}, this one knows {})", MIGRATIONS.len());
+    // Up to date (every start but the first after an update): no write lock needed.
+    if conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? as usize == MIGRATIONS.len() {
+        return Ok(());
     }
-    for (i, sql) in MIGRATIONS.iter().enumerate().skip(done) {
+    loop {
+        // The version is read inside the transaction that runs the next migration, which holds
+        // the write lock: two processes opening an old database at once (the server and a CLI
+        // command during an install) take turns, and the second finds the work done instead of
+        // running a migration again ("duplicate column name").
         let tx = conn.transaction()?;
-        tx.execute_batch(sql).with_context(|| format!("migration {}", i + 1))?;
-        tx.execute_batch(&format!("PRAGMA user_version = {}", i + 1))?;
+        let done: usize = tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? as usize;
+        if done > MIGRATIONS.len() {
+            anyhow::bail!(
+                "the database is from a newer AgentFlow (schema {done}, this one knows {})",
+                MIGRATIONS.len()
+            );
+        }
+        let Some(sql) = MIGRATIONS.get(done) else { return Ok(()) };
+        tx.execute_batch(sql).with_context(|| format!("migration {}", done + 1))?;
+        tx.execute_batch(&format!("PRAGMA user_version = {}", done + 1))?;
         tx.commit()?;
     }
-    Ok(())
 }
 
 /// The database holds token hashes and the whole history: only the owner's user may read it.
@@ -251,5 +313,63 @@ mod tests {
         writer.join().unwrap().unwrap();
         let n: i64 = b.query_row("SELECT count(*) FROM projects", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 2);
+    }
+
+    /// A write that fails halfway leaves nothing; one that returns Ok is committed.
+    #[tokio::test]
+    async fn a_write_is_all_or_nothing() {
+        let db = Db::open_memory();
+        let add = "INSERT INTO projects (slug, name, created_at) VALUES (?1, ?1, 0)";
+        let failed = db
+            .write(move |tx| {
+                tx.execute(add, ["a"])?;
+                anyhow::ensure!(!tx.is_autocommit(), "a write is a transaction");
+                tx.execute(add, ["a"])?; // the slug is taken: this one fails
+                Ok(())
+            })
+            .await;
+        assert!(failed.is_err());
+        let count = |db: &Db| {
+            db.call_blocking(|c| Ok(c.query_row("SELECT count(*) FROM projects", [], |r| r.get::<_, i64>(0))?))
+        };
+        assert_eq!(count(&db).unwrap(), 0, "the first insert was rolled back");
+        db.write(move |tx| Ok(tx.execute(add, ["a"])?)).await.unwrap();
+        assert_eq!(count(&db).unwrap(), 1);
+        // `atomic` inside a write joins it; alone, it's a transaction of its own.
+        let joined: anyhow::Result<()> = db.write_blocking(|tx| {
+            atomic(tx, |c| anyhow::Ok(c.execute(add, ["b"])?))?;
+            anyhow::bail!("refused after all")
+        });
+        assert!(joined.is_err());
+        assert_eq!(count(&db).unwrap(), 1, "the caller's rollback took the inner unit with it");
+        db.call_blocking(|c| atomic(c, |c| anyhow::Ok(c.execute(add, ["b"])?))).unwrap();
+        assert_eq!(count(&db).unwrap(), 2);
+    }
+
+    /// The server and a CLI command opening an old database at the same moment: each migration
+    /// runs once. Both used to read the version first and run the same migration ("duplicate
+    /// column name" for the one that lost).
+    #[test]
+    fn two_processes_migrating_at_once_take_turns() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("flow.db");
+        let conns: Vec<Connection> = (0..3).map(|_| open_connection(&path).unwrap()).collect();
+        let start = std::sync::Arc::new(std::sync::Barrier::new(conns.len()));
+        let threads: Vec<_> = conns
+            .into_iter()
+            .map(|mut c| {
+                let start = start.clone();
+                std::thread::spawn(move || {
+                    start.wait();
+                    migrate(&mut c)
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap().unwrap();
+        }
+        let c = open_connection(&path).unwrap();
+        let v: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(v as usize, MIGRATIONS.len());
     }
 }

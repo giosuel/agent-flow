@@ -184,7 +184,10 @@ async fn save(
     let mine2 = mine.clone();
     let res = state
         .db
-        .call(move |c| {
+        // One write, like the agent's edit_project_doc: read outside it, an edit of the agent's
+        // landing between the read and the save was overwritten by text merged against the
+        // older document.
+        .write(move |c| {
             let p = crate::projects::require(c, &s)?;
             let cur = projectdoc::get(c, p.id)?;
             let (text, taken) = if f.base_rev == cur.rev {

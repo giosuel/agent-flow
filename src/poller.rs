@@ -157,10 +157,17 @@ pub async fn check_pushed_tags(state: &AppState) -> anyhow::Result<()> {
             Ok(true) => {
                 state
                     .db
-                    .call(move |c| {
-                        // Still waiting: a press may have finished meanwhile.
+                    .write(move |c| {
+                        // Still waiting: a press may have finished meanwhile. And not while its
+                        // Push tag button runs: that tag is the button's, and its `finish` marks
+                        // the release in a moment (this would call it "pushed outside AgentFlow").
                         let r = records::get(c, r.id)?;
-                        if r.state == "waiting" {
+                        let pressed: bool = c.query_row(
+                            "SELECT EXISTS (SELECT 1 FROM actions WHERE record_id = ?1 AND kind = 'tag' AND state = 'running')",
+                            [r.id],
+                            |row| row.get(0),
+                        )?;
+                        if r.state == "waiting" && !pressed {
                             crate::actions::mark_tagged(c, &r, prs::GITHUB)?;
                             records::event(
                                 c,
@@ -185,7 +192,7 @@ pub async fn check_pushed_tags(state: &AppState) -> anyhow::Result<()> {
 async fn check_releases(state: &AppState) -> anyhow::Result<()> {
     let ready = state
         .db
-        .call(|c| {
+        .write(|c| {
             let waiting = records::query(
                 c,
                 &Query { kinds: vec![Kind::Release], states: vec!["waiting".into()], limit: 0, ..Default::default() },
@@ -236,7 +243,13 @@ pub async fn poll_contributions(state: &AppState) -> anyhow::Result<()> {
             (r.str("repo").to_owned(), r.data.get("number").and_then(serde_json::Value::as_i64).unwrap_or(0));
         let project = r.project.clone();
         let result = match state.github.item(&repo, number).await {
-            Ok(info) => state.db.call(move |c| crate::contributions::update(c, &r, &info)).await.map(|_| ()),
+            // Compared with the record as it is now: GitHub took its time, and the agent may have
+            // drafted a reply (or the owner sent one) since the list was read.
+            Ok(info) => state
+                .db
+                .write(move |c| crate::contributions::update(c, &records::get(c, r.id)?, &info))
+                .await
+                .map(|_| ()),
             Err(e) => Err(e),
         };
         if let Err(e) = result {

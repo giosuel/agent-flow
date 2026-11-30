@@ -537,7 +537,15 @@ pub async fn submit(
     };
 
     let author = actor.name();
-    db.call(move |c| {
+    db.write(move |c| {
+        // The plan is from before the import, which can take a while: the record is read again
+        // here, and a draft the owner sent, dropped or sent back since isn't written over.
+        let mut plan = plan;
+        if let Some(old) = &plan.record {
+            let now = records::get(c, old.id)?;
+            still_as_planned(old, &now, kind)?;
+            plan.record = Some(now);
+        }
         let mut data = Map::new();
         if let Some(code) = &code {
             data.insert("code".into(), serde_json::to_value(code)?);
@@ -626,6 +634,32 @@ pub async fn submit(
         Ok(r)
     })
     .await
+}
+
+/// Is the draft still where the plan found it? `submit` planned on `old` and writes over `now`.
+fn still_as_planned(old: &Record, now: &Record, kind: DraftType) -> anyhow::Result<()> {
+    let again = "look at it again (get_record) and send this once more if it's still right";
+    if kind.is_new() {
+        if !matches!(now.state.as_str(), "draft" | "shown") {
+            let state = if now.state == "approved" { "being sent" } else { now.state.as_str() };
+            bail!("{} is {state} now: the owner acted on it meanwhile; {again}", now.short_id());
+        }
+        if now.data.get("version") != old.data.get("version") {
+            bail!("{} got another version meanwhile; {again}", now.short_id());
+        }
+        return Ok(());
+    }
+    if kind == DraftType::Commits && now.state != "sent" {
+        bail!("new commits go to an open PR; {} is {} now", now.short_id(), now.state);
+    }
+    let draft = |r: &Record| {
+        let reply = r.data.get("reply");
+        (reply.and_then(|v| v.get("state")).cloned(), reply.and_then(|v| v.get("version")).cloned())
+    };
+    if draft(now) != draft(old) {
+        bail!("{}'s draft changed meanwhile (the owner acted on it, or another version came); {again}", now.short_id());
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1225,6 +1259,62 @@ pub mod fake {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `submit` plans, imports the commits (which takes a while), then writes: a draft the owner
+    /// sent, dropped or sent back in between isn't put back to "shown".
+    #[test]
+    fn a_new_version_is_refused_when_the_draft_moved_on_meanwhile() {
+        let db = crate::db::Db::open_memory();
+        db.call_blocking(|c| {
+            let p = crate::projects::create(c, "imaginarium", "Imaginarium", "t")?;
+            let mut data = Map::new();
+            data.insert("type".into(), "issue".into());
+            data.insert("repo".into(), "loro-dev/loro".into());
+            data.insert("version".into(), 1.into());
+            let new = NewRecord {
+                kind: Some(Kind::Contribution),
+                title: "Slow redo".into(),
+                state: Some("shown".into()),
+                data,
+                ..Default::default()
+            };
+            let planned = records::create(c, p.id, "imaginarium", new)?;
+            assert!(still_as_planned(&planned, &records::get(c, planned.id)?, DraftType::Issue).is_ok());
+            let set = |state: &str, data: Map<String, Value>| {
+                let patch = Patch { state: Some(state.into()), data, quiet: true, ..Default::default() };
+                anyhow::Ok(records::update(c, &planned, "owner", patch)?.0)
+            };
+            // The owner pressed Send; then it's sent.
+            for state in ["approved", "sent", "dropped"] {
+                let now = set(state, Map::new())?;
+                let refused = still_as_planned(&planned, &now, DraftType::Issue).unwrap_err().to_string();
+                assert!(refused.contains("the owner acted on it meanwhile"), "{refused}");
+            }
+            // Sent back with a note is fine for a new version, another version in between isn't.
+            let now = set("draft", Map::new())?;
+            assert!(still_as_planned(&planned, &now, DraftType::Issue).is_ok());
+            let mut v2 = Map::new();
+            v2.insert("version".into(), 2.into());
+            assert!(still_as_planned(&planned, &set("shown", v2)?, DraftType::Issue).is_err());
+
+            // A comment for one that's sent: its reply is what may not have moved.
+            let sent = set("sent", Map::new())?;
+            assert!(still_as_planned(&sent, &sent, DraftType::Comment).is_ok());
+            let mut reply = Map::new();
+            reply
+                .insert("reply".into(), json!({"type": "comment", "body": "Thanks", "state": "sending", "version": 1}));
+            let sending = set("sent", reply)?;
+            assert!(still_as_planned(&sent, &sending, DraftType::Comment).is_err());
+            // The watcher's counters and a merge don't stand in a comment's way.
+            let mut counts = Map::new();
+            counts.insert("comments".into(), 3.into());
+            let merged = set("merged", counts)?;
+            assert!(still_as_planned(&sending, &merged, DraftType::Comment).is_ok());
+            assert!(still_as_planned(&sending, &merged, DraftType::Commits).is_err(), "commits need an open PR");
+            Ok(())
+        })
+        .unwrap();
+    }
 
     #[test]
     fn branch_names_are_checked() {

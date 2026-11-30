@@ -172,7 +172,8 @@ pub fn update(conn: &Connection, r: &Record, info: &ItemInfo) -> anyhow::Result<
         conn,
         r,
         "github",
-        Patch { state: Some(state.into()), data, quiet: true, ..Default::default() },
+        // Only a state GitHub reports is written: "the state I read" would undo a change since.
+        Patch { state: finished_state(&info.state).map(Into::into), data, quiet: true, ..Default::default() },
     )?;
     if news.is_empty() {
         return Ok(None);
@@ -301,6 +302,45 @@ mod tests {
                 track(c, p.id, "loro-dev/loro", 2000 + n, &item("open", 0), "consultant")?;
             }
             assert!(track(c, p.id, "loro-dev/loro", 9999, &item("open", 0), "consultant").is_err());
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// The watcher reads its list, asks GitHub, then writes: a reply drafted in between stays,
+    /// and so does a state that changed.
+    #[test]
+    fn the_watcher_keeps_a_reply_drafted_while_it_asked_github() {
+        let db = Db::open_memory();
+        db.call_blocking(|c| {
+            let p = crate::projects::create(c, "imaginarium", "Imaginarium", "t")?;
+            track(c, p.id, "loro-dev/loro", 1255, &item("open", 0), "consultant")?;
+            // The round starts: the watcher's snapshot.
+            let seen = watched(c)?.remove(0);
+            // Meanwhile the agent drafts a comment (draft_contribution writes data.reply).
+            let mut data = Map::new();
+            data.insert(
+                "reply".into(),
+                serde_json::json!({"type": "comment", "body": "Still on 1.17.", "state": "shown"}),
+            );
+            records::update(
+                c,
+                &records::get(c, seen.id)?,
+                "imaginarium",
+                Patch { data, quiet: true, ..Default::default() },
+            )?;
+            // GitHub answers: one new comment.
+            update(c, &seen, &item("open", 1))?;
+            let now = records::get(c, seen.id)?;
+            assert_eq!(now.data["comments"], 1);
+            assert_eq!(now.data["reply"]["body"], "Still on 1.17.", "the agent's draft is gone: {}", now.data);
+
+            // An open item's state isn't written from the watcher's copy either.
+            let seen = records::get(c, seen.id)?;
+            let closed = Patch { state: Some("closed".into()), quiet: true, ..Default::default() };
+            records::update(c, &seen, "github", closed)?;
+            update(c, &seen, &item("open", 2))?;
+            assert_eq!(records::get(c, seen.id)?.state, "closed");
             Ok(())
         })
         .unwrap();

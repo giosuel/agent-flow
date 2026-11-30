@@ -596,7 +596,10 @@ fn update_one(
         let r = crate::steps::archive_record(tx, &r, &p.note, None, &a.name())?;
         return Ok((r, changed, Vec::new()));
     }
-    if r.state == "archived" && p.state.is_some() {
+    // Blocking it brings it back like any other state does: blocked while still marked as
+    // archived, it came back as a todo that said it was archived once its question was answered.
+    let blocks = p.blocked_by.as_deref().is_some_and(|b| !b.trim().is_empty());
+    if r.state == "archived" && (p.state.is_some() || blocks) {
         r = crate::steps::restore_record(tx, &r, &a.name())?;
     }
     let milestone_id = match &p.milestone {
@@ -1556,7 +1559,10 @@ impl FlowMcp {
                     let target = records::find_str(&tx, b, Some(&project.slug))?;
                     // A task it blocks waits for the answer (the owner, 2026-11-12: "if its facing
                     // me, it always links to a question"); other records just get the link.
-                    if target.kind == Kind::Task && !matches!(target.state.as_str(), "done" | "parked") {
+                    // One that was put away (archived, skipped) stays put away, with the link.
+                    if target.kind == Kind::Task
+                        && !matches!(target.state.as_str(), "done" | "parked" | "archived" | "skipped")
+                    {
                         crate::steps::block(&tx, &target, &q.ref_id, &a.name())?;
                     } else {
                         records::link(&tx, &q, &target, "blocks", &a.name())?;
