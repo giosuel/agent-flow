@@ -344,8 +344,10 @@ async fn dashboard(
             let agents = all_projects.iter().filter(|p| p.status == "active" && p.agent.seen_at.is_some()).count();
             // Online among the agents counted beside it: an archived project's isn't (R1 04-13).
             let online = all_projects.iter().filter(|p| p.status == "active" && p.agent.online(now)).count();
+            // Counted as the Log it links to shows them: without the lines of build output, which
+            // the Log leaves out unless asked. The job's own row carries its warnings.
             let warnings: i64 = c.query_row(
-                "SELECT count(*) FROM log WHERE severity IN ('warn', 'error') AND at > ?1",
+                "SELECT count(*) FROM log WHERE severity IN ('warn', 'error') AND action != 'output' AND at > ?1",
                 [now - 86_400_000],
                 |r| r.get(0),
             )?;

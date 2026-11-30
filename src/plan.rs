@@ -182,7 +182,7 @@ pub struct Pace {
     pub start: i64,
     pub reset: i64,
     pub now: i64,
-    /// % used: the newest sample's, taken as still true now.
+    /// % used: the week's highest sample, taken as still true now.
     pub used: f64,
     /// % of the week gone.
     pub gone: f64,
