@@ -188,6 +188,8 @@ pub struct BuildMachine {
     pub online: bool,
     /// The owner paused its builds: nothing starts, running jobs are frozen.
     pub paused: bool,
+    /// Why its jobs can read the builder's own token, when its last job's check found that.
+    pub token_open: Option<String>,
     /// "32 threads · 92 GB · RTX 5090"; empty before it was ever seen.
     pub specs: String,
     /// "online", "offline · last seen 2 days ago".
@@ -326,6 +328,7 @@ pub async fn build_machines(state: &AppState, only: Option<&str>, today: i64) ->
                 name: b.name.clone(),
                 online,
                 paused: l.is_some_and(|l| l.paused),
+                token_open: l.and_then(|l| l.token_open.clone()),
                 specs: specs.join(" · "),
                 meters,
                 running: running.into_iter().map(NowJob::of).collect(),

@@ -7,5 +7,8 @@
     instead of the button with text"); back to `next` after. -#}
 {% macro pause(name, paused, next) %}<form method="post" action="/machines/{{ name }}/{% if paused %}resume{% else %}pause{% endif %}" class="mpause"><input type="hidden" name="next" value="{{ next }}">{% if paused %}<button class="ibtn" type="submit" title="Resume builds on {{ name }}" aria-label="Resume builds on {{ name }}">{{ crate::web::icons::icon("play")|safe }}</button>{% else %}<button class="ibtn" type="submit" title="Pause builds on {{ name }}" aria-label="Pause builds on {{ name }}">{{ crate::web::icons::icon("pause")|safe }}</button>{% endif %}</form>{% endmacro %}
 
+{#- Its jobs can read the builder's own token (T-168): why, as its last job's check found. -#}
+{% macro token_open(why) %}<p class="notice warn" role="status">{{ crate::web::icons::icon("alert")|safe }}<span>Jobs on this builder can read its AgentFlow token: {{ why }}.</span></p>{% endmacro %}
+
 {#- Paused: what that means. -#}
 {% macro paused() %}<p class="notice warn" role="status">{{ crate::web::icons::icon("alert")|safe }}<span>Builds are paused: nothing starts, running jobs are frozen until you resume.</span></p>{% endmacro %}

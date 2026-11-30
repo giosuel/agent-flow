@@ -18,6 +18,7 @@
       <div class="card-head"><h2 id="now-h">Right now</h2><span class="sub">{% if !m.online %}offline{% if !m.waiting.is_empty() %} · {{ m.waiting.len() }} waiting{% endif %}{% else if m.running.is_empty() && m.waiting.is_empty() %}nothing running{% else %}{{ m.running.len() }} running, {{ m.waiting.len() }} waiting{% endif %}</span></div>
       <div class="card-body stack">
         {% if m.paused %}{% call parts::paused() %}{% endcall %}{% endif %}
+        {% if let Some(why) = m.token_open %}{% call parts::token_open(why) %}{% endcall %}{% endif %}
         {% if !m.meters.is_empty() %}{% call parts::meters(m.meters) %}{% endcall %}
         <ul class="legend"><li><span class="swatch" style="--c: var(--bar-you)"></span>you (not builds)</li><li><span class="swatch" style="--c: var(--accent)"></span>builds</li></ul>
         {% else if m.online %}<p class="sub">Its figures come with its next check, in a few seconds.</p>{% else %}<p class="sub">Offline: it shows its stats again once it connects.</p>{% endif %}

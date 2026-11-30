@@ -959,6 +959,64 @@ async fn a_job_cant_read_its_builders_token() {
         "{text}"
     );
     assert!(!text.contains(&secret), "{text}");
+
+    // Review of #198, item 3: the owner is told too, on the builder's page and once in the Log.
+    let id = start_setup_job(&s, &agent, "echo again").await;
+    let (text, state) = finished_job(&s, &agent, id).await;
+    assert_eq!(state["state"], "done", "{state}\n{text}");
+    let told = "jobs on hq-token-open can read its AgentFlow token";
+    let rows = s.log_summaries().await;
+    assert_eq!(rows.iter().filter(|l| l.starts_with(told)).count(), 1, "{rows:?}");
+    let cookie = s.owner_cookie().await;
+    let page = owner_page(&s, &cookie, "/machines/hq-token-open").await;
+    assert!(page.contains("Jobs on this builder can read its AgentFlow token: hiding it needs"), "{page}");
+    let page = owner_page(&s, &cookie, "/machines/hq-token").await;
+    assert!(!page.contains("can read its AgentFlow token"), "{page}");
+}
+
+/// A job's output and state once it ended.
+async fn finished_job(s: &TestServer, agent: &str, id: i64) -> (String, Value) {
+    let mut out = (String::new(), Value::Null);
+    for _ in 0..300 {
+        out = job_output(s, agent, id).await;
+        if out.1["finished"].as_bool().unwrap() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    out
+}
+
+/// Review of #198, item 1a: a systemd drop-in an earlier job left for the next job's unit could
+/// take the hiding off again, so with one there the job isn't started.
+#[tokio::test]
+async fn a_job_isnt_started_under_a_drop_in_for_its_unit() {
+    let s = TestServer::start().await;
+    crate::remote::spawn(s.state.clone());
+    let agent = s.token(TokenKind::Project, Some("imaginarium")).await;
+    let name = "hq-dropin";
+    let (home, cfg, _secret) = builder_home(&s, name, "imaginarium", SYSTEMD_RUN_HIDING).await;
+    let _builder = tokio::spawn(crate::builder::run(cfg));
+    wait_online(name, true).await;
+    let dropin = home.join(".config/systemd/user/af-job-.service.d");
+    std::fs::create_dir_all(&dropin).unwrap();
+    std::fs::write(dropin.join("x.conf"), "[Service]\nInaccessiblePaths=\n").unwrap();
+    let id = start_setup_job(&s, &agent, "echo ran").await;
+    let (text, state) = finished_job(&s, &agent, id).await;
+    assert_eq!(state["state"], "failed", "{state}\n{text}");
+    assert!(!text.lines().any(|l| l == "ran"), "the job ran:\n{text}");
+    assert!(text.contains("not started: a systemd drop-in on hq-dropin applies to job units"), "{text}");
+    assert!(text.contains("af-job-.service.d/x.conf"), "{text}");
+    let reason: String =
+        s.db.call(move |c| Ok(c.query_row("SELECT reason FROM remote_jobs WHERE id = ?1", [id], |r| r.get(0))?))
+            .await
+            .unwrap();
+    assert!(reason.starts_with("a systemd drop-in on hq-dropin applies to job units"), "{reason}");
+    // Without it, the next job runs.
+    std::fs::remove_dir_all(&dropin).unwrap();
+    let id = start_setup_job(&s, &agent, "echo ran").await;
+    let (text, state) = finished_job(&s, &agent, id).await;
+    assert_eq!(state["state"], "done", "{state}\n{text}");
 }
 
 /// T-165: a job cancelled while its files are still being copied never runs its command.
