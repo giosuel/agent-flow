@@ -13,7 +13,7 @@ use futures::StreamExt;
 use rusqlite::Connection;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 use super::{AppError, AppResult, AppState, ClientIp, json_error};
 use crate::activity::{self, Action, Entry, Via};
@@ -44,17 +44,28 @@ async fn download_self(State(state): State<AppState>) -> Response {
     if !path.is_absolute() {
         return StatusCode::NOT_FOUND.into_response();
     }
-    match tokio::fs::read(&path).await {
-        Ok(bytes) => (
-            [
-                (axum::http::header::CONTENT_TYPE, "application/octet-stream"),
-                (axum::http::header::CONTENT_DISPOSITION, "attachment; filename=\"flow\""),
-            ],
-            bytes,
-        )
-            .into_response(),
-        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    stream_file(&path, "flow").await
+}
+
+/// A file sent as it's read, never held whole in memory: these downloads are public, and builds
+/// may be 2 GB.
+async fn stream_file(path: &std::path::Path, name: &str) -> Response {
+    let Ok(file) = tokio::fs::File::open(path).await else { return StatusCode::NOT_FOUND.into_response() };
+    let len = file.metadata().await.map(|m| m.len()).unwrap_or(0);
+    stream(file, len, name)
+}
+
+/// `len` bytes of a reader as an attachment named `name`.
+fn stream(reader: impl tokio::io::AsyncRead + Send + 'static, len: u64, name: &str) -> Response {
+    let mut res = Body::from_stream(tokio_util::io::ReaderStream::new(reader)).into_response();
+    let h = res.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
+    h.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
+    if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{name}\"")) {
+        h.insert(header::CONTENT_DISPOSITION, v);
     }
+    h.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
+    res
 }
 
 /// `agentflow-builder`, from next to the `flow` the server offers (the install command fetches
@@ -69,17 +80,7 @@ pub fn builder_bin(state: &AppState) -> PathBuf {
 }
 
 async fn download_builder(State(state): State<AppState>) -> Response {
-    match tokio::fs::read(builder_bin(&state)).await {
-        Ok(bytes) => (
-            [
-                (axum::http::header::CONTENT_TYPE, "application/octet-stream"),
-                (axum::http::header::CONTENT_DISPOSITION, "attachment; filename=\"agentflow-builder\""),
-            ],
-            bytes,
-        )
-            .into_response(),
-        Err(_) => StatusCode::NOT_FOUND.into_response(),
-    }
+    stream_file(&builder_bin(&state), "agentflow-builder").await
 }
 
 fn builds_dir(state: &AppState) -> PathBuf {
@@ -755,23 +756,28 @@ async fn download(
     let manifest: Option<Manifest> =
         std::fs::read(builds::manifest_path(&dir, &product, &name)).ok().and_then(|b| serde_json::from_slice(&b).ok());
     let single = manifest.as_ref().is_some_and(|m| m.files.len() == 1);
-    let bytes = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<u8>> {
+    // The whole archive, or its one file's bytes in it: where they start and how many. Archives
+    // hold only plain files (builds::inspect), so a file's bytes are all in one piece.
+    let part = tokio::task::spawn_blocking(move || -> anyhow::Result<(u64, u64)> {
         if !single {
-            return Ok(std::fs::read(&archive)?);
+            return Ok((0, std::fs::metadata(&archive)?.len()));
         }
         let mut t = tar::Archive::new(std::fs::File::open(&archive)?);
         for e in t.entries()? {
-            let mut e = e?;
+            let e = e?;
             if e.header().entry_type().is_file() {
-                let mut out = Vec::new();
-                std::io::Read::read_to_end(&mut e, &mut out)?;
-                return Ok(out);
+                return Ok((e.raw_file_position(), e.size()));
             }
         }
         anyhow::bail!("the archive is empty")
     })
     .await;
-    let Ok(Ok(bytes)) = bytes else { return StatusCode::GONE.into_response() };
+    let Ok(Ok((start, len))) = part else { return StatusCode::GONE.into_response() };
+    let archive = builds::archive_path(&dir, &product, &name);
+    let Ok(mut f) = tokio::fs::File::open(&archive).await else { return StatusCode::GONE.into_response() };
+    if f.seek(std::io::SeekFrom::Start(start)).await.is_err() {
+        return StatusCode::GONE.into_response();
+    }
     let file: String =
         if single { entry.rsplit('/').next().unwrap_or(&entry).to_owned() } else { format!("{name}.tar") };
     let file: String = file.chars().filter(|c| c.is_ascii_alphanumeric() || "-_.".contains(*c)).collect();
@@ -779,12 +785,5 @@ async fn download(
         .project(r.project.clone())
         .target(r.ref_id.clone());
     activity::write(&state.db, e).await;
-    let mut res = bytes.into_response();
-    let h = res.headers_mut();
-    h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
-    if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{file}\"")) {
-        h.insert(header::CONTENT_DISPOSITION, v);
-    }
-    h.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
-    res
+    stream(f.take(len), len, &file)
 }

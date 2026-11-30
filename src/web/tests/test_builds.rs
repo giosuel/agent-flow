@@ -208,9 +208,11 @@ async fn a_build_goes_from_agent_to_owner_and_feedback_comes_back() {
             && !page.contains(&format!("flow run imaginarium {n}")),
         "{page}"
     );
+    // A single file is sent from inside the archive, as it's read (T-176): its bytes only.
     let file =
         s.http.get(s.url(&format!("/p/imaginarium/B-{n}/download"))).header(COOKIE, &cookie).send().await.unwrap();
     assert!(file.headers()["content-disposition"].to_str().unwrap().contains("lumen.exe"));
+    assert_eq!(file.headers()["content-length"], "11");
     assert_eq!(file.bytes().await.unwrap().as_ref(), b"MZ fake exe");
     // On the Builds tab it's the newest build, a download only, and what was added without a
     // build since the one before goes with it (Q-8: matched by publish time). B-1 is earlier now,
@@ -235,6 +237,7 @@ async fn a_build_goes_from_agent_to_owner_and_feedback_comes_back() {
     assert!(!earlier.contains("Show all") && !earlier.contains("ball=1"), "{earlier}");
     let linux = s.http.get(s.url("/p/imaginarium/B-1/download")).header(COOKIE, &cookie).send().await.unwrap();
     assert_eq!(linux.status(), StatusCode::OK);
+    assert_eq!(linux.bytes().await.unwrap().as_ref(), tar.as_slice(), "a folder's build is its archive");
 }
 
 #[tokio::test]
