@@ -702,7 +702,8 @@ document.addEventListener("change", (e) => {
 // its dot until it closes. /notifications opened directly is the dashboard with the panel open.
 (() => {
   let panel = null;
-  const open = async (bell) => {
+  let away = null;
+  const open = async (bell, keyboard) => {
     const res = await fetch("/notifications/panel", { credentials: "same-origin" });
     if (!res.ok) { location.href = bell.href; return; }
     const html = await res.text();
@@ -710,6 +711,8 @@ document.addEventListener("change", (e) => {
       pop: true, anchor: bell, cls: "ntf-panel", title: "Notifications",
       closed: () => {
         panel = null;
+        if (away) document.removeEventListener("focusin", away);
+        away = null;
         for (const b of document.querySelectorAll("[data-bell]")) b.setAttribute("aria-expanded", "false");
       },
     });
@@ -720,6 +723,14 @@ document.addEventListener("change", (e) => {
     for (const b of document.querySelectorAll(".bell-badge")) b.remove();
     for (const b of document.querySelectorAll("[data-bell]")) b.setAttribute("aria-label", "Notifications");
     fetch("/notifications/read", { method: "POST", credentials: "same-origin", headers: { Accept: "application/json" } }).catch(() => {});
+    // Opened from the keyboard, focus goes into it (it sits at the end of the page, 27 Tabs away
+    // otherwise), and it closes once the focus is somewhere else on the page (09-11).
+    if (keyboard) {
+      const box = panel;
+      (box.body.querySelector("a[href], button") || box.el.querySelector(".dlg-x")).focus({ preventScroll: true });
+      away = (e) => { if (!box.el.contains(e.target) && !bell.contains(e.target)) box.close(); };
+      document.addEventListener("focusin", away);
+    }
   };
   // A direct link to /notifications: the server sent the dashboard; the panel opens over it.
   const o = document.body.dataset;
@@ -732,7 +743,8 @@ document.addEventListener("change", (e) => {
     const bell = e.target.closest("[data-bell]");
     if (!bell || e.metaKey || e.ctrlKey || e.shiftKey || e.button) return;
     e.preventDefault();
-    if (panel) panel.close(); else open(bell);
+    // A click from Enter or Space has no pointer behind it (detail 0).
+    if (panel) panel.close(); else open(bell, e.detail === 0);
   });
 })();
 
