@@ -149,6 +149,10 @@ pub fn check_args(c: &Connection, action: &str, args: &Value) -> anyhow::Result<
                 if !repo.is_empty() && !crate::projects::looks_like_repo(&repo) {
                     bail!("repo {repo:?} isn't owner/name");
                 }
+                // Said when asked, not after the owner approved it.
+                if let Some(slug) = crate::projects::repo_taken(c, &repo, 0)? {
+                    bail!("{repo} is the repository of the project {slug} already");
+                }
             }
             Ok(())
         }
@@ -423,11 +427,16 @@ pub fn execute(c: &mut Connection, a: &Approval, data_dir: &std::path::Path) -> 
             };
             let host = a.machine.rsplit('@').next().unwrap_or(&a.machine).to_owned();
             let folder = std::path::PathBuf::from(s("folder"));
-            let (id, secret) = crate::onboard::create_records(c, &new, Some(&folder), Some(&host), true)?;
-            if !s("repo").is_empty() {
-                let patch = crate::projects::ProjectPatch { repo: Some(s("repo")), ..Default::default() };
-                crate::projects::update(c, id, &patch, "owner")?;
-            }
+            // The repository is set in the same transaction: refused (another project's by now),
+            // nothing is made, where there used to be a project left with a token nobody had.
+            let secret = crate::db::atomic(c, |c| {
+                let (id, secret) = crate::onboard::create_records(c, &new, Some(&folder), Some(&host), true)?;
+                if !s("repo").is_empty() {
+                    let patch = crate::projects::ProjectPatch { repo: Some(s("repo")), ..Default::default() };
+                    crate::projects::update(c, id, &patch, "owner")?;
+                }
+                anyhow::Ok(secret)
+            })?;
             Ok(json!({"project": new.slug, "name": new.name, "token": secret}))
         }
         // `flow builder add`: the builder and a token that can only connect as it.
@@ -614,6 +623,37 @@ mod tests {
             c.execute("UPDATE approvals SET expires_at = ?1, decided_at = ?1", [now_ms() - KEEP_MS])?;
             expire(c)?;
             assert_eq!(left(c)?, 0, "kept for ever");
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// `flow project setup` in a second clone: the repository is another project's. Refused when
+    /// asked; and when it was taken only after the request, approving makes nothing, where it
+    /// used to leave the project and a token nobody was given.
+    #[test]
+    fn project_setup_with_a_taken_repository_makes_nothing() {
+        let db = Db::open_memory();
+        db.call_blocking(|c| {
+            let args = json!({"slug": "vinculum2", "name": "Vinculum 2", "folder": "/home/viber/vinculum2",
+                              "repo": "giosuel/vinculum"});
+            // Asked while the repository is free; another project takes it before the owner approves.
+            let (code, _) = create(c, "project_create", &args, "viber@pc", "pc", None)?;
+            let a = crate::projects::create(c, "vinculum", "Vinculum", "t")?;
+            let repo = crate::projects::ProjectPatch { repo: Some("giosuel/vinculum".into()), ..Default::default() };
+            crate::projects::update(c, a.id, &repo, "owner")?;
+            let ap = decide(c, &code, true)?;
+            let out = execute(c, &ap, std::path::Path::new("/nonexistent"));
+            assert!(format!("{:#}", out.unwrap_err()).contains("the repository of the project vinculum"));
+            assert!(crate::projects::get(c, "vinculum2")?.is_none(), "the failed setup left the project behind");
+            let tokens: i64 = c.query_row("SELECT count(*) FROM tokens", [], |r| r.get(0))?;
+            assert_eq!(tokens, 0, "and a token nobody has");
+
+            // Asked now, it's refused right away, whatever the case of the name.
+            let args = json!({"slug": "vinculum3", "name": "Vinculum 3", "folder": "/home/viber/vinculum3",
+                              "repo": "Giosuel/Vinculum"});
+            let refused = create(c, "project_create", &args, "viber@pc", "pc", None).unwrap_err();
+            assert!(format!("{refused:#}").contains("the repository of the project vinculum"), "{refused:#}");
             Ok(())
         })
         .unwrap();

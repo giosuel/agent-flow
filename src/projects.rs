@@ -218,6 +218,21 @@ pub fn create(conn: &Connection, slug: &str, name: &str, actor: &str) -> anyhow:
     get_by_id(conn, id)
 }
 
+/// The project (its slug) that has this repository, other than `project_id`.
+pub fn repo_taken(conn: &Connection, repo: &str, project_id: i64) -> anyhow::Result<Option<String>> {
+    let repo = repo.trim();
+    if repo.is_empty() {
+        return Ok(None);
+    }
+    Ok(conn
+        .query_row(
+            "SELECT slug FROM projects WHERE id != ?2 AND lower(trim(repo)) = lower(?1)",
+            params![repo, project_id],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
 /// Applies a patch and returns the names of the fields that changed.
 pub fn update(
     conn: &Connection,
@@ -265,14 +280,7 @@ pub fn update(
         if !looks_like_repo(v) || crate::github::check_repo(v).is_err() {
             bail!("repo {v:?} isn't owner/name, e.g. \"giosuel/vinculum\"");
         }
-        let taken: Option<String> = conn
-            .query_row(
-                "SELECT slug FROM projects WHERE id != ?2 AND lower(trim(repo)) = lower(?1)",
-                params![v, project_id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if let Some(slug) = taken {
+        if let Some(slug) = repo_taken(conn, v, project_id)? {
             bail!("{v} is the repository of the project {slug} already");
         }
     }
@@ -573,11 +581,18 @@ pub struct NewMilestone<'a> {
     pub before: Option<i64>,
 }
 
-pub fn add_milestone(conn: &Connection, project_id: i64, m: &NewMilestone, actor: &str) -> anyhow::Result<Milestone> {
-    let name = m.name.trim();
+/// A milestone's or step's name, new or renamed: "M4/fixes" would read as the step "fixes" of M4
+/// in every lookup, and nothing could reach it by name again.
+fn check_milestone_name(name: &str) -> anyhow::Result<()> {
     if name.is_empty() || name.len() > 20 || name.contains('/') {
         bail!("a milestone name is short, without '/', e.g. M4, A3, P5 or K2");
     }
+    Ok(())
+}
+
+pub fn add_milestone(conn: &Connection, project_id: i64, m: &NewMilestone, actor: &str) -> anyhow::Result<Milestone> {
+    let name = m.name.trim();
+    check_milestone_name(name)?;
     if m.title.trim().is_empty() {
         bail!("a milestone needs a title");
     }
@@ -697,6 +712,9 @@ pub fn update_milestone(
         if let Some(v) = v {
             if (col == "name" || col == "title") && v.trim().is_empty() {
                 bail!("{col} can't be empty");
+            }
+            if col == "name" && v.trim() != m.name {
+                check_milestone_name(v.trim())?;
             }
             let n = conn.execute(
                 &format!("UPDATE milestones SET {col} = ?1 WHERE id = ?2 AND {col} != ?1"),
@@ -886,6 +904,13 @@ mod tests {
                 "a",
             )?;
             assert_eq!(reopened.reopened_because, "missed a fix");
+
+            // A rename follows a new milestone's rule: "M4/fixes" would read as a step of M4.
+            for bad in ["P4/fixes", "a-name-that-is-much-too-long"] {
+                let patch = MilestonePatch { name: Some(bad.into()), ..Default::default() };
+                assert!(update_milestone(c, &p4, &patch, "a").is_err(), "{bad}");
+            }
+            assert!(find_milestone(c, p.id, "P4").is_ok());
 
             update_milestone(c, &p4, &MilestonePatch { move_before: Some("end".into()), ..Default::default() }, "a")?;
             let names: Vec<_> =
