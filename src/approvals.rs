@@ -499,8 +499,15 @@ pub fn describe(a: &Approval) -> String {
         // Whose token, from the server's own records: the id alone doesn't say that it's the
         // consultant's admin token, or that the new one goes to the machine that asks.
         "token_revoke" if !a.whose.is_empty() => format!("Revoke {} (id {})", a.whose, n("id")),
+        // The new one goes to the machine that signed in (its token's name); what the request
+        // says of itself only next to it (T-190).
         "token_rotate" if !a.whose.is_empty() => {
-            format!("Replace {} (id {}); the new one goes to {}", a.whose, n("id"), a.machine)
+            let to = match a.requested_by.as_str() {
+                "" => a.machine.clone(),
+                by if by == a.machine => by.to_owned(),
+                by => format!("{by} (it says it's {})", a.machine),
+            };
+            format!("Replace {} (id {}); the new one goes to {to}", a.whose, n("id"))
         }
         "token_revoke" => format!("Revoke token {}", n("id")),
         "token_rotate" => format!("Replace token {} with a new one", n("id")),
@@ -583,12 +590,16 @@ mod tests {
         let db = Db::open_memory();
         db.call_blocking(|c| {
             let (adm, _) = auth::create_token(c, TokenKind::Admin, "AgentFlow Consultant", None)?;
-            let (code, _) = create(c, "token_rotate", &json!({"id": adm}), "viber@pc", "pc", None)?;
+            let (code, _) = create(c, "token_rotate", &json!({"id": adm}), "viber@pc", "viber@pc", None)?;
             let what = describe(&by_code(c, &code)?.unwrap());
             assert_eq!(
                 what,
                 format!("Replace the admin token \"AgentFlow Consultant\" (id {adm}); the new one goes to viber@pc")
             );
+            // T-190: named by the machine that signed in, whatever the request says it is.
+            let (code, _) = create(c, "token_rotate", &json!({"id": adm}), "viber@giosuelio", "viber@mothman", None)?;
+            let what = describe(&by_code(c, &code)?.unwrap());
+            assert!(what.ends_with("goes to viber@mothman (it says it's viber@giosuelio)"), "{what}");
             let (dev, _) = auth::create_token(c, TokenKind::Device, "viber@mothman", None)?;
             let (code, _) = create(c, "token_revoke", &json!({"id": dev}), "viber@pc", "pc", None)?;
             assert_eq!(pending(c)?[0].code, code);

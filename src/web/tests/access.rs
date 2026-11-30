@@ -702,13 +702,16 @@ async fn failed_passkey_sign_ins_dont_fill_the_log() {
 
 #[tokio::test]
 async fn rotate_is_offered_only_where_the_token_file_is() {
-    let s = TestServer::start().await;
+    let s = TestServer::start_with(|c, data| c.token_dir = data.join("tokens").display().to_string()).await;
     let cookie = s.owner_cookie().await;
-    s.token(TokenKind::Project, Some("herelocal")).await;
+    // A token whose file is in this machine's token folder; the project's machine label says
+    // nothing about that (T-190).
+    let local = s.token(TokenKind::Project, Some("herelocal")).await;
+    crate::tokens::write_token_file_here(&s.state.config.token_dir().join("herelocal.token"), &local).unwrap();
     s.token(TokenKind::Project, Some("faraway")).await;
     let builder =
         s.db.call(|c| {
-            c.execute("UPDATE projects SET machine = 'not-this-host' WHERE slug = 'faraway'", [])?;
+            c.execute("UPDATE projects SET machine = 'not-this-host' WHERE slug = 'herelocal'", [])?;
             Ok(auth::create_token(c, TokenKind::Builder, "bigbox", None)?.0)
         })
         .await
@@ -716,7 +719,7 @@ async fn rotate_is_offered_only_where_the_token_file_is() {
     let page =
         s.http.get(s.url("/settings?s=agents")).header(COOKIE, &cookie).send().await.unwrap().text().await.unwrap();
     assert!(page.contains("herelocal") && page.contains("faraway") && page.contains("bigbox"), "{page}");
-    assert_eq!(page.matches("/rotate\"").count(), 1, "only the local project's token has Rotate");
+    assert_eq!(page.matches("/rotate\"").count(), 1, "only the token whose file is here has Rotate");
     // And the endpoint refuses the others.
     let res = s
         .http
