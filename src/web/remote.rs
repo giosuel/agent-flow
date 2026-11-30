@@ -185,18 +185,23 @@ struct After {
     after: u64,
 }
 
-/// `flow remote` following its job: it's still wanted (see remote::ORPHANED_AFTER_MS).
+/// `flow remote` following its job: it's still wanted (see remote::ORPHANED_AFTER_MS). Only its
+/// own project's agent (or the owner, the consultant) keeps it so, and only while it runs: a job
+/// number anyone asks for isn't kept for a day, nor does another project's poll keep a job its
+/// own `flow remote` left (02-3, 05-8, 02-8).
 async fn output_api(
     State(state): State<AppState>,
     Extension(actor): Extension<Actor>,
     Path(id): Path<i64>,
     Query(a): Query<After>,
 ) -> Response {
-    state.remote.lock().unwrap_or_else(|e| e.into_inner()).followed.insert(id, now_ms());
     let job = match readable_job(&state, &actor, id).await {
         Ok(job) => job,
         Err(res) => return *res,
     };
+    if may(&actor, &job) && !job.is_finished() {
+        state.remote.lock().unwrap_or_else(|e| e.into_inner()).followed.insert(id, now_ms());
+    }
     output_of(&state, &job, a.after)
 }
 

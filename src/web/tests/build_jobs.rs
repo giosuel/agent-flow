@@ -681,6 +681,45 @@ async fn job_output_is_one_file_kept_a_month() {
     assert!(o["text"].as_str().unwrap().starts_with("line 1\nline 2\n"), "{o}");
 }
 
+/// 02-3, 05-8, 02-8: asking for a job's output keeps the job alive (see remote::ORPHANED_AFTER_MS)
+/// only when its own project asks, while it runs: not another project's poll, not a number that
+/// isn't a job, not a job that's over.
+#[tokio::test]
+async fn only_a_jobs_own_poll_keeps_it_alive() {
+    let s = TestServer::start().await;
+    let agent = s.token(TokenKind::Project, Some("vinculum")).await;
+    let other = s.token(TokenKind::Project, Some("imaginarium")).await;
+    let now = crate::util::now_ms();
+    let ids: Vec<i64> =
+        s.db.call(move |c| {
+            crate::remote::add_daemon(c, &crate::config::BuildServer { name: "hq-poll".into(), ..Default::default() })?;
+            let pid = crate::projects::get(c, "vinculum")?.unwrap().id;
+            let mut ids = Vec::new();
+            for state in ["running", "done"] {
+                c.execute(
+                    "INSERT INTO remote_jobs (server, project_id, actor, dir, command, state, reason, created_at, name)
+                     VALUES ('hq-poll', ?1, 'vinculum', '/w', '[\"cargo\",\"test\"]', ?2, '', ?3, 'Tests')",
+                    rusqlite::params![pid, state, now],
+                )?;
+                ids.push(c.last_insert_rowid());
+            }
+            Ok(ids)
+        })
+        .await
+        .unwrap();
+    let poll = |id: i64, token: String| {
+        let (http, url) = (s.http.clone(), s.url(&format!("/api/remote/jobs/{id}/output?after=0")));
+        async move { http.get(url).bearer_auth(token).send().await.unwrap().status() }
+    };
+    let followed = || s.state.remote.lock().unwrap().followed.keys().copied().collect::<Vec<i64>>();
+    assert_eq!(poll(ids[0], other.clone()).await, StatusCode::FORBIDDEN);
+    assert_eq!(poll(ids[1] + 1000, other.clone()).await, StatusCode::NOT_FOUND);
+    assert_eq!(poll(ids[1], agent.clone()).await, StatusCode::OK);
+    assert!(followed().is_empty(), "{:?}", followed());
+    assert_eq!(poll(ids[0], agent.clone()).await, StatusCode::OK);
+    assert_eq!(followed(), [ids[0]]);
+}
+
 /// T-178: snapshot uploads and the results builders send keep the free-space floor, as builds,
 /// notes and screenshots do.
 #[tokio::test]
