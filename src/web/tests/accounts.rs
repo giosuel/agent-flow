@@ -499,7 +499,7 @@ async fn a_request_that_straddles_the_removal_makes_nothing() {
     use crate::approvals::{create, decide, execute};
     let s = TestServer::start().await;
     let (admin, mira) = two_people(&s).await;
-    s.token(TokenKind::Project, Some("vinculum")).await;
+    let agent_secret = s.token(TokenKind::Project, Some("vinculum")).await;
     let (mira_actor, admin_actor) = (signed_in(&s, mira).await, signed_in(&s, admin).await);
     let again = signed_in(&s, admin).await;
     s.db.call(move |c| {
@@ -534,8 +534,12 @@ async fn a_request_that_straddles_the_removal_makes_nothing() {
         assert!(crate::onboard::new_setup_code(c, vinculum, &mira_actor).is_err());
         assert_eq!(codes(c)?, 0, "a setup code was made for someone removed");
         assert!(auth::create_token_by(c, TokenKind::Device, "mira@laptop", None, Some(mira)).is_err());
-        let agent: i64 = c.query_row("SELECT id FROM tokens WHERE kind = 'project'", [], |r| r.get(0))?;
-        let e = crate::tokens::rotate(c, agent, nowhere, &mira_actor).expect_err("Rotate");
+        // Rotate reaches only a token whose file is in the token folder (T-190).
+        let here = tempfile::tempdir()?;
+        crate::tokens::write_token_file_here(&here.path().join("vinculum.token"), &agent_secret)?;
+        let agent: i64 =
+            c.query_row("SELECT id FROM tokens WHERE kind = 'project' ORDER BY id LIMIT 1", [], |r| r.get(0))?;
+        let e = crate::tokens::rotate(c, agent, here.path(), &mira_actor).expect_err("Rotate");
         assert!(format!("{e:#}").contains("nothing was made"), "Rotate: {e:#}");
 
         // The admin set up again isn't removed: the browser that approved is signed out.
