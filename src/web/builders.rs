@@ -5,7 +5,7 @@
 use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
@@ -21,6 +21,13 @@ use crate::builders::{Reply, hub};
 
 /// Uploads of a working tree's missing files: sources, not builds.
 const MAX_PACK: usize = 2 * 1024 * 1024 * 1024;
+
+/// Snapshot and result uploads at once, by size: they share this many MB (what each said it would
+/// send, or MAX_PACK), so a few large ones don't fill the disk together and small ones don't wait
+/// behind one large one (T-178).
+const UPLOADS_MB: u32 = 4096;
+static UPLOADING: std::sync::LazyLock<tokio::sync::Semaphore> =
+    std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(UPLOADS_MB as usize));
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -182,37 +189,102 @@ async fn missing(State(state): State<AppState>, Extension(actor): Extension<Acto
     Json(json!({"missing": missing})).into_response()
 }
 
-/// `flow remote` uploads them: every blob is checked against its hash.
-async fn blobs_in(State(state): State<AppState>, Extension(actor): Extension<Actor>, body: Body) -> Response {
+/// `flow remote` uploads them: every blob is checked against its hash. Within the free-space
+/// floor, as builds, notes and screenshots (T-178).
+async fn blobs_in(
+    State(state): State<AppState>,
+    Extension(actor): Extension<Actor>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
     if !matches!(actor, Actor::Project { .. }) {
         return json_error(StatusCode::FORBIDDEN, "for projects' agents");
     }
     let dir = store_dir(&state);
-    let tmp = match spool(body, &dir).await {
+    let (tmp, _room) = match take_in(&state, &dir, &headers, body).await {
         Ok(t) => t,
-        Err(e) => return json_error(StatusCode::BAD_REQUEST, format!("{e:#}")),
+        Err(res) => return *res,
     };
-    let got = tokio::task::spawn_blocking(move || Store::new(&dir).unpack(std::fs::File::open(tmp.path())?)).await;
+    let floor = state.config.build_free_gb << 30;
+    let got =
+        tokio::task::spawn_blocking(move || Store::new(&dir).unpack_keeping(std::fs::File::open(tmp.path())?, floor))
+            .await;
     match got {
         Ok(Ok(n)) => Json(json!({"stored": n})).into_response(),
-        Ok(Err(e)) => json_error(StatusCode::BAD_REQUEST, format!("{e:#}")),
+        Ok(Err(e)) => refused(e),
         Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")),
     }
 }
 
-/// Writes a request body to a temporary file in `dir`.
-async fn spool(body: Body, dir: &std::path::Path) -> anyhow::Result<tempfile::NamedTempFile> {
+/// An upload refused: 507 when the disk is nearly full, else the upload's own fault.
+fn refused(e: anyhow::Error) -> Response {
+    if e.downcast_ref::<crate::blobs::DiskFull>().is_some() {
+        json_error(StatusCode::INSUFFICIENT_STORAGE, e.to_string())
+    } else {
+        json_error(StatusCode::BAD_REQUEST, format!("{e:#}"))
+    }
+}
+
+/// An upload into a temporary file in `dir`, once it has its turn (UPLOADS_MB; a turn held while
+/// the upload is used).
+async fn take_in(
+    state: &AppState,
+    dir: &std::path::Path,
+    headers: &HeaderMap,
+    body: Body,
+) -> Result<(tempfile::NamedTempFile, tokio::sync::SemaphorePermit<'static>), Box<Response>> {
+    let limit = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(MAX_PACK as u64)
+        .min(MAX_PACK as u64);
+    let mb = ((limit >> 20) as u32).clamp(1, UPLOADS_MB);
+    let turn = tokio::time::timeout(std::time::Duration::from_secs(600), UPLOADING.acquire_many(mb)).await;
+    let Ok(Ok(turn)) = turn else {
+        return Err(Box::new(json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the server is busy with other uploads; try again soon",
+        )));
+    };
+    match spool(body, dir, limit, state.config.build_free_gb << 30).await {
+        Ok(tmp) => Ok((tmp, turn)),
+        Err(e) => Err(Box::new(refused(e))),
+    }
+}
+
+/// Writes a request body to a temporary file in `dir`: at most `limit` bytes, leaving `floor`
+/// bytes free (for the whole before it starts, and as it comes in). A minute without data, or half
+/// an hour in all, ends it, as for builds: it holds its turn meanwhile.
+async fn spool(body: Body, dir: &std::path::Path, limit: u64, floor: u64) -> anyhow::Result<tempfile::NamedTempFile> {
     use tokio::io::AsyncWriteExt;
     tokio::fs::create_dir_all(dir).await?;
+    if crate::blobs::free_bytes(dir) < floor.saturating_add(limit) {
+        return Err(crate::blobs::DiskFull.into());
+    }
     let tmp = tempfile::NamedTempFile::new_in(dir)?;
     let mut f = tokio::fs::File::create(tmp.path()).await?;
     let mut stream = body.into_data_stream();
-    let mut size = 0usize;
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| anyhow::anyhow!("upload broke off: {e}"))?;
-        size += chunk.len();
-        if size > MAX_PACK {
-            anyhow::bail!("larger than 2 GB");
+    let (mut size, mut checked) = (0u64, 0u64);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30 * 60);
+    loop {
+        let next = tokio::time::timeout(std::time::Duration::from_secs(60), stream.next());
+        let chunk = match tokio::time::timeout_at(deadline, next).await {
+            Err(_) => anyhow::bail!("the upload took longer than 30 minutes"),
+            Ok(Err(_)) => anyhow::bail!("the upload stalled for a minute"),
+            Ok(Ok(None)) => break,
+            Ok(Ok(Some(chunk))) => chunk.map_err(|e| anyhow::anyhow!("upload broke off: {e}"))?,
+        };
+        size += chunk.len() as u64;
+        if size > limit {
+            anyhow::bail!("larger than {} MB (or than it said)", limit >> 20);
+        }
+        // Other uploads fill the disk too.
+        if size - checked > 64 << 20 {
+            checked = size;
+            if crate::blobs::free_bytes(dir) < floor {
+                return Err(crate::blobs::DiskFull.into());
+            }
         }
         f.write_all(&chunk).await?;
     }
@@ -271,6 +343,7 @@ async fn result_in(
     State(state): State<AppState>,
     Extension(actor): Extension<Actor>,
     Path((job, name)): Path<(i64, String)>,
+    headers: HeaderMap,
     body: Body,
 ) -> Response {
     let Some(builder) = builder_of(&state, &actor).await else {
@@ -282,9 +355,9 @@ async fn result_in(
         return json_error(StatusCode::FORBIDDEN, "not this builder's job");
     }
     let dir = results_dir(&state, job);
-    let tmp = match spool(body, &dir).await {
+    let (tmp, _room) = match take_in(&state, &dir, &headers, body).await {
         Ok(t) => t,
-        Err(e) => return json_error(StatusCode::BAD_REQUEST, format!("{e:#}")),
+        Err(res) => return *res,
     };
     match tmp.persist(dir.join(&name)) {
         Ok(_) => Json(json!({"ok": true})).into_response(),

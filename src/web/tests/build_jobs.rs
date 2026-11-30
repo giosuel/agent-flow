@@ -567,3 +567,42 @@ async fn builders_are_taken_over_and_picked_per_project() {
             .unwrap();
     assert_eq!(pick, None);
 }
+
+/// T-178: snapshot uploads and the results builders send keep the free-space floor, as builds,
+/// notes and screenshots do.
+#[tokio::test]
+async fn blob_uploads_keep_the_free_space_floor() {
+    // A floor no disk has free.
+    let s = TestServer::start_with(|c, _| c.build_free_gb = 1 << 20).await;
+    let agent = s.token(TokenKind::Project, Some("vinculum")).await;
+    let data = vec![0u8; 1 << 20];
+    let mut pack = Vec::new();
+    crate::blobs::pack_bytes(&[(crate::blobs::sha_of(&data), data)], &mut pack).unwrap();
+    let res = s.http.post(s.url("/api/remote/blobs")).bearer_auth(&agent).body(pack.clone()).send().await.unwrap();
+    assert_eq!(res.status(), StatusCode::INSUFFICIENT_STORAGE);
+    assert_eq!(res.json::<Value>().await.unwrap()["error"], "the server's disk is nearly full; not storing it");
+    // A builder's result for one of its jobs.
+    let (secret, id) =
+        s.db.call(move |c| {
+            crate::remote::add_daemon(c, &crate::config::BuildServer { name: "hq-full".into(), ..Default::default() })?;
+            let (_, secret) = crate::auth::create_token(c, TokenKind::Builder, "hq-full", None)?;
+            let pid = crate::projects::get(c, "vinculum")?.unwrap().id;
+            c.execute(
+                "INSERT INTO remote_jobs (server, project_id, actor, dir, command, state, reason, created_at, name)
+                 VALUES ('hq-full', ?1, 'vinculum', '/w', '[\"cargo\",\"build\"]', 'running', '', 0, 'Build')",
+                [pid],
+            )?;
+            Ok((secret, c.last_insert_rowid()))
+        })
+        .await
+        .unwrap();
+    let res = s
+        .http
+        .post(s.url(&format!("/api/builders/results/{id}/target_release_app.tar.zst")))
+        .bearer_auth(&secret)
+        .body(pack)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::INSUFFICIENT_STORAGE, "{}", res.text().await.unwrap());
+}
