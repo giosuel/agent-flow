@@ -245,3 +245,28 @@ async fn the_live_log_picks_up_where_it_left_off() {
     assert!(!got.contains("probe shown before"), "{got}");
     assert!(got.contains("\nid: ") || got.starts_with("id: "), "events carry their seq: {got}");
 }
+
+/// The Log's live stream ends for someone who was removed (the second review): the session is
+/// checked on every round, not only when the stream opens.
+#[tokio::test]
+async fn the_live_log_stops_for_a_removed_person() {
+    use crate::activity::Action;
+    let s = TestServer::start().await;
+    let (_, mira) = super::accounts::two_people(&s).await;
+    let cookie = s.cookie_for(mira).await;
+    let seen = log_entry(&s, Action::Write, "probe before").await;
+    let mut res = s.http.get(s.url(&format!("/log/stream?after={seen}"))).header(COOKIE, &cookie).send().await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    s.db.call(move |c| crate::people::remove(c, mira)).await.unwrap();
+    log_entry(&s, Action::Write, "probe after removal").await;
+    let mut got = String::new();
+    // Up to three rounds of the stream (2 s each); a stream that ends is what's wanted.
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(7);
+    while let Some(left) = until.checked_duration_since(std::time::Instant::now()) {
+        match tokio::time::timeout(left, res.chunk()).await {
+            Ok(Ok(Some(chunk))) => got.push_str(&String::from_utf8_lossy(&chunk)),
+            _ => break,
+        }
+    }
+    assert!(!got.contains("probe after removal"), "a removed person still got: {got}");
+}

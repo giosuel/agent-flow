@@ -105,7 +105,11 @@ async fn answer(state: &AppState, req: &serde_json::Value) -> anyhow::Result<ser
                     let admin = match people::admin(c)? {
                         Some(a) => {
                             let (keys, browsers) = people::counts(c, a.id)?;
-                            Some(json!({"name": a.name(), "username": a.username, "passkeys": keys, "browsers": browsers}))
+                            // What they approved stops working with them: named before asking.
+                            let cut: Vec<String> = people::tokens_to_cut(c, a.id)?.iter().map(|t| t.whose()).collect();
+                            Some(
+                                json!({"name": a.name(), "username": a.username, "passkeys": keys, "browsers": browsers, "tokens": cut}),
+                            )
                         }
                         None => None,
                     };

@@ -799,7 +799,15 @@ pub fn checks(conn: &Connection, r: &Record, p: &Pending<'_>) -> anyhow::Result<
 
 /// The owner asks for changes: their edits are kept, their note goes to the agent word for word,
 /// and the draft waits for a new version.
-pub fn ask_changes(conn: &Connection, r: &Record, title: &str, body: &str, note: &str) -> anyhow::Result<Record> {
+/// `by` is the person who did it, here and below: the author of what it writes.
+pub fn ask_changes(
+    conn: &Connection,
+    r: &Record,
+    title: &str,
+    body: &str,
+    note: &str,
+    by: &str,
+) -> anyhow::Result<Record> {
     let note = note.trim();
     if note.is_empty() {
         bail!("say what should change");
@@ -808,15 +816,15 @@ pub fn ask_changes(conn: &Connection, r: &Record, title: &str, body: &str, note:
     if p.state != "shown" {
         bail!("the draft isn't waiting for you");
     }
-    let r = save_edits(conn, r, title, body)?;
-    let r = set_pending_state(conn, &r, "draft", Some(note))?;
+    let r = save_edits(conn, r, title, body, by)?;
+    let r = set_pending_state(conn, &r, "draft", Some(note), by)?;
     let what = format!("The owner asked for changes to the draft {}: \"{note}\"", r.short_id());
-    records::event(conn, Some(r.project_id), Some(r.id), "contribution.changes", &what, "owner")?;
+    records::event(conn, Some(r.project_id), Some(r.id), "contribution.changes", &what, by)?;
     Ok(r)
 }
 
 /// The owner drops the draft: nothing is sent; the agent hears it, with the owner's reason if any.
-pub fn drop_draft(conn: &Connection, r: &Record, note: &str) -> anyhow::Result<Record> {
+pub fn drop_draft(conn: &Connection, r: &Record, note: &str, by: &str) -> anyhow::Result<Record> {
     let p = pending(r).context("there's no draft here")?;
     if !matches!(p.state, "shown" | "draft") {
         bail!("the draft isn't waiting for you");
@@ -824,27 +832,23 @@ pub fn drop_draft(conn: &Connection, r: &Record, note: &str) -> anyhow::Result<R
     let new_record = p.kind.is_new();
     let note = note.trim();
     let r = if new_record {
-        let (r, _) = records::update(
-            conn,
-            r,
-            "owner",
-            Patch { state: Some("dropped".into()), quiet: true, ..Default::default() },
-        )?;
+        let (r, _) =
+            records::update(conn, r, by, Patch { state: Some("dropped".into()), quiet: true, ..Default::default() })?;
         r
     } else {
-        set_pending_state(conn, r, "dropped", (!note.is_empty()).then_some(note))?
+        set_pending_state(conn, r, "dropped", (!note.is_empty()).then_some(note), by)?
     };
     let what = if note.is_empty() {
         format!("The owner dropped the draft {}; nothing was sent.", r.short_id())
     } else {
         format!("The owner dropped the draft {}; nothing was sent: \"{note}\"", r.short_id())
     };
-    records::event(conn, Some(r.project_id), Some(r.id), "contribution.dropped", &what, "owner")?;
+    records::event(conn, Some(r.project_id), Some(r.id), "contribution.dropped", &what, by)?;
     Ok(r)
 }
 
 /// Keeps the owner's edits of the title and text.
-fn save_edits(conn: &Connection, r: &Record, title: &str, body: &str) -> anyhow::Result<Record> {
+fn save_edits(conn: &Connection, r: &Record, title: &str, body: &str, by: &str) -> anyhow::Result<Record> {
     let p = pending(r).context("there's no draft here")?;
     check_text(body, p.kind != DraftType::Commits)?;
     if p.kind.is_new() {
@@ -854,7 +858,7 @@ fn save_edits(conn: &Connection, r: &Record, title: &str, body: &str) -> anyhow:
         let (r, _) = records::update(
             conn,
             r,
-            "owner",
+            by,
             Patch { title: Some(title.trim().into()), body: Some(body.into()), quiet: true, ..Default::default() },
         )?;
         Ok(r)
@@ -866,12 +870,18 @@ fn save_edits(conn: &Connection, r: &Record, title: &str, body: &str) -> anyhow:
         reply.insert("body".into(), body.into());
         let mut data = Map::new();
         data.insert("reply".into(), Value::Object(reply));
-        let (r, _) = records::update(conn, r, "owner", Patch { data, quiet: true, ..Default::default() })?;
+        let (r, _) = records::update(conn, r, by, Patch { data, quiet: true, ..Default::default() })?;
         Ok(r)
     }
 }
 
-fn set_pending_state(conn: &Connection, r: &Record, state: &str, note: Option<&str>) -> anyhow::Result<Record> {
+fn set_pending_state(
+    conn: &Connection,
+    r: &Record,
+    state: &str,
+    note: Option<&str>,
+    by: &str,
+) -> anyhow::Result<Record> {
     let p = pending(r).context("there's no draft here")?;
     if p.kind.is_new() {
         let mut data = Map::new();
@@ -882,7 +892,7 @@ fn set_pending_state(conn: &Connection, r: &Record, state: &str, note: Option<&s
         let (r, _) = records::update(
             conn,
             r,
-            "owner",
+            by,
             Patch { state: Some(record_state.into()), data, quiet: true, ..Default::default() },
         )?;
         Ok(r)
@@ -894,7 +904,7 @@ fn set_pending_state(conn: &Connection, r: &Record, state: &str, note: Option<&s
         }
         let mut data = Map::new();
         data.insert("reply".into(), Value::Object(reply));
-        let (r, _) = records::update(conn, r, "owner", Patch { data, quiet: true, ..Default::default() })?;
+        let (r, _) = records::update(conn, r, by, Patch { data, quiet: true, ..Default::default() })?;
         Ok(r)
     }
 }
@@ -1035,6 +1045,7 @@ fn number_of(url: &str) -> Option<i64> {
 /// The owner pressed Send: saves their text, pushes the commits (if any) to their fork, posts it as
 /// them, and tells the agent. `fingerprint` is the one the page showed; a draft that changed since
 /// is refused. Returns where it was posted.
+#[allow(clippy::too_many_arguments)]
 pub async fn send(
     db: &crate::db::Db,
     env: &Env<'_>,
@@ -1043,7 +1054,9 @@ pub async fn send(
     title: String,
     body: String,
     fingerprint_seen: String,
+    by: &str,
 ) -> anyhow::Result<String> {
+    let (by1, by2) = (by.to_owned(), by.to_owned());
     // Claim it, so a second press (or tab) can't send it twice.
     let r = db
         .call(move |c| {
@@ -1055,8 +1068,8 @@ pub async fn send(
             if p.state != "shown" {
                 bail!("the draft isn't waiting for you (it's {})", p.state);
             }
-            let r = save_edits(c, &r, &title, &body)?;
-            set_pending_state(c, &r, "sending", None)
+            let r = save_edits(c, &r, &title, &body, &by1)?;
+            set_pending_state(c, &r, "sending", None, &by1)
         })
         .await?;
     let result = push_and_post(env, poster, &r).await;
@@ -1066,7 +1079,7 @@ pub async fn send(
             let url2 = url.clone();
             db.call(move |c| {
                 let r = records::get(c, id)?;
-                finish_sent(c, &r, &url2, fork.as_deref())
+                finish_sent(c, &r, &url2, fork.as_deref(), &by2)
             })
             .await?;
             Ok(url)
@@ -1075,7 +1088,7 @@ pub async fn send(
             let msg = format!("{e:#}");
             db.call(move |c| {
                 let r = records::get(c, id)?;
-                set_pending_state(c, &r, "shown", None)?;
+                set_pending_state(c, &r, "shown", None, &by2)?;
                 records::event(
                     c,
                     Some(r.project_id),
@@ -1158,7 +1171,7 @@ async fn push_and_post(env: &Env<'_>, poster: &dyn Poster, r: &Record) -> anyhow
     Ok((url, fork))
 }
 
-fn finish_sent(conn: &Connection, r: &Record, url: &str, fork: Option<&str>) -> anyhow::Result<Record> {
+fn finish_sent(conn: &Connection, r: &Record, url: &str, fork: Option<&str>, by: &str) -> anyhow::Result<Record> {
     let p = pending(r).context("there's no draft here")?;
     let kind = p.kind;
     let now = crate::util::now_ms();
@@ -1170,7 +1183,7 @@ fn finish_sent(conn: &Connection, r: &Record, url: &str, fork: Option<&str>) -> 
         data.insert("sent_title".into(), r.title.clone().into());
         data.insert("sent_body".into(), r.body.clone().into());
         data.insert("sent_at".into(), now.into());
-        data.insert("sent_by".into(), "owner".into());
+        data.insert("sent_by".into(), by.into());
         // The watcher starts from nothing new.
         for k in ["comments", "reviews", "review_comments"] {
             data.insert(k.into(), 0.into());
@@ -1182,7 +1195,7 @@ fn finish_sent(conn: &Connection, r: &Record, url: &str, fork: Option<&str>) -> 
         let (r, _) = records::update(
             conn,
             r,
-            "owner",
+            by,
             Patch { title: Some(title), state: Some("sent".into()), data, quiet: true, ..Default::default() },
         )?;
         let what = format!(
@@ -1201,14 +1214,14 @@ fn finish_sent(conn: &Connection, r: &Record, url: &str, fork: Option<&str>) -> 
         let mut data = Map::new();
         data.insert("reply".into(), Value::Object(reply));
         data.insert("replies_sent".into(), Value::Array(sent));
-        let (r, _) = records::update(conn, r, "owner", Patch { data, quiet: true, ..Default::default() })?;
+        let (r, _) = records::update(conn, r, by, Patch { data, quiet: true, ..Default::default() })?;
         let what = match kind {
             DraftType::Comment => format!("The owner posted the comment on {}: {url}", r.title),
             _ => format!("The owner pushed the new commits to {}: {}", r.title, r.str("url")),
         };
         (r, what)
     };
-    records::event(conn, Some(r.project_id), Some(r.id), "contribution.sent", &what, "owner")?;
+    records::event(conn, Some(r.project_id), Some(r.id), "contribution.sent", &what, by)?;
     Ok(r)
 }
 

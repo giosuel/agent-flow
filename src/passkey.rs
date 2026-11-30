@@ -96,7 +96,9 @@ impl Passkeys {
     ) -> String {
         let now = now_ms();
         let mut pending = crate::util::lock(pool);
-        pending.retain(|_, c| c.expires > now);
+        // One enrolment per client (a person, or a link): starting again replaces the earlier
+        // one, so nobody fills the pool and pushes out everyone else's (the second review).
+        pending.retain(|_, c| c.expires > now && c.client != client);
         if pending.len() >= MAX_PENDING
             && let Some(k) = pending.iter().min_by_key(|(_, c)| c.expires).map(|(k, _)| k.clone())
         {
@@ -329,8 +331,14 @@ mod tests {
             let handle = crate::people::webauthn_id(c, me)?;
             assert_eq!(crate::people::webauthn_id(c, me)?, handle);
             assert_eq!(p.enrolments.lock().unwrap()[&id].user, handle);
-            p.enrolments.lock().unwrap().get_mut(&id).unwrap().expires = 0;
-            assert!(Passkeys::take(&p.enrolments, &id).is_none());
+            // Starting again replaces that client's earlier enrolment; another client's stays
+            // (the second review: one caller could push out everyone's).
+            let (other, _) = p.start_registration(c, Some(me), "giosuel", "link-abc")?;
+            let (again, _) = p.start_registration(c, Some(me), "giosuel", "person-1")?;
+            let left: Vec<String> = p.enrolments.lock().unwrap().keys().cloned().collect();
+            assert!(left.contains(&other) && left.contains(&again) && !left.contains(&id), "{left:?}");
+            p.enrolments.lock().unwrap().get_mut(&again).unwrap().expires = 0;
+            assert!(Passkeys::take(&p.enrolments, &again).is_none());
             Ok(())
         })
         .unwrap();

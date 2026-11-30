@@ -245,7 +245,7 @@ async fn cancel_page(
     Path(id): Path<i64>,
 ) -> AppResult<Response> {
     actor.require_owner()?;
-    remote::cancel(&state, id, "the owner").await?;
+    remote::cancel(&state, id, &actor.name()).await?;
     activity::write(
         &state.db,
         Entry::new(&actor, Via::Page, Action::Run, format!("cancelled job #{id}")).target(format!("job-{id}")),

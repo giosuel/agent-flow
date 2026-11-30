@@ -476,14 +476,14 @@ pub async fn execute(a: &ActionRow) -> RunResult {
     }
 }
 
-/// Stores the result and tells the project's agent.
-pub fn finish(conn: &Connection, a: &ActionRow, r: &RunResult) -> anyhow::Result<()> {
+/// Stores the result and tells the project's agent. `by` is the person who pressed it.
+pub fn finish(conn: &Connection, a: &ActionRow, r: &RunResult, by: &str) -> anyhow::Result<()> {
     // One unit: a pushed tag whose release stayed "waiting" with its milestone open (an error
     // after the first statement) would offer Push tag again.
-    crate::db::atomic(conn, |conn| finish_in(conn, a, r))
+    crate::db::atomic(conn, |conn| finish_in(conn, a, r, by))
 }
 
-fn finish_in(conn: &Connection, a: &ActionRow, r: &RunResult) -> anyhow::Result<()> {
+fn finish_in(conn: &Connection, a: &ActionRow, r: &RunResult, by: &str) -> anyhow::Result<()> {
     conn.execute(
         "UPDATE actions SET state = ?1, finished_at = ?2, exit_code = ?3, output = ?4 WHERE id = ?5",
         params![if r.ok { "done" } else { "failed" }, now_ms(), r.exit_code, r.output, a.id],
@@ -502,10 +502,10 @@ fn finish_in(conn: &Connection, a: &ActionRow, r: &RunResult) -> anyhow::Result<
             ),
         )
     };
-    records::event(conn, Some(record.project_id), Some(record.id), kind, &what, "owner")?;
+    records::event(conn, Some(record.project_id), Some(record.id), kind, &what, by)?;
     // Still waiting: the poller may have seen the tag on GitHub and marked it first.
     if r.ok && record.kind == Kind::Release && a.kind == ButtonKind::Tag && record.state == "waiting" {
-        mark_tagged(conn, &record, "owner")?;
+        mark_tagged(conn, &record, by)?;
     }
     Ok(())
 }
@@ -589,19 +589,19 @@ mod tests {
             };
             let id = add(c, &rel, &b, "v")?;
             let row = get(c, id)?.unwrap();
-            finish(c, &row, &RunResult { ok: true, exit_code: Some(0), output: String::new() })?;
+            finish(c, &row, &RunResult { ok: true, exit_code: Some(0), output: String::new() }, "giosuel")?;
             let m = crate::projects::get_milestone(c, m.id)?;
             assert_eq!((m.state.as_str(), m.tag.as_str()), ("closed", "v0.0.5-m4"));
             assert_eq!(records::get(c, rel.id)?.state, "tagged");
             // The poller saw the tag first and marked the release: a press that finishes after
             // it records its result and leaves the release alone.
             let revs = records::revisions(c, rel.id)?.len();
-            finish(c, &row, &RunResult { ok: true, exit_code: Some(0), output: String::new() })?;
+            finish(c, &row, &RunResult { ok: true, exit_code: Some(0), output: String::new() }, "giosuel")?;
             assert_eq!(records::revisions(c, rel.id)?.len(), revs);
             // And all of `finish` is one unit: inside a write that fails, nothing of it stays.
             c.execute("UPDATE actions SET state = 'running' WHERE id = ?1", [id])?;
             let undone: anyhow::Result<()> = crate::db::atomic(c, |c| {
-                finish(c, &row, &RunResult { ok: false, exit_code: Some(1), output: String::new() })?;
+                finish(c, &row, &RunResult { ok: false, exit_code: Some(1), output: String::new() }, "giosuel")?;
                 anyhow::bail!("the connection went away")
             });
             assert!(undone.is_err());
@@ -875,7 +875,7 @@ mod tests {
         assert!(result.ok);
         assert!(result.output.contains("merged") && result.output.contains("warn"));
         assert!(result.output.contains(&*dir.path().display().to_string()), "runs in its folder");
-        db.call(move |c| finish(c, &claimed, &result)).await.unwrap();
+        db.call(move |c| finish(c, &claimed, &result, "giosuel")).await.unwrap();
         let done = db.call(move |c| get(c, id)).await.unwrap().unwrap();
         assert_eq!((done.state.as_str(), done.exit_code), ("done", Some(0)));
     }

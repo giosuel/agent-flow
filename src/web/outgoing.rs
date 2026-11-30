@@ -159,7 +159,8 @@ async fn send(
     let r = find(&state, slug, id).await?;
     let (data_dir, git_host) = env(&state);
     let e = Env { data_dir: &data_dir, git_host: &git_host };
-    match outgoing::send(&state.db, &e, state.poster.as_ref(), r.id, f.title, f.body, f.fp).await {
+    let who = actor.name();
+    match outgoing::send(&state.db, &e, state.poster.as_ref(), r.id, f.title, f.body, f.fp, &who).await {
         Ok(url) => {
             activity::write(&state.db, log(&actor, &ip, &r, format!("sent {}: {url}", r.short_id()))).await;
             Ok(back(&r, "sent"))
@@ -185,7 +186,7 @@ async fn changes(
     if f.note.trim().is_empty() {
         return Ok(back(&r, "nonote"));
     }
-    let (rid, fp) = (r.id, f.fp.clone());
+    let (rid, fp, who) = (r.id, f.fp.clone(), actor.name());
     let done = state
         .db
         // One write: the state check, the owner's edits and the new state. As separate
@@ -195,7 +196,7 @@ async fn changes(
             if outgoing::fingerprint(&r) != fp {
                 anyhow::bail!("changed");
             }
-            outgoing::ask_changes(c, &r, &f.title, &f.body, &f.note)
+            outgoing::ask_changes(c, &r, &f.title, &f.body, &f.note, &who)
         })
         .await;
     match done {
@@ -221,9 +222,9 @@ async fn drop_it(
 ) -> AppResult<Response> {
     actor.require_owner()?;
     let r = find(&state, slug, id).await?;
-    let rid = r.id;
+    let (rid, who) = (r.id, actor.name());
     // One write, as in `changes`.
-    let done = state.db.write(move |c| outgoing::drop_draft(c, &records::get(c, rid)?, &f.note)).await;
+    let done = state.db.write(move |c| outgoing::drop_draft(c, &records::get(c, rid)?, &f.note, &who)).await;
     match done {
         Ok(_) => {
             activity::write(&state.db, log(&actor, &ip, &r, format!("dropped the draft {}", r.short_id()))).await;

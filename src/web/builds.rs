@@ -582,15 +582,22 @@ async fn archive(
 // ---------------------------------------------------------------------------------------------
 // Feedback
 
-/// One piece of the owner's feedback, linked to its build.
-fn add_feedback(tx: &Connection, build: &Record, title: &str, state: &str, words: &str) -> anyhow::Result<Record> {
+/// One piece of feedback, linked to its build. `by` is the person who gave it.
+fn add_feedback(
+    tx: &Connection,
+    build: &Record,
+    title: &str,
+    state: &str,
+    words: &str,
+    by: &str,
+) -> anyhow::Result<Record> {
     let mut data = Map::new();
     data.insert("owner_words".into(), words.into());
     data.insert("build".into(), build.ref_id.clone().into());
     let fb = records::create(
         tx,
         build.project_id,
-        "owner",
+        by,
         NewRecord {
             kind: Some(Kind::Feedback),
             title: title.into(),
@@ -599,7 +606,7 @@ fn add_feedback(tx: &Connection, build: &Record, title: &str, state: &str, words
             ..Default::default()
         },
     )?;
-    records::link(tx, &fb, build, "feedback_on", "owner")?;
+    records::link(tx, &fb, build, "feedback_on", by)?;
     Ok(fb)
 }
 
@@ -615,7 +622,7 @@ async fn feedback(
     actor.require_owner()?;
     let get = |k: &str| form.iter().find(|(a, _)| a == k).map(|(_, v)| v.clone()).unwrap_or_default();
     let note = get("note");
-    let (s, i) = (slug.clone(), id.clone());
+    let (s, i, who) = (slug.clone(), id.clone(), actor.name());
     let form2 = form.clone();
     let result = state
         .db
@@ -656,10 +663,10 @@ async fn feedback(
                     _ => continue,
                 };
                 let title = f.get("title").and_then(Value::as_str).unwrap_or("Feature");
-                made.push(add_feedback(&tx, &build, title, state, &val(format!("n{n}")))?);
+                made.push(add_feedback(&tx, &build, title, state, &val(format!("n{n}")), &who)?);
             }
             if !note.trim().is_empty() {
-                made.push(add_feedback(&tx, &build, "General note", "note", note.trim())?);
+                made.push(add_feedback(&tx, &build, "General note", "note", note.trim(), &who)?);
             }
             if made.is_empty() {
                 anyhow::bail!("mark at least one feature, or write a note");
@@ -669,7 +676,7 @@ async fn feedback(
             records::update(
                 &tx,
                 &build,
-                "owner",
+                &who,
                 records::Patch { state: Some("tried".into()), data, quiet: true, ..Default::default() },
             )?;
             records::event(
@@ -686,7 +693,7 @@ async fn feedback(
                     counts.2,
                     if note.trim().is_empty() { String::new() } else { format!(". \"{}\"", note.trim()) }
                 ),
-                "owner",
+                &who,
             )?;
             tx.commit()?;
             Ok(build)

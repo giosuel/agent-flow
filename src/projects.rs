@@ -202,8 +202,9 @@ pub fn create(conn: &Connection, slug: &str, name: &str, actor: &str) -> anyhow:
         bail!("another project publishes builds as {slug:?}; pick another slug");
     }
     // An agent signs with its project's slug: one named like a person would be taken for them.
-    if crate::people::by_username(conn, slug)?.is_some() {
-        bail!("someone on this AgentFlow is called {slug:?}; pick another slug");
+    // That holds for a name someone had before, too: it's still on what they did.
+    if crate::people::name_owner(conn, slug)?.is_some() {
+        bail!("someone on this AgentFlow is or was called {slug:?}; pick another slug");
     }
     let now = now_ms();
     conn.execute(

@@ -75,7 +75,8 @@ pub const CATEGORIES: &[(&str, &str)] = &[
     ("api", "API"),
     ("builds", "Builds & jobs"),
     ("conversations", "Conversations"),
-    ("you", "You"),
+    // Every person's page actions, not only the viewer's: the key stays "you" for saved filters.
+    ("you", "People"),
     ("system", "System"),
 ];
 

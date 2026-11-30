@@ -460,6 +460,22 @@ pub fn server_setup(socket: Option<&Path>) -> anyhow::Result<()> {
         );
         println!("Setting it up again makes the admin anew: when the link is used, {name}'s passkeys,");
         println!("unused links and devices' notifications are removed and their browsers signed out.");
+        // The tokens the admin approved go too (the second review): whoever lost the passkeys'
+        // browser could have approved them.
+        let cut: Vec<String> = admin
+            .get("tokens")
+            .and_then(|t| t.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|t| t.as_str())
+            .map(printable)
+            .collect();
+        if !cut.is_empty() {
+            println!("What {name} approved stops working too, and has to be connected again:");
+            for t in &cut {
+                println!("  {t}");
+            }
+        }
         println!("Projects, records and the {others} other {} stay.", if others == 1 { "person" } else { "people" });
         let prompt =
             if admin["username"].is_string() { "Type the admin's username to go on" } else { "Type yes to go on" };

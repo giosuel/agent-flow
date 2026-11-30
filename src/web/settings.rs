@@ -84,8 +84,12 @@ struct TokenView {
     from: String,
     /// "…a1b2", the token's end.
     hint: String,
+    /// The end, or "#12" (its id, as `flow token list` shows it) for a token without one.
+    mark: String,
     /// Rotate is offered only where it works (see `tokens::rotates_here`).
     rotate: bool,
+    /// Who approved it ("" when that wasn't kept).
+    by: String,
 }
 
 struct SessionView {
@@ -160,6 +164,8 @@ struct PersonView {
     since: String,
     /// "3 passkeys".
     passkeys: String,
+    /// What removing them cuts off, for the confirmation: the tokens they approved ("" for none).
+    cuts: String,
 }
 
 struct SectionLink {
@@ -390,10 +396,14 @@ async fn link_withdraw(
     let link = state
         .db
         .call(move |c| {
+            // Not the links made on the server (`flow server setup` again, `add-device`): those are
+            // for when a browser of yours is in someone else's hands, who must not be able to
+            // void each one before it's used (the second review).
             let link: Option<(String, Option<i64>)> = c
                 .query_row(
                     "UPDATE login_links SET used_at = ?1 WHERE rowid = ?2 AND used_at IS NULL
-                       AND (made_by = ?3 OR person_id = ?3 OR (?4 AND purpose = 'invite'))
+                       AND purpose != 'setup'
+                       AND (made_by = ?3 OR (person_id = ?3 AND made_by IS NOT NULL) OR (?4 AND purpose = 'invite'))
                      RETURNING purpose, person_id",
                     params![now_ms(), id, me, admin],
                     |r| Ok((r.get(0)?, r.get(1)?)),
@@ -483,6 +493,9 @@ async fn render_page(
             added: ago(t.created_at, now),
             from: t.last_used_from.clone().unwrap_or_default(),
             hint: if t.hint.is_empty() { String::new() } else { format!("…{}", t.hint) },
+            // Tokens from before their ends were kept: the id tells two of one project apart.
+            mark: if t.hint.is_empty() { format!("#{}", t.id) } else { format!("…{}", t.hint) },
+            by: t.approved_by.clone().unwrap_or_default(),
             kind: t.kind,
         })
         .partition(|t| t.kind == "device");
@@ -504,7 +517,8 @@ async fn render_page(
             let mut rows = Vec::new();
             for p in everyone {
                 let (keys, _) = crate::people::counts(c, p.id)?;
-                rows.push((p, keys));
+                let cut = crate::people::cut_line(&crate::people::tokens_to_cut(c, p.id)?);
+                rows.push((p, keys, cut));
             }
             let mut st = c.prepare(
                 "SELECT rowid, created_at, expires_at FROM login_links
@@ -519,7 +533,8 @@ async fn render_page(
     let tz = crate::tz::Tz::default();
     let people: Vec<PersonView> = people_rows
         .into_iter()
-        .map(|(p, keys)| PersonView {
+        .map(|(p, keys, cuts)| PersonView {
+            cuts,
             id: p.id,
             name: p.name(),
             email: p.email.clone(),
@@ -964,10 +979,11 @@ async fn token_rotate(
 ) -> AppResult<Redirect> {
     actor.require_owner()?;
     let dir = state.config.token_dir();
+    let by = actor.person();
     // Refused for tokens that live on other machines: say why instead of a server error.
     let (new_id, path) = state
         .db
-        .call(move |c| tokens::rotate(c, id, &dir))
+        .call(move |c| tokens::rotate(c, id, &dir, by))
         .await
         .map_err(|e| AppError::BadRequest(format!("{e:#}")))?;
     log(&state, &actor, &ip, Action::Write, format!("token {id} rotated to {new_id}, written to {}", path.display()))

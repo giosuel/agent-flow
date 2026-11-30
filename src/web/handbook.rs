@@ -304,6 +304,8 @@ async fn save(
     let f = form.f.clone();
     let data = state.config.data_dir();
     let mine = form.text.replace("\r\n", "\n");
+    // The revision is theirs (it said "owner" for everyone).
+    let who = actor.name();
     let res = state
         .db
         // One write: the file is merged against the version that the save then replaces.
@@ -323,7 +325,7 @@ async fn save(
                 w if w.is_empty() => "the whole file".to_owned(),
                 w => w,
             };
-            match handbook::save(c, &form.f, &cur.version(), &text, "owner", &what) {
+            match handbook::save(c, &form.f, &cur.version(), &text, &who, &what) {
                 Ok(rev) => Ok(Saved::Done(rev, what, taken.join(", "))),
                 Err(handbook::SaveError::Unchanged) => Ok(Saved::Same),
                 Err(e) => Err(anyhow::Error::from(e)),

@@ -214,7 +214,7 @@ async fn set_state(
     axum::Form(f): axum::Form<StateForm>,
 ) -> crate::web::AppResult<Response> {
     actor.require_owner()?;
-    let (s, i, st) = (slug.clone(), id.clone(), f.state.clone());
+    let (s, i, st, who) = (slug.clone(), id.clone(), f.state.clone(), actor.name());
     let done = state
         .db
         .call(move |c| {
@@ -228,7 +228,7 @@ async fn set_state(
             records::update(
                 c,
                 &r,
-                "owner",
+                &who,
                 records::Patch { data, note: format!("the owner set it {st}"), ..Default::default() },
             )?;
             Ok(r)

@@ -184,24 +184,30 @@ pub struct DecisionsView {
     pub none: bool,
 }
 
-/// "you, in chat" from a decision's `source` ("owner, in chat", "owner, answering Q-25 in
-/// AgentFlow", "owner"); another source as it was written.
-fn source_line(source: &str) -> String {
+/// "you, in chat" from a decision's `source` ("owner, in chat", "mira, answering Q-25 in
+/// AgentFlow", "owner"), for the person looking: "you" only for what they said themselves, the
+/// person's name for the others ("owner", from before there were people, is the admin). Another
+/// source as it was written.
+fn source_line(source: &str, people: &crate::people::Names) -> String {
     let s = source.trim();
     let lower = s.to_lowercase();
-    if s.is_empty() || lower == "owner" {
-        return "you".into();
-    }
-    if lower.starts_with("owner") {
-        if lower.contains("chat") {
-            return "you, in chat".into();
+    let (name, rest) = if s.is_empty() || lower.starts_with("owner") {
+        ("owner", lower.as_str())
+    } else {
+        match s.split_once(',') {
+            Some((first, _)) if people.is_person(first.trim()) => (first.trim(), lower.as_str()),
+            _ if people.is_person(s) => (s, ""),
+            _ => return s.to_owned(),
         }
-        if lower.contains("agentflow") {
-            return "you, in AgentFlow".into();
-        }
-        return "you".into();
+    };
+    let who = people.who(name);
+    if rest.contains("chat") {
+        format!("{who}, in chat")
+    } else if rest.contains("agentflow") {
+        format!("{who}, in AgentFlow")
+    } else {
+        who
     }
-    s.to_owned()
 }
 
 /// When the owner said it: `said_at`, or when it was recorded.
@@ -238,7 +244,9 @@ pub fn view(
     f: &Filter,
     now: i64,
     tz: &Tz,
+    me: Option<i64>,
 ) -> anyhow::Result<DecisionsView> {
+    let people = crate::people::Names::load(c, me)?;
     let ms: Vec<_> =
         crate::projects::milestones(c, project_id)?.into_iter().filter(|m| m.parent_id.is_none()).collect();
     let all = records::query(
@@ -428,7 +436,7 @@ pub fn view(
             quote_html: if words_q.trim().is_empty() { String::new() } else { marked(words_q.trim(), &words) },
             scope: r.milestone.clone().unwrap_or_else(|| "project-wide".into()),
             project_wide: r.milestone.is_none(),
-            source: source_line(r.str("source")),
+            source: source_line(r.str("source"), &people),
             answers: answer,
             replaces: olds.iter().map(|o| (o.short_id(), o.url())).collect(),
             not_in_force: match r.state.as_str() {
@@ -526,12 +534,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_source_reads_as_you() {
-        assert_eq!(source_line("owner, in chat"), "you, in chat");
-        assert_eq!(source_line("owner, answering vinculum/Q-25 in AgentFlow"), "you, in AgentFlow");
-        assert_eq!(source_line("owner"), "you");
-        assert_eq!(source_line(""), "you");
-        assert_eq!(source_line("the consultant"), "the consultant");
+    fn the_source_reads_as_you_only_for_who_said_it() {
+        use crate::people::{Names, create, set_profile};
+        use webauthn_rs::prelude::Uuid;
+        let db = crate::db::Db::open_memory();
+        db.call_blocking(|c| {
+            let admin = create(c, true, None, Uuid::new_v4())?;
+            set_profile(c, admin, "giosuel", "me@giosuel.ch", "owl")?;
+            let mira = create(c, false, Some(admin), Uuid::new_v4())?;
+            set_profile(c, mira, "mira", "m@x.org", "fox")?;
+            // The admin looks: "owner", from before there were people, is them.
+            let n = Names::load(c, Some(admin))?;
+            assert_eq!(source_line("owner, in chat", &n), "you, in chat");
+            assert_eq!(source_line("owner, answering vinculum/Q-25 in AgentFlow", &n), "you, in AgentFlow");
+            assert_eq!(source_line("owner", &n), "you");
+            assert_eq!(source_line("", &n), "you");
+            assert_eq!(source_line("the consultant", &n), "the consultant");
+            assert_eq!(source_line("mira, answering Q-5 in AgentFlow", &n), "mira, in AgentFlow");
+            // Someone else looks: the admin's words aren't theirs, their own are.
+            let n = Names::load(c, Some(mira))?;
+            assert_eq!(source_line("owner, in chat", &n), "giosuel, in chat");
+            assert_eq!(source_line("mira, answering Q-5 in AgentFlow", &n), "you, in AgentFlow");
+            Ok(())
+        })
+        .unwrap();
     }
 
     #[test]
