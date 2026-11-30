@@ -1203,7 +1203,7 @@ pub fn contribute(config_path: &Path, a: ContributeArgs) -> anyhow::Result<()> {
             if count == "0" || count.is_empty() {
                 bail!("HEAD has no commits on top of {branch}");
             }
-            let tmp = tempfile::NamedTempFile::new_in(std::env::temp_dir())?;
+            let tmp = crate::snapshot::cache_tempfile()?;
             let ok = std::process::Command::new("git")
                 .arg("-C")
                 .arg(dir)

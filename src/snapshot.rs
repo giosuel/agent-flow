@@ -101,12 +101,20 @@ fn manifest_with(top: &Path, cp: &Path) -> anyhow::Result<Manifest> {
     Ok(Manifest { commit, files, links })
 }
 
+/// A temporary file next to the user's cache, not in /tmp: results and packs can be gigabytes,
+/// and /tmp is often a small RAM disk that every session shares (08-6).
+pub(crate) fn cache_tempfile() -> std::io::Result<tempfile::NamedTempFile> {
+    let dir = crate::util::expand_home("~/.cache/agentflow");
+    let _ = std::fs::create_dir_all(&dir);
+    tempfile::NamedTempFile::new_in(&dir).or_else(|_| tempfile::NamedTempFile::new())
+}
+
 /// New commits and tags since `base` (all of them if the builder has none), or None.
 fn bundle(top: &Path, base: &str, commit: &str) -> anyhow::Result<Option<Vec<u8>>> {
     if commit.is_empty() || base == commit {
         return Ok(None);
     }
-    let tmp = tempfile::NamedTempFile::new()?;
+    let tmp = cache_tempfile()?;
     let path = tmp.path().display().to_string();
     let known = !base.is_empty() && git(top, &["cat-file", "-e", &format!("{base}^{{commit}}")])?.status.success();
     let mut args = vec!["bundle", "create", "-q", path.as_str(), "HEAD", "--tags"];
@@ -170,8 +178,7 @@ pub fn upload(client: &Client, top: &Path, base: &str) -> anyhow::Result<Uploade
     }
     if !files.is_empty() || !extra.is_empty() {
         // Files first, then the small ones, in one pack.
-        let tmp = tempfile::NamedTempFile::new_in(crate::util::expand_home("~/.cache/agentflow"))
-            .or_else(|_| tempfile::NamedTempFile::new())?;
+        let tmp = cache_tempfile()?;
         {
             let enc = zstd::stream::write::Encoder::new(std::fs::File::create(tmp.path())?, 3)?.auto_finish();
             let mut tar = tar::Builder::new(enc);
@@ -216,7 +223,7 @@ pub fn fetch_results(
         if !results.contains(&name) {
             continue;
         }
-        let tmp = tempfile::NamedTempFile::new()?;
+        let tmp = cache_tempfile()?;
         client.download(&format!("/api/remote/jobs/{id}/results/{name}"), tmp.path())?;
         let parent = top.join(Path::new(f).parent().unwrap_or(Path::new("")));
         std::fs::create_dir_all(&parent)?;
@@ -258,6 +265,12 @@ pub fn fetch_results(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 08-6: packs, bundles and results are written next to the user's cache, not to /tmp.
+    #[test]
+    fn big_files_stay_out_of_tmp() {
+        assert!(cache_tempfile().unwrap().path().starts_with(crate::util::expand_home("~/.cache/agentflow")));
+    }
 
     /// T-184: a link git tracks belongs to the snapshot.
     #[test]
