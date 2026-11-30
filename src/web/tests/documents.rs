@@ -212,6 +212,59 @@ async fn the_project_document_is_the_agents_and_the_owners() {
     assert!(rev.contains(r#""rev":5"#) && rev.contains("How to work on it"), "{rev}");
 }
 
+/// A save the editor gives back (too big, both changed a section, or it failed) holds the owner's
+/// text, which nothing else has: the form says so, and closing or leaving asks before it's dropped
+/// (06-7). The handbook gives it back too, instead of going to the file without it (NEW-1).
+#[tokio::test]
+async fn refused_saves_come_back_in_the_editor_marked_unsaved() {
+    let s = TestServer::start().await;
+    s.token(TokenKind::Project, Some("vinculum")).await;
+    let cookie = s.owner_cookie().await;
+    let post = |path: &'static str, form: Vec<(&'static str, String)>| {
+        let (s, cookie) = (&s, cookie.clone());
+        async move {
+            s.http.post(s.url(path)).header(COOKIE, &cookie).header(ORIGIN, &s.base).form(&form).send().await.unwrap()
+        }
+    };
+    let doc =
+        |base: i64, text: &str| post("/p/vinculum/doc", vec![("base_rev", base.to_string()), ("text", text.into())]);
+    let res = doc(0, "## Roadmap\n\n- M1\n").await;
+    assert_eq!(res.headers()[LOCATION], "/p/vinculum/doc?done=saved");
+    // Too big: nothing saved, the text in the editor, and the form unsaved.
+    let big = format!("## Roadmap\n\n{}\n", "x".repeat(crate::projectdoc::MAX_BYTES));
+    let res = doc(1, &big).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let page = res.text().await.unwrap();
+    assert!(page.contains("bigger than 16 KB") && page.contains(&big[..200]), "the editor with the text");
+    assert!(page.contains("data-md-editor") && page.contains(" data-unsaved>"), "marked unsaved");
+    // Both changed the Roadmap: the editor with both, unsaved.
+    assert_eq!(doc(1, "## Roadmap\n\n- M1\n- M2\n").await.headers()[LOCATION], "/p/vinculum/doc?done=saved");
+    let page = doc(1, "## Roadmap\n\n- M1\n- M3\n").await.text().await.unwrap();
+    assert!(page.contains("Use its version") && page.contains("- M3") && page.contains(" data-unsaved>"), "{page}");
+    // An editor opened to edit isn't.
+    let page = s.http.get(s.url("/p/vinculum/doc?edit=1")).header(COOKIE, &cookie).send().await.unwrap();
+    let page = page.text().await.unwrap();
+    assert!(page.contains("data-md-editor") && !page.contains("data-unsaved"), "{page}");
+
+    // The handbook: too big for a file, given back the same way.
+    let hb = |base: i64, text: String| {
+        post("/handbook", vec![("f", "MACHINE.md".into()), ("base_rev", base.to_string()), ("text", text)])
+    };
+    let big = format!("# MACHINE\n\n{}\n", "y".repeat(crate::handbook::MAX_FILE));
+    let res = hb(1, big.clone()).await;
+    assert_eq!(res.status(), StatusCode::OK, "no redirect to the file without the text");
+    let page = res.text().await.unwrap();
+    assert!(page.contains("bigger than 512 KB") && page.contains(&big[..200]), "the editor with the text");
+    assert!(page.contains(" data-unsaved>") && page.contains(r#"name="base_rev" value="1""#), "unsaved, over rev 1");
+    let file = s.db.call(|c| crate::handbook::read(c, "MACHINE.md")).await.unwrap();
+    assert_eq!(file.rev, 1, "nothing saved");
+    // Both changed Ports: unsaved too.
+    let res = hb(1, "# MACHINE\n\nThe server.\n\n## Ports\n\nUse 127.0.0.1.\n".into()).await;
+    assert_eq!(res.headers()[LOCATION], "/handbook?f=MACHINE.md&saved=2");
+    let page = hb(1, "# MACHINE\n\nThe server.\n\n## Ports\n\nUse wg0.\n".into()).await.text().await.unwrap();
+    assert!(page.contains("Use its version") && page.contains(" data-unsaved>"), "{page}");
+}
+
 /// "Saved, with the newer version of …" names sections from the address: only the document's own
 /// titles are shown, never other text a link puts there (03-3).
 #[tokio::test]

@@ -37,6 +37,9 @@ pub struct MdEditor {
     pub label: String,
     /// The footer's line on the right, e.g. who hears of the edit.
     pub note: String,
+    /// The text is the owner's and saved nowhere: a save given back (too big, or saved meanwhile).
+    /// Closing or leaving asks before it's dropped, though the page came with it (06-7).
+    pub unsaved: bool,
 }
 
 impl MdEditor {

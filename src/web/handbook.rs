@@ -197,13 +197,15 @@ fn local_links(html: &str) -> String {
     out
 }
 
-/// The handbook file's editor (`base_rev`: the revision the text goes over).
+/// The handbook file's editor (`base_rev`: the revision the text goes over; `unsaved`: the text
+/// came back from a save that didn't happen).
 fn file_editor(
     name: &str,
     text: String,
     base_rev: i64,
     conflicts: Vec<super::editor::Conflict>,
     other: String,
+    unsaved: bool,
 ) -> MdEditor {
     MdEditor {
         action: "/handbook".into(),
@@ -219,6 +221,7 @@ fn file_editor(
         cancel_dlg: false,
         label: format!("{name}, in Markdown"),
         note: "Agents read it right away; every machine's copy follows at its next session start".into(),
+        unsaved,
     }
 }
 
@@ -274,7 +277,7 @@ async fn page(
         })
         .await?;
     let editor = match (&file, q.edit) {
-        (Some(f), Some(1)) => Some(file_editor(&f.name, f.text.clone(), f.rev, Vec::new(), String::new())),
+        (Some(f), Some(1)) => Some(file_editor(&f.name, f.text.clone(), f.rev, Vec::new(), String::new(), false)),
         _ => None,
     };
     let now = crate::util::now_ms();
@@ -333,6 +336,9 @@ enum Saved {
     Done(i64, String, String),
     Same,
     Conflicts(handbook::File, crate::projectdoc::Merged),
+    /// Not saved (too big, or the save failed): the file as it is, the text that was to be saved,
+    /// and why.
+    Refused(handbook::File, String, String),
 }
 
 /// Saves the whole file. Over a newer revision (the consultant's), it merges by section like the
@@ -368,6 +374,13 @@ async fn save(
                 }
                 (m.text, m.taken)
             };
+            if text.len() > handbook::MAX_FILE {
+                let why = format!(
+                    "That would make it bigger than {} KB, the most a handbook file can be. Nothing was saved; shorten it, or move parts into another file.",
+                    handbook::MAX_FILE / 1024
+                );
+                return Ok(Saved::Refused(cur, text, why));
+            }
             let what = match crate::projectdoc::changed_sections(&cur.text, &text) {
                 w if w.is_empty() => "the whole file".to_owned(),
                 w => w,
@@ -375,7 +388,10 @@ async fn save(
             match handbook::save(c, &form.f, &cur.version(), &text, &who, &what) {
                 Ok(rev) => Ok(Saved::Done(rev, what, taken.join(", "))),
                 Err(handbook::SaveError::Unchanged) => Ok(Saved::Same),
-                Err(e) => Err(anyhow::Error::from(e)),
+                Err(e) => {
+                    tracing::warn!("saving {}: {e:#}", form.f);
+                    Ok(Saved::Refused(cur, text, "That didn't work; nothing was saved. See the log.".to_owned()))
+                }
             }
         })
         .await;
@@ -393,37 +409,48 @@ async fn save(
             Ok(Redirect::to(&format!("/handbook?f={}&saved={rev}{taken}", enc(&f))).into_response())
         }
         Ok(Saved::Same) => Ok(Redirect::to(&format!("/handbook?f={}&error=same", enc(&f))).into_response()),
-        Ok(Saved::Conflicts(cur, m)) => {
-            let names = state.db.call(|c| handbook::pages(c)).await.unwrap_or_default();
-            let now = crate::util::now_ms();
-            render(HandbookPage {
-                nav: nav(&state, &actor, "/handbook").await.back_to("/handbook", "Handbook"),
-                files: names
-                    .into_iter()
-                    .map(|n| FileRow { selected: n == cur.name, name: n, blurb: String::new() })
-                    .collect(),
-                picked: true,
-                line: format!("rev {} · edited {} by {}", cur.rev, crate::util::ago(cur.updated_at, now), cur.author),
-                sections: Vec::new(),
-                rev: cur.rev,
-                editor: Some(file_editor(
-                    &cur.name,
-                    m.text,
-                    cur.rev,
-                    MdEditor::conflicts_of(m.conflicts),
-                    cur.author.clone(),
-                )),
-                file: Some(cur.name),
-                history: Vec::new(),
-                old: None,
-                notice: None,
-            })
-        }
+        Ok(Saved::Conflicts(cur, m)) => editor_again(&state, &actor, cur, m.text, m.conflicts, None).await,
+        // The page was posted, so a redirect would lose the text (NEW-1): the editor again, with it.
+        Ok(Saved::Refused(cur, text, why)) => editor_again(&state, &actor, cur, text, Vec::new(), Some(why)).await,
         Err(e) => {
             tracing::warn!("saving {f}: {e:#}");
             Ok(Redirect::to(&format!("/handbook?f={}&error=failed", enc(&f))).into_response())
         }
     }
+}
+
+/// The editor again after a save that didn't happen (both changed a section, too big, an error),
+/// with the owner's text in it, marked unsaved so leaving asks before it's dropped (06-7).
+async fn editor_again(
+    state: &AppState,
+    actor: &Actor,
+    cur: handbook::File,
+    text: String,
+    conflicts: Vec<crate::projectdoc::Conflict>,
+    why: Option<String>,
+) -> AppResult<Response> {
+    let names = state.db.call(|c| handbook::pages(c)).await.unwrap_or_default();
+    let now = crate::util::now_ms();
+    render(HandbookPage {
+        nav: nav(state, actor, "/handbook").await.back_to("/handbook", "Handbook"),
+        files: names.into_iter().map(|n| FileRow { selected: n == cur.name, name: n, blurb: String::new() }).collect(),
+        picked: true,
+        line: format!("rev {} · edited {} by {}", cur.rev, crate::util::ago(cur.updated_at, now), cur.author),
+        sections: Vec::new(),
+        rev: cur.rev,
+        editor: Some(file_editor(
+            &cur.name,
+            text,
+            cur.rev,
+            MdEditor::conflicts_of(conflicts),
+            cur.author.clone(),
+            true,
+        )),
+        file: Some(cur.name),
+        history: Vec::new(),
+        old: None,
+        notice: why.map(|w| (false, w)),
+    })
 }
 
 #[derive(Deserialize)]
