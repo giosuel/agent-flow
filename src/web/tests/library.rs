@@ -1,0 +1,308 @@
+//! The UI library: tokens, components and the catalogue.
+
+use super::*;
+
+/// The UI library (M15): pages load its stylesheet first and carry the icon sprite scripts draw
+/// from, and the button and icon-button kinds it replaced are gone from templates and scripts.
+/// The tokens are the only place for a colour or a size (M15.5, T-120; the owner, 2026-11-23,
+/// D-245: "make sure that we reuse all these elements instead of writing new ones from scratch").
+/// Outside ui.css's token block there's no hex colour and no font size in px, and an icon's size
+/// is one of the four icon tokens. A new one-off value fails here; it goes into the tokens, or
+/// uses one that's there.
+#[test]
+fn colours_and_sizes_come_from_the_tokens() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("static");
+    let strip = |css: &str| {
+        let mut out = String::new();
+        let mut rest = css;
+        while let Some(i) = rest.find("/*") {
+            out.push_str(&rest[..i]);
+            rest = rest[i..].find("*/").map_or("", |j| &rest[i + j + 2..]);
+        }
+        out + rest
+    };
+    let ui = std::fs::read_to_string(root.join("ui.css")).unwrap();
+    let tokens_end =
+        ui.find(":root").and_then(|i| ui[i..].find('}').map(|j| i + j)).expect("ui.css starts with its tokens");
+    for (name, css) in [
+        ("ui.css", strip(&ui[tokens_end..])),
+        ("app.css", strip(&std::fs::read_to_string(root.join("app.css")).unwrap())),
+    ] {
+        for (n, line) in css.lines().enumerate() {
+            let hex = line.match_indices('#').any(|(i, _)| {
+                let h: String = line[i + 1..].chars().take_while(|c| c.is_ascii_hexdigit()).collect();
+                matches!(h.len(), 3 | 4 | 6 | 8)
+                    && !line[i + 1 + h.len()..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '-')
+            });
+            assert!(!hex, "{name}, line {} (comments stripped): a hex colour outside the tokens: {line}", n + 1);
+            let px_font = line.split("font-size:").skip(1).any(|v| {
+                let v = v.trim_start();
+                v.starts_with(|c: char| c.is_ascii_digit())
+                    && v.split([';', '}']).next().unwrap_or("").trim().ends_with("px")
+            });
+            assert!(!px_font, "{name}, line {}: a font size in px outside the tokens: {line}", n + 1);
+            // An icon's size: a rule whose selector names .i sets width and height with the tokens.
+            if let Some((sel, decls)) = line.split_once('{') {
+                let icon = sel
+                    .split(|c: char| c == ',' || c == '>' || c.is_whitespace())
+                    .any(|t| t == ".i" || t.starts_with(".i:") || t.starts_with(".i."));
+                for d in decls.split([';', '}']) {
+                    let Some((k, v)) = d.split_once(':') else { continue };
+                    let (k, v) = (k.trim(), v.trim());
+                    let px = v.starts_with(|c: char| c.is_ascii_digit()) && v.ends_with("px");
+                    assert!(
+                        !(icon && (k == "width" || k == "height") && px),
+                        "{name}, line {}: an icon size outside --ic-2xs/--ic-xs/--ic-sm/--ic/--ic-lg: {line}",
+                        n + 1
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn the_ui_library_replaced_the_old_buttons() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let base = std::fs::read_to_string(root.join("templates/base.html")).unwrap();
+    let ui = base.find("/static/ui.css").expect("ui.css linked");
+    assert!(ui < base.find("/static/app.css").unwrap(), "the library first, page layouts after");
+    assert!(base.contains("icons::sprite()"));
+    // A page's stylesheet lays pages out; it never redefines a library component (the library's
+    // `.bare` once met the sign-in page's `.bare` and grew the copy button by 48 px).
+    let app = std::fs::read_to_string(root.join("static/app.css")).unwrap();
+    let ui = std::fs::read_to_string(root.join("static/ui.css")).unwrap();
+    let class_of = |l: &str| -> Option<String> {
+        let rest = l.trim_start().strip_prefix('.')?;
+        Some(rest.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_')).next()?.to_owned())
+    };
+    // Every class a library rule names, not only its first: `.field .opt` met the answer cards' `.opt`.
+    let roots: std::collections::BTreeSet<String> = ui
+        .lines()
+        .filter(|l| l.contains('{') && !l.trim_start().starts_with(['/', '@', '-']))
+        .flat_map(|l| {
+            let sel = l.split('{').next().unwrap_or("");
+            sel.split('.')
+                .skip(1)
+                .map(|c| {
+                    c.split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '-' || ch == '_'))
+                        .next()
+                        .unwrap_or("")
+                        .to_owned()
+                })
+                .collect::<Vec<_>>()
+        })
+        .filter(|c| !c.is_empty())
+        .collect();
+    for line in app.lines() {
+        if let Some(class) = class_of(line) {
+            assert!(!roots.contains(&class), "app.css redefines the library's .{class}: {line}");
+        }
+    }
+    // Every card's header is the one bar (the owner, 2026-11-25, D-276): no card opens with a title
+    // inside its padding or an uppercase label instead.
+    for f in std::fs::read_dir("templates").unwrap() {
+        let path = f.unwrap().path();
+        let t = std::fs::read_to_string(&path).unwrap();
+        for open in ["<section class=\"card pad", "<div class=\"card pad", "<details class=\"card pad", "<form"] {
+            for (i, _) in t.match_indices(open) {
+                let tag_end = i + t[i..].find('>').unwrap() + 1;
+                if open == "<form" && !t[i..tag_end].contains("class=\"card pad") {
+                    continue;
+                }
+                let next = t[tag_end..].trim_start();
+                // A heading only screen readers see (class vh) isn't a header.
+                let bad =
+                    ["<div class=\"sec", "<h2", "<h3", "<summary class=\"label"].iter().any(|h| next.starts_with(h))
+                        && !next[..next.find('>').unwrap_or(0)].contains("class=\"vh\"");
+                assert!(
+                    !bad,
+                    "{}: a card with its own kind of header; use .card-head: {}",
+                    path.display(),
+                    &t[i..tag_end]
+                );
+            }
+        }
+    }
+    let gone = [
+        "ghost",
+        "lsearch",
+        "\"mtag",
+        "\"mstate",
+        "class=\"imp",
+        "class=\"plat",
+        "class=\"lx",
+        "addtag",
+        "sevdot",
+        "chip subagent",
+        "state-done",
+        "code-chip",
+        "next-tag",
+        "class=\"ranges",
+        "class=\"rng",
+        "seg3",
+        "cv-chip",
+        "class=\"pills",
+        "sb-menu",
+        "edit.g.",
+        "<datalist",
+        "solid-danger",
+        "icon-only",
+        "reload-btn",
+        "qp-btn",
+        "pg-btn",
+        "copy-btn",
+        "rdlg-btn",
+        "link-btn",
+        "class=\"dlb",
+        // One dialog (PR 8): the five shells and their scroll locks.
+        "rdlg-back",
+        "rdlg-body",
+        "rdlg-head",
+        "rdlg-on",
+        "cdlg-back",
+        "cdlg-btns",
+        "sdlg-back",
+        "sdlg-head",
+        "sdlg-body",
+        "pdlg-body",
+        "ntf-back",
+        "ntf-head",
+        "no-scroll",
+        // One table, one list row, one key-value list, one timeline (PR 9).
+        "class=\"timing\"",
+        "class=\"cmp\"",
+        "class=\"grp\"",
+        "class=\"item\"",
+        "class=\"item ",
+        "info-dl",
+        "hist-ev",
+        "hist-pt",
+        "hist-tl",
+        // Notices, empty states, numbers, meters, legends (PR 10); icon tiles and glyphs (PR 11).
+        "mp-bar",
+        "mp-80",
+        "class=\"tbar",
+        "ntf-empty",
+        "lempty",
+        "plan-empty",
+        "ovp-pad",
+        "ml-nothing",
+        "tip-sw",
+        "class=\"key\"",
+        "class=\"ico\"",
+        "meta-ico",
+        "‹ Newer",
+        "Older: {{ t }} ›",
+        "Usage ›",
+    ];
+    for dir in ["templates", "static"] {
+        for entry in std::fs::read_dir(root.join(dir)).unwrap() {
+            let path = entry.unwrap().path();
+            if !matches!(path.extension().and_then(|e| e.to_str()), Some("html" | "js" | "css")) {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            for old in gone {
+                assert!(!text.contains(old), "{} still uses {old}", path.display());
+            }
+            if path.extension().is_some_and(|e| e == "js") {
+                assert!(
+                    !text.contains(">×<") && !text.contains(">‹<"),
+                    "{}: icons come from the sprite",
+                    path.display()
+                );
+                // Confirms are the app's dialog (afDialog), never the browser's.
+                assert!(
+                    !text.contains(" confirm(")
+                        && !text.contains("(confirm(")
+                        && !text.contains(" alert(")
+                        && !text.contains(" prompt("),
+                    "{}: the browser's own dialogs",
+                    path.display()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn two_column_pages_end_level() {
+    // The owner, 2026-11-26 (D-293): on every two-column page both columns end level, the shorter
+    // one's last card growing down; a record shown as a page puts its side beside the first card.
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let ui = std::fs::read_to_string(root.join("static/ui.css")).unwrap();
+    assert!(ui.contains(".level > * { align-self: stretch; }"), "the library's .level");
+    assert!(ui.contains(".card > .card-foot { margin-top: auto; }"), "a grown card's foot at its bottom");
+    let app = std::fs::read_to_string(root.join("static/app.css")).unwrap();
+    assert!(app.contains(".page > .split.rec-lay { display: grid;"), "record pages in rows");
+    let mut seen = std::collections::BTreeSet::new();
+    for f in std::fs::read_dir(root.join("templates")).unwrap() {
+        let path = f.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let t = std::fs::read_to_string(&path).unwrap();
+        for (i, _) in t.match_indices("class=\"") {
+            let class = &t[i + 7..i + 7 + t[i + 7..].find('"').unwrap()];
+            let first = class.split([' ', '{']).next().unwrap_or("");
+            // The dashboard's side holds no cards and the conversations fill the window already.
+            let two_columns = matches!(first, "ov-lay" | "plan-lay" | "npage")
+                || (first == "split" && !class.starts_with("split conv") && name != "dashboard.html");
+            if two_columns {
+                assert!(class.split([' ', '{']).any(|c| c == "level"), "{name}: class=\"{class}\" ends level");
+                seen.insert(first.to_owned());
+            }
+        }
+    }
+    assert_eq!(seen.into_iter().collect::<Vec<_>>(), ["npage", "ov-lay", "plan-lay", "split"]);
+    let record = std::fs::read_to_string(root.join("templates/record.html")).unwrap();
+    assert!(record.contains(r#"<div class="split rec-lay level">"#));
+}
+
+/// The library's catalogue: the owner's, every component drawn with ui.css itself.
+#[tokio::test]
+async fn the_ui_catalogue_shows_the_library() {
+    let s = TestServer::start().await;
+    let cookie = s.owner_cookie().await;
+    let page = owner_page(&s, &cookie, "/ui").await;
+    assert!(page.contains("<h1>UI library</h1>"), "{page}");
+    assert!(page.contains(r#"<button type="button" class="btn danger-solid">Delete</button>"#), "{page}");
+    assert!(page.contains(r#"class="ibtn busy" disabled"#), "{page}");
+    assert!(page.contains(r#"<symbol id="i-close" viewBox="0 0 24 24">"#), "the sprite: {page}");
+    assert!(page.contains(r#"<input value="vinculum!" aria-invalid="true""#), "{page}");
+    assert!(page.contains(r#"<span class="numf"><input id="ui-a" class="num" name="jobs" type="number" min="1" max="8" step="1" value="3">"#), "{page}");
+    assert!(page.contains(r#"<span class="numf"><input id="ui-b" class="num" name="max" type="number" min="1" max="8" step="1" value="8">"#), "{page}");
+    assert!(page.contains(r#"title="close">"#) && page.contains(r#"title="alert">"#), "every icon: {page}");
+    // Everything the pages are built from since part 6: cards, navigation, the dialog, tables and
+    // rows, messages and numbers, icon tiles (T-119).
+    for id in ["ui-card", "ui-nav", "ui-table", "ui-msg"] {
+        assert!(page.contains(&format!(r#"id="{id}""#)), "{id}: {page}");
+    }
+    assert!(page.contains(r#"<div class="ui-cols level ui-wide">"#), "columns that end level: {page}");
+    assert!(
+        page.contains(r#"<div class="dlg sm ui-dlg" role="presentation">"#)
+            && page.contains(r#"<p class="notice bad">"#),
+        "{page}"
+    );
+    // Works, the split button, a form from a button, a group that folds (M16.2).
+    assert!(
+        page.contains(r#"class="btn sm ok""#)
+            && page.contains(r#"<div class="btn-split">"#)
+            && page.contains(r#"class="dd-menu form""#)
+            && page.contains(r#"<details class="fold" open>"#),
+        "{page}"
+    );
+    // The owner's words, and a menu's group head (M16.1).
+    assert!(
+        page.contains(r#"<blockquote class="quote sm">"#) && page.contains(r#"<p class="dd-group label">"#),
+        "{page}"
+    );
+    // Link chips and the pager (T-210).
+    assert!(page.contains(r##"<a class="chip link" href="#ui-chip">"##), "{page}");
+    assert!(
+        page.contains(r#"<nav class="pager links" aria-label="Pages of the example"><span class="sub pager-range">1–20 of 214</span><span class="sub mono">page 1 of 11</span><span class="ibtn off" aria-hidden="true">"#)
+            && page.contains(r##"<a class="ibtn" href="/ui?page=2#ui-table" title="Older jobs" aria-label="Older jobs">"##),
+        "{page}"
+    );
+    let res = s.http.get(s.url("/ui")).send().await.unwrap();
+    assert_ne!(res.status(), reqwest::StatusCode::OK, "not without signing in");
+}
