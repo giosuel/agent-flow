@@ -598,21 +598,43 @@ async fn the_owner_edits_a_projects_details() {
                 form.retain(|(a, _)| *a != k);
                 form.push((k, v));
             }
-            let res = http.post(url).header(COOKIE, cookie).header(ORIGIN, origin).form(&form).send().await.unwrap();
-            res.headers()[LOCATION].to_str().unwrap().to_owned()
+            http.post(url).header(COOKIE, cookie).header(ORIGIN, origin).form(&form).send().await.unwrap()
         }
     };
-    assert_eq!(save(vec![]).await, "/p/vinculum/settings?settings=saved");
+    let res = save(vec![]).await;
+    assert_eq!(res.headers()[LOCATION], "/p/vinculum/settings?settings=saved");
     let p = s.state.db.call(|c| crate::projects::require(c, "vinculum")).await.unwrap();
     assert_eq!((p.name.as_str(), p.repo.as_str()), ("Lituus", "giosuel/vinculum"));
     // Stack and rules live in the project document now; the form doesn't touch them.
     assert!(p.stack.is_empty() && p.pm_rules.is_empty());
     assert_eq!(p.ports, ["21300 demo"]);
-    assert_eq!(save(vec![("name", " ")]).await, "/p/vinculum/settings?settings=name");
-    assert_eq!(save(vec![("repo", "not a repo")]).await, "/p/vinculum/settings?settings=repo");
-    let page = s.http.get(s.url("/p/vinculum/settings?settings=repo")).header(COOKIE, &cookie).send().await.unwrap();
+    // Refused: the form again with what was typed and why, marked unsaved so closing it asks; never
+    // the stored values in its place (T-194).
+    let refused = |fields: Vec<(&'static str, &'static str)>| {
+        let res = save(fields);
+        async move {
+            let res = res.await;
+            assert_eq!(res.status(), StatusCode::OK, "no redirect to the stored values");
+            res.text().await.unwrap()
+        }
+    };
+    let html = refused(vec![("name", " "), ("description", "Typed, not saved")]).await;
+    assert!(html.contains("be empty. Nothing was saved.") && html.contains(r#"value="Typed, not saved""#), "{html}");
+    assert!(html.contains(" data-unsaved>") && html.contains("<h1>Lituus: settings</h1>"), "{html}");
+    let html = refused(vec![("repo", "not a repo"), ("description", "Typed, not saved")]).await;
+    assert!(html.contains("owner/name") && html.contains(r#"value="not a repo""#), "{html}");
+    assert!(html.contains(r#"value="Typed, not saved""#), "{html}");
+    // All or nothing (NEW-3, 03-6): a build server that's gone keeps the rest from being saved too,
+    // and is named as the reason.
+    let html =
+        refused(vec![("description", "Typed, not saved"), ("checkout", "~/elsewhere"), ("build_server", "gone")]).await;
+    assert!(html.contains("there any more. Nothing was saved."), "{html}");
+    assert!(html.contains(r#"value="~/elsewhere""#), "{html}");
+    let p = s.state.db.call(|c| crate::projects::require(c, "vinculum")).await.unwrap();
+    assert_eq!((p.description.as_str(), p.checkout.as_str()), ("Settings app", "~/vinculum"));
+    let page = s.http.get(s.url("/p/vinculum/settings")).header(COOKIE, &cookie).send().await.unwrap();
     let html = page.text().await.unwrap();
-    assert!(html.contains("owner/name") && html.contains(r#"value="Lituus""#), "{html}");
+    assert!(html.contains(r#"value="Lituus""#) && !html.contains("data-unsaved"), "{html}");
     // Only the owner.
     let res =
         s.http.post(s.url("/p/vinculum/settings")).bearer_auth(&token).form(&[("name", "x")]).send().await.unwrap();
