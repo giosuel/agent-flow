@@ -545,6 +545,18 @@ async fn a_request_that_straddles_the_removal_makes_nothing() {
         assert!(execute(c, &a, nowhere, &admin_actor).is_err(), "made from a browser signed out by the setup");
         assert!(crate::onboard::new_setup_code(c, vinculum, &again).is_err(), "every browser of theirs");
         assert_eq!((tokens(c)?, codes(c)?), (0, 0));
+        // A device link made in Settings would sign whoever holds that browser in as the admin.
+        let links = |c: &rusqlite::Connection| -> anyhow::Result<i64> {
+            Ok(c.query_row("SELECT count(*) FROM login_links", [], |r| r.get(0))?)
+        };
+        let before = links(c)?;
+        let device = |c: &rusqlite::Connection, by: &Actor| {
+            auth::create_login_link_as(c, auth::purpose::DEVICE, Some(admin), by, auth::LINK_MINUTES)
+        };
+        assert!(device(c, &again).is_err(), "a device link from a browser signed out by the setup");
+        assert!(auth::create_login_link_as(c, auth::purpose::INVITE, None, &again, auth::INVITE_MINUTES).is_err());
+        assert!(device(c, &mira_actor).is_err(), "and none for someone removed");
+        assert_eq!(links(c)?, before, "a link was left behind");
         // Signed in anew, the admin approves as before.
         let limits = auth::SessionLimits { idle_ms: 60_000, max_ms: 60_000 };
         let secret = auth::create_session(c, admin, "passkey", &limits, None, None)?;
@@ -553,7 +565,8 @@ async fn a_request_that_straddles_the_removal_makes_nothing() {
         let a = decide(c, &code, true, Some(admin))?;
         assert!(execute(c, &a, nowhere, &anew)?["token"].is_string());
         crate::onboard::new_setup_code(c, vinculum, &anew)?;
-        assert_eq!((tokens(c)?, codes(c)?), (1, 1));
+        device(c, &anew)?;
+        assert_eq!((tokens(c)?, codes(c)?, links(c)?), (1, 1, before + 1));
         Ok(())
     })
     .await

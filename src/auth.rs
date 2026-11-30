@@ -547,9 +547,29 @@ pub fn session_alive(conn: &Connection, session_id: i64, limits: &SessionLimits)
     )?)
 }
 
+/// [`create_login_link`] for a link a person makes in Settings (a device link, an invite), with
+/// its row id. A link is a way in without a passkey, so none is made for someone removed, signed
+/// out or set up again while they asked (see [`require_standing`]).
+pub fn create_login_link_as(
+    conn: &Connection,
+    purpose: &str,
+    person: Option<i64>,
+    by: &Actor,
+    minutes: i64,
+) -> anyhow::Result<(String, i64)> {
+    let secret = create_login_link(conn, purpose, person, by.person(), minutes)?;
+    let id = conn.last_insert_rowid();
+    if let Err(e) = require_standing(conn, by) {
+        // The table's key is the hash: the row id is its rowid.
+        conn.execute("DELETE FROM login_links WHERE rowid = ?1", [id])?;
+        return Err(e);
+    }
+    Ok((secret, id))
+}
+
 /// Refuses what a person in a browser started when they were removed, signed out or set up again
 /// since their cookie was checked. The cookie is checked when a request comes in, and what the
-/// request makes for them (a token, a setup code) is written later: a removal in between has
+/// request makes for them (a token, a setup code, a link) is written later: a removal in between has
 /// already revoked everything it found. Call it after that write, in the same database call: a
 /// removal that came first is seen here, and a later one finds what was written. Anyone else (a
 /// token, the server itself) passes.
