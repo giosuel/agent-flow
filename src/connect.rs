@@ -788,6 +788,8 @@ fn finish_setup(
     token: &str,
     machine: &str,
 ) -> anyhow::Result<()> {
+    // The slug is the server's answer; it names the token's file and goes into the hooks.
+    crate::projects::check_slug(slug)?;
     let p = crate::onboard::NewProject { name: project_name.to_owned(), slug: slug.to_owned(), ..Default::default() };
     let token_dir = expand_home("~/.config/agentflow/tokens");
     let outcome = crate::onboard::create_files(&p, folder, token, &token_dir, &crate::sync::transcripts_root(), url)?;

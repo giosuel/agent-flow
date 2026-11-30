@@ -325,7 +325,7 @@ pub fn create_files(
 pub fn hook_commands(token_file: &Path, name: &str, public_url: &str) -> Vec<(&'static str, Vec<String>)> {
     let bin = bin();
     // The server and token are named, so the hooks don't depend on a config file being found.
-    let tf = format!("{} --url {}", token_file.display(), shell_word(public_url.trim_end_matches('/')));
+    let tf = format!("{} --url {}", path_word(token_file), shell_word(public_url.trim_end_matches('/')));
     let session = shell_word(name);
     vec![
         (
@@ -348,20 +348,41 @@ pub fn statusline_command(token_file: &Path, public_url: &str) -> String {
     format!(
         "{} statusline --token-file {} --url {}",
         bin(),
-        token_file.display(),
+        path_word(token_file),
         shell_word(public_url.trim_end_matches('/'))
     )
 }
 
 fn is_ours_statusline(command: &str) -> bool {
-    let program = command.split_whitespace().next().unwrap_or("");
-    let name = Path::new(program).file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let program = first_word(command);
+    let name = Path::new(&program).file_name().and_then(|n| n.to_str()).unwrap_or("");
     name == "flow" && command.contains(" statusline")
 }
 
-/// The `flow` program the hooks and the MCP sign-in call: installed next to the server.
+/// The `flow` program the hooks and the MCP sign-in call: installed next to the server. As a
+/// shell word, like every path in these commands: Claude Code runs them through a shell, so a
+/// space in a home folder or the token folder would split it (08-11).
 fn bin() -> String {
-    crate::util::flow_path().display().to_string()
+    path_word(&crate::util::flow_path())
+}
+
+fn path_word(path: &Path) -> String {
+    shell_word(&path.display().to_string())
+}
+
+/// A command's first word, read back as [`shell_word`] writes it.
+fn first_word(command: &str) -> String {
+    let mut word = String::new();
+    let mut chars = command.trim_start().chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => word.extend(chars.by_ref().take_while(|&c| c != '\'')),
+            '\\' => word.extend(chars.next()),
+            c if c.is_whitespace() => break,
+            c => word.push(c),
+        }
+    }
+    word
 }
 
 /// AgentFlow's entry in the folder's `.mcp.json`: the token is read from its file whenever
@@ -370,12 +391,12 @@ fn mcp_server(token_file: &Path, public_url: &str) -> serde_json::Value {
     serde_json::json!({
         "type": "http",
         "url": format!("{}/mcp", public_url.trim_end_matches('/')),
-        "headersHelper": format!("{} mcp-headers --token-file {}", bin(), token_file.display()),
+        "headersHelper": format!("{} mcp-headers --token-file {}", bin(), path_word(token_file)),
     })
 }
 
 /// A word for the shell: as it is when it's plain, single-quoted otherwise.
-fn shell_word(s: &str) -> String {
+pub(crate) fn shell_word(s: &str) -> String {
     if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_.:/".contains(c)) {
         s.to_owned()
     } else {
@@ -386,8 +407,8 @@ fn shell_word(s: &str) -> String {
 /// One of AgentFlow's own hooks (any version of them: `flow hello` from before the split,
 /// `flow hello` since), found by its command.
 fn is_ours(command: &str) -> bool {
-    let program = command.split_whitespace().next().unwrap_or("");
-    let name = Path::new(program).file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let program = first_word(command);
+    let name = Path::new(&program).file_name().and_then(|n| n.to_str()).unwrap_or("");
     matches!(name, "agentflow" | "flow")
         && command.contains("--token-file")
         && (command.contains(" hello ") || command.contains(" news ") || command.contains(" sync "))
@@ -646,6 +667,37 @@ mod tests {
         assert!(!is_ours("/usr/bin/notflow hello --token-file /t"));
         assert!(is_ours("/home/v/.local/bin/flow sync --token-file /t"));
         assert!(!is_ours("echo agentflow hello --token-file"));
+        assert!(is_ours("'/home/a b/.local/bin/flow' news --token-file '/home/a b/t.token'"));
+    }
+
+    /// 08-11: Claude Code runs these commands through a shell; a path with a space stays one word.
+    #[test]
+    fn paths_in_the_commands_are_shell_words() {
+        let token = Path::new("/home/a b/.config/agentflow/tokens/x.token");
+        let all = hook_commands(token, "X", "https://f");
+        for c in all.iter().flat_map(|(_, c)| c).chain([&statusline_command(token, "https://f")]) {
+            assert!(c.contains("--token-file '/home/a b/.config/agentflow/tokens/x.token' --url https://f"), "{c}");
+        }
+        let helper = mcp_server(token, "https://f")["headersHelper"].as_str().unwrap().to_owned();
+        assert!(helper.ends_with(" mcp-headers --token-file '/home/a b/.config/agentflow/tokens/x.token'"), "{helper}");
+        assert_eq!(first_word(r"'/home/it'\''s/flow' news"), "/home/it's/flow");
+        // Written again, the earlier hooks and status line are known as ours and replaced.
+        let home = tempfile::tempdir().unwrap();
+        let folder = home.path().join("x");
+        std::fs::create_dir_all(&folder).unwrap();
+        write_setup(&folder, token, "X", "https://f").unwrap();
+        let line = |c: &str| format!("'/home/a b/.local/bin/flow' {}", c.split_once(' ').unwrap().1);
+        let settings = settings_path(&folder);
+        let mut v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+        let moved = line(v["statusLine"]["command"].as_str().unwrap());
+        v["statusLine"]["command"] = moved.into();
+        let news = line(v["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"].as_str().unwrap());
+        v["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"] = news.into();
+        std::fs::write(&settings, v.to_string()).unwrap();
+        write_setup(&folder, token, "X", "https://f").unwrap();
+        let text = std::fs::read_to_string(&settings).unwrap();
+        assert_eq!(text.matches(" news --token-file").count(), 1, "{text}");
+        assert!(!text.contains("/home/a b/.local/bin/flow' statusline"), "{text}");
     }
 
     /// T-183: a project folder inside a repository is part of that repository.
