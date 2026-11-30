@@ -110,7 +110,19 @@ window.afDlg = (() => {
   // page" in Settings, a filter beside a typed answer. Links a script shows in place (dialogs,
   // records, the phone's tabs) took the click before it gets here; the browser's own question is
   // left for a reload, Back to another page or closing the tab.
+  // `leaving`: the owner said "Drop it" and the page is on its way, so the browser's own question
+  // doesn't follow. It lasts until the browser's beforeunload has seen it, not just the click:
+  // Chromium fires that inside the click, Firefox only in a later task, and asked again when the
+  // flag was gone by then. Used up there, a leave that then doesn't happen (Stop, an answer with
+  // no page) leaves the input guarded again; the timer ends one that never reached beforeunload.
   let leaving = false;
+  let held = 0;
+  const away = (go) => {
+    leaving = true;
+    clearTimeout(held);
+    held = setTimeout(() => { leaving = false; }, 3000);
+    go();
+  };
   window.addEventListener("click", (e) => {
     const a = e.target.closest && e.target.closest("a[href]");
     if (!a || leaving || e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
@@ -121,15 +133,15 @@ window.afDlg = (() => {
     if (ok === true) return;
     e.preventDefault();
     // "Drop it": the same click again, which the browser follows without its own question.
-    ok.then((yes) => {
-      if (!yes) return;
-      leaving = true;
-      a.click();
-      leaving = false;
-    });
+    ok.then((yes) => { if (yes) away(() => a.click()); });
   });
   window.addEventListener("beforeunload", (e) => {
-    if (!leaving && changed(document.body)) { e.preventDefault(); e.returnValue = ""; }
+    if (leaving) {
+      leaving = false;
+      clearTimeout(held);
+      return;
+    }
+    if (changed(document.body)) { e.preventDefault(); e.returnValue = ""; }
   });
   // A form posted as a page (no script took it) is on its way: leaving for its answer doesn't ask.
   window.addEventListener("submit", (e) => {
@@ -234,8 +246,9 @@ window.afDlg = (() => {
     if (!pop) d.el.querySelector(".dlg-x").focus({ preventScroll: true });
     return d;
   };
-  // changed: would leaving ask (Back in a record, T-192); ask: leave for any part of the page.
-  return { open, top, leave: async (d) => leave(d), ask: async (root) => ask(root), changed, closePop: () => { const d = top(); if (d && d.pop) d.close(); } };
+  // changed: would leaving ask (Back in a record, T-192); ask: leave for any part of the page;
+  // away(go): leave the page by go() after the owner said "Drop it", without the browser asking.
+  return { open, top, leave: async (d) => leave(d), ask: async (root) => ask(root), changed, away, closePop: () => { const d = top(); if (d && d.pop) d.close(); } };
 })();
 
 // Confirms and messages in that dialog, never the browser's (the owner, 2026-11-17: "remove all
@@ -701,7 +714,9 @@ document.addEventListener("af:content", (e) => foldRail(e.detail));
     if (!a || !phone.matches || e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
     e.preventDefault();
     // The tab's content goes: an answer typed in it and not sent is asked about first (07-1).
-    if (!(await window.afDlg.ask(document.getElementById("main") || document.body))) return;
+    const here = document.getElementById("main") || document.body;
+    const dropped = window.afDlg.changed(here);
+    if (!(await window.afDlg.ask(here))) return;
     const url = a.href;
     const bar = a.parentElement;
     for (const t of bar.querySelectorAll("a")) {
@@ -730,7 +745,11 @@ document.addEventListener("af:content", (e) => foldRail(e.detail));
       document.dispatchEvent(new CustomEvent("af:content", { detail: main }));
       document.dispatchEvent(new CustomEvent("af:charts"));
     } catch (err) {
-      if (err.name !== "AbortError") location.replace(url);
+      // Loaded as a page: what the owner said to drop isn't asked about again by the browser.
+      if (err.name !== "AbortError") {
+        if (dropped) window.afDlg.away(() => location.replace(url));
+        else location.replace(url);
+      }
     }
   });
 })();
