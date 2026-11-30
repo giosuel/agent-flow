@@ -457,6 +457,37 @@ fn write_json(path: &Path, v: serde_json::Map<String, serde_json::Value>) -> any
 /// repository commits is left alone. Claude's own `~/.claude.json` is never touched: running
 /// sessions rewrite it all the time.
 pub fn write_setup(folder: &Path, token_file: &Path, name: &str, public_url: &str) -> anyhow::Result<String> {
+    write_setup_with(folder, token_file, name, public_url, &user_settings())
+}
+
+/// Claude Code's user settings: `settings.json` in CLAUDE_CONFIG_DIR, or in `~/.claude`.
+fn user_settings() -> PathBuf {
+    // The tests don't read the settings of whoever runs them.
+    if cfg!(test) {
+        return PathBuf::from("/nonexistent/.claude/settings.json");
+    }
+    match std::env::var_os("CLAUDE_CONFIG_DIR") {
+        Some(d) if !d.is_empty() => PathBuf::from(d).join("settings.json"),
+        _ => crate::util::home_dir().join(".claude/settings.json"),
+    }
+}
+
+/// A status line someone else set (not `flow statusline`) in these settings.
+fn their_statusline(settings: &serde_json::Map<String, serde_json::Value>) -> bool {
+    settings
+        .get("statusLine")
+        .and_then(|v| v.get("command"))
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|c| !is_ours_statusline(c))
+}
+
+fn write_setup_with(
+    folder: &Path,
+    token_file: &Path,
+    name: &str,
+    public_url: &str,
+    user_settings: &Path,
+) -> anyhow::Result<String> {
     use serde_json::{Map, Value, json};
     let mut did = Vec::new();
     // The MCP server.
@@ -515,16 +546,22 @@ pub fn write_setup(folder: &Path, token_file: &Path, name: &str, public_url: &st
     if !approved.iter().any(|v| v == "agentflow") {
         approved.push("agentflow".into());
     }
-    // The status line: the plan's windows, sent to AgentFlow (M13). One the owner set stays.
-    let status = statusline_command(token_file, public_url);
-    let theirs = settings
-        .get("statusLine")
-        .and_then(|v| v.get("command"))
-        .and_then(Value::as_str)
-        .is_some_and(|c| !is_ours_statusline(c));
-    if !theirs {
-        settings.insert("statusLine".into(), json!({"type": "command", "command": status, "padding": 0}));
-    }
+    // The status line: the plan's windows, sent to AgentFlow (M13). One the owner set stays: here,
+    // in the repository's shared settings or in their user settings. Local settings win over the
+    // other two, so ours here would hide theirs (08-5).
+    let elsewhere = [user_settings.to_owned(), folder.join(".claude/settings.json")]
+        .iter()
+        .any(|p| read_object(p).is_ok_and(|o| their_statusline(&o)));
+    let status = if their_statusline(&settings) {
+        "your own status line kept (so the plan's usage isn't sent)"
+    } else if elsewhere {
+        settings.remove("statusLine");
+        "your own status line kept (so the plan's usage isn't sent)"
+    } else {
+        let line = statusline_command(token_file, public_url);
+        settings.insert("statusLine".into(), json!({"type": "command", "command": line, "padding": 0}));
+        "the status line (the plan's usage)"
+    };
     let env = settings.entry("env").or_insert_with(|| json!({}));
     let Some(env) = env.as_object_mut() else {
         bail!("\"env\" in {} isn't an object, so it was left alone", path.display())
@@ -533,7 +570,7 @@ pub fn write_setup(folder: &Path, token_file: &Path, name: &str, public_url: &st
     env.insert("AGENTFLOW_URL".into(), public_url.trim_end_matches('/').into());
     write_json(&path, settings)?;
     did.push(format!(
-        "in {}: the hooks (hello on every start, resume, /clear and compaction; the news before each of your prompts; the conversations sent after each reply), the status line (the plan's usage), the server approved, and AGENTFLOW_TOKEN_FILE and AGENTFLOW_URL for its `flow` commands{}",
+        "in {}: the hooks (hello on every start, resume, /clear and compaction; the news before each of your prompts; the conversations sent after each reply), {status}, the server approved, and AGENTFLOW_TOKEN_FILE and AGENTFLOW_URL for its `flow` commands{}",
         path.display(),
         keep_out_of_git(folder, ".claude/settings.local.json")?
     ));
@@ -555,7 +592,10 @@ pub fn setup_present(folder: &Path, token_file: &Path, name: &str, public_url: &
         .ok()
         .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
         .is_some_and(|m| m["mcpServers"]["agentflow"] == mcp_server(token_file, public_url));
-    let status = settings["statusLine"]["command"].as_str().is_some();
+    let status = settings["statusLine"]["command"].as_str().is_some()
+        || [user_settings(), folder.join(".claude/settings.json")]
+            .iter()
+            .any(|p| read_object(p).is_ok_and(|o| their_statusline(&o)));
     hooks && approved && env && mcp && status
 }
 
@@ -879,6 +919,34 @@ mod tests {
         assert!(step.contains("is committed in the repository"), "{step}");
         assert_eq!(std::fs::read_to_string(other.join(".mcp.json")).unwrap(), "{}\n");
         assert!(!setup_present(&other, &token, "Other", url));
+    }
+
+    /// 08-5: a status line the owner set in their user settings, or the repository in its shared
+    /// ones, isn't hidden by ours (local settings win over both).
+    #[test]
+    fn the_owners_own_status_line_stays() {
+        let home = tempfile::tempdir().unwrap();
+        let folder = home.path().join("x");
+        std::fs::create_dir_all(folder.join(".claude")).unwrap();
+        let (token, url) = (home.path().join("t.token"), "https://f");
+        let user = home.path().join("user.json");
+        let line = || {
+            let text = std::fs::read_to_string(settings_path(&folder)).unwrap();
+            serde_json::from_str::<serde_json::Value>(&text).unwrap()["statusLine"]["command"].clone()
+        };
+        let step = write_setup_with(&folder, &token, "X", url, &user).unwrap();
+        assert!(line().as_str().unwrap().contains(" statusline "), "nobody else set one");
+        assert!(step.contains("the status line (the plan's usage)"), "{step}");
+        // Set since in their user settings: ours goes from the local file.
+        std::fs::write(&user, r#"{"statusLine": {"type": "command", "command": "~/bin/my-line"}}"#).unwrap();
+        let step = write_setup_with(&folder, &token, "X", url, &user).unwrap();
+        assert_eq!(line(), serde_json::Value::Null);
+        assert!(step.contains("your own status line kept"), "{step}");
+        // The same for one the repository shares.
+        std::fs::remove_file(&user).unwrap();
+        std::fs::write(folder.join(".claude/settings.json"), r#"{"statusLine": {"command": "repo-line"}}"#).unwrap();
+        write_setup_with(&folder, &token, "X", url, &user).unwrap();
+        assert_eq!(line(), serde_json::Value::Null);
     }
 
     #[test]
