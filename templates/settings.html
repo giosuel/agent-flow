@@ -163,7 +163,7 @@
     </details>
     {% endfor %}
     <details class="sl-item sl-add" id="add-client"{% if clients.is_empty() %} open{% endif %}>
-      <summary><span class="sl-plus" aria-hidden="true">{{ crate::web::icons::icon("plus")|safe }}</span><span class="sl-name acc-ink">Add a client</span><span class="sub sl-proj">Linux x86-64, glibc {{ glibc }} or newer</span></summary>
+      <summary><span class="sl-plus" aria-hidden="true">{{ crate::web::icons::icon("plus")|safe }}</span><span class="sl-name acc-ink">Add a client</span><span class="sub sl-proj">Linux x86-64{% if !glibc.is_empty() %}, glibc {{ glibc }} or newer{% endif %}</span></summary>
       <div class="sl-body">
         <p class="sub">1. On that machine, as the user who'll use it. It installs <span class="mono">flow</span> and asks for your approval here.</p>
         <pre class="cmd mono">curl -fsSL {{ public_url }}/install.sh | sh</pre>

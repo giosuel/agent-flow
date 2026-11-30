@@ -422,8 +422,117 @@ async fn sum_of(path: std::path::PathBuf) -> Response {
 /// like wget ... | bash"): `curl -fsSL <server>/install.sh | sh`.
 async fn install_script(State(state): State<AppState>) -> Response {
     let url = state.config.public_url.trim_end_matches('/').to_owned();
-    let script = INSTALL_SH.replace("@URL@", &url).replace("@GLIBC@", &super::settings::glibc_version());
+    let flow = state.config.flow_bin();
+    let glibc = tokio::task::spawn_blocking(move || flow_glibc(&flow)).await.unwrap_or_default();
+    let script = INSTALL_SH.replace("@URL@", &url).replace("@GLIBC@", &glibc);
     ([(header::CONTENT_TYPE, "text/x-shellscript; charset=utf-8")], script).into_response()
+}
+
+/// The newest glibc the `flow` handed out needs, e.g. "2.35" (empty if it can't be told), for the
+/// install script and Settings. Not this machine's own glibc: the programs handed out are often
+/// built for an older one, so they run on machines older than the server. Worked out once per file
+/// (its size and time), from the versions the program asks for.
+pub(crate) fn flow_glibc(path: &std::path::Path) -> String {
+    type Key = (std::path::PathBuf, u64, Option<std::time::SystemTime>);
+    static LAST: std::sync::Mutex<Option<(Key, String)>> = std::sync::Mutex::new(None);
+    let Ok(meta) = std::fs::metadata(path) else { return String::new() };
+    let key = (path.to_owned(), meta.len(), meta.modified().ok());
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((k, v)) = last.as_ref()
+        && *k == key
+    {
+        return v.clone();
+    }
+    let v = std::fs::read(path).ok().and_then(|b| glibc_needed(&b)).unwrap_or_default();
+    *last = Some((key, v.clone()));
+    v
+}
+
+/// The highest `GLIBC_x.y` a 64-bit little-endian ELF program asks for in its version needs
+/// (`.gnu.version_r`, what `objdump -T … | grep GLIBC_` lists); None for anything else, or a
+/// program that asks for none (linked statically).
+fn glibc_needed(elf: &[u8]) -> Option<String> {
+    // A little-endian number of `n` bytes at `base + off`.
+    let rd = |base: usize, off: usize, n: usize| -> Option<usize> {
+        let start = base.checked_add(off)?;
+        let b = elf.get(start..start.checked_add(n)?)?;
+        usize::try_from(b.iter().rev().fold(0u64, |v, x| (v << 8) | u64::from(*x))).ok()
+    };
+    if elf.get(..6)? != b"\x7fELF\x02\x01" {
+        return None;
+    }
+    let (shoff, shentsize, shnum) = (rd(0, 0x28, 8)?, rd(0, 0x3a, 2)?, rd(0, 0x3c, 2)?);
+    // A section header's type, offset, link and info.
+    let section = |i: usize| -> Option<(usize, usize, usize, usize)> {
+        let h = shoff.checked_add(i.checked_mul(shentsize)?)?;
+        Some((rd(h, 4, 4)?, rd(h, 24, 8)?, rd(h, 40, 4)?, rd(h, 44, 4)?))
+    };
+    // SHT_GNU_verneed: its link is the string table, its info the number of entries.
+    let (_, mut need, link, count) = (0..shnum).filter_map(&section).find(|s| s.0 == 0x6fff_fffe)?;
+    let strings = section(link)?.1;
+    let name = |o: usize| -> Option<&str> {
+        let s = elf.get(strings.checked_add(o)?..)?;
+        std::str::from_utf8(&s[..s.iter().position(|b| *b == 0)?]).ok()
+    };
+    let mut best: Option<Vec<u32>> = None;
+    for _ in 0..count.min(64) {
+        // Verneed: vn_cnt at 2, vn_aux at 8, vn_next at 12. Vernaux: vna_name at 8, vna_next at 12.
+        let mut aux = need.checked_add(rd(need, 8, 4)?)?;
+        for _ in 0..rd(need, 2, 2)?.min(256) {
+            if let Some(v) = name(rd(aux, 8, 4)?).and_then(|n| n.strip_prefix("GLIBC_"))
+                && let Ok(v) = v.split('.').map(str::parse).collect::<Result<Vec<u32>, _>>()
+                && best.as_ref().is_none_or(|b| v > *b)
+            {
+                best = Some(v);
+            }
+            aux = aux.checked_add(rd(aux, 12, 4)?)?;
+        }
+        match rd(need, 12, 4)? {
+            0 => break,
+            next => need = need.checked_add(next)?,
+        }
+    }
+    best.map(|v| v.iter().map(u32::to_string).collect::<Vec<_>>().join("."))
+}
+
+/// A minimal ELF program that asks for these versions of libc.so.6, for tests.
+#[cfg(test)]
+pub(crate) fn elf_needing(versions: &[&str]) -> Vec<u8> {
+    let le16 = |v: u16| v.to_le_bytes().to_vec();
+    let le32 = |v: u32| v.to_le_bytes().to_vec();
+    let le64 = |v: u64| v.to_le_bytes().to_vec();
+    // The string table at 64, the version needs at 256, the section headers at 512.
+    let mut strings = b"\0libc.so.6\0".to_vec();
+    let mut names = Vec::new();
+    for v in versions {
+        names.push(strings.len() as u32);
+        strings.extend_from_slice(v.as_bytes());
+        strings.push(0);
+    }
+    let mut elf = b"\x7fELF\x02\x01\x01".to_vec();
+    elf.resize(0x28, 0);
+    elf.extend(le64(512));
+    elf.resize(0x3a, 0);
+    elf.extend(le16(64));
+    elf.extend(le16(3));
+    elf.resize(64, 0);
+    elf.extend(&strings);
+    elf.resize(256, 0);
+    let n = versions.len() as u16;
+    elf.extend([le16(1), le16(n), le32(1), le32(16), le32(0)].concat());
+    for (i, name) in names.iter().enumerate() {
+        let next = if i + 1 < names.len() { 16 } else { 0 };
+        elf.extend([le32(0), le16(0), le16(0), le32(*name), le32(next)].concat());
+    }
+    elf.resize(512, 0);
+    let header = |kind: u32, offset: u64, size: u64, link: u32, info: u32| {
+        [le32(0), le32(kind), le64(0), le64(0), le64(offset), le64(size), le32(link), le32(info), le64(0), le64(0)]
+            .concat()
+    };
+    elf.extend(vec![0; 64]);
+    elf.extend(header(3, 64, strings.len() as u64, 0, 0));
+    elf.extend(header(0x6fff_fffe, 256, 16 + 16 * versions.len() as u64, 1, 1));
+    elf
 }
 
 const INSTALL_SH: &str = r#"#!/bin/sh
@@ -501,3 +610,27 @@ else
   say "Now connect it: flow connect $url"
 fi
 "#;
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn glibc_needed_is_the_highest_version_asked_for() {
+        let elf = super::elf_needing(&["GLIBC_2.2.5", "GLIBC_2.17", "GLIBC_PRIVATE", "GLIBC_2.4"]);
+        assert_eq!(super::glibc_needed(&elf).as_deref(), Some("2.17"));
+        assert_eq!(super::glibc_needed(&super::elf_needing(&[])), None, "linked statically");
+        assert_eq!(super::glibc_needed(b"#!/bin/sh\necho flow\n"), None);
+        assert_eq!(super::glibc_needed(&elf[..300]), None, "cut short");
+        // A real program: this test runs here, so it needs this machine's glibc at most.
+        let me = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+        let need = super::glibc_needed(&me).expect("the test program asks for glibc versions");
+        let version = |v: &str| v.split('.').map(|n| n.parse::<u32>().unwrap()).collect::<Vec<_>>();
+        let ldd = std::process::Command::new("ldd").arg("--version").output().ok();
+        let have = ldd.and_then(|o| {
+            String::from_utf8_lossy(&o.stdout).lines().next()?.split_whitespace().last().map(str::to_owned)
+        });
+        if let Some(have) = have.filter(|h| h.starts_with("2.")) {
+            assert!(version(&need) <= version(&have), "{need} > {have}");
+        }
+        assert!(version(&need) >= version("2.2.5"), "{need}");
+    }
+}
