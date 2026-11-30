@@ -1,7 +1,7 @@
 //! Time spent (the owner, 2026-11-12: "we should also find a way to log times for all tasks").
 //!
 //! A task's time is the time it spent in doing, counted from its state changes: blocked, review
-//! or todo stop the clock, and so does the agent being away (no call for 30 minutes), so a task
+//! or todo stop the clock, and so does the agent being away (no call for an hour), so a task
 //! left in doing overnight doesn't count as work. Within a step, time when several tasks are in
 //! doing at once is counted once for the step and split evenly among them (Imaginarium's agent:
 //! weighting by estimate would hide the misses the comparison is there to show). Timings (wall,

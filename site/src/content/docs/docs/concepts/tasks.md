@@ -25,7 +25,7 @@ carries out.
 ## Time
 
 A task's time is the time it spent in doing. Blocked, review or todo stop the clock, and so does
-the agent being away (no call for 30 minutes), so a task left in doing overnight doesn't count.
+the agent being away (no call for an hour), so a task left in doing overnight doesn't count.
 When several tasks of a step are in doing at once, the time is counted once and split evenly among
 them. A concluded step shows its estimates against the time it took.
 
