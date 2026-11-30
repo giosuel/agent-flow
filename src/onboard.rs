@@ -257,8 +257,14 @@ pub fn create_files(
         std::fs::create_dir_all(folder).with_context(|| format!("creating {}", folder.display()))?;
         steps.push(format!("Created {}.", folder.display()));
     }
-    if folder.join(".git").exists() {
-        steps.push("It's a git repository already.".into());
+    // Asked of git, not of a `.git` here: a folder inside a repository (a monorepo's app) is part
+    // of that one, and a repository of its own would take the agent's commits away from it.
+    if let Some(top) = repo_top(folder) {
+        if std::fs::canonicalize(folder).is_ok_and(|f| f == top) {
+            steps.push("It's a git repository already.".into());
+        } else {
+            steps.push(format!("It's in the git repository at {} already.", top.display()));
+        }
     } else {
         let out = std::process::Command::new("git")
             .arg("-C")
@@ -532,9 +538,17 @@ pub fn setup_present(folder: &Path, token_file: &Path, name: &str, public_url: &
     hooks && approved && env && mcp && status
 }
 
+/// The top folder of the git repository a folder is in (itself or one above it), if any.
+fn repo_top(folder: &Path) -> Option<PathBuf> {
+    let out =
+        std::process::Command::new("git").arg("-C").arg(folder).args(["rev-parse", "--show-toplevel"]).output().ok()?;
+    let top = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    (out.status.success() && !top.is_empty()).then(|| PathBuf::from(top))
+}
+
 /// Whether git tracks this file in the folder's repository.
 fn tracked(folder: &Path, rel: &str) -> bool {
-    folder.join(".git").exists()
+    repo_top(folder).is_some()
         && std::process::Command::new("git")
             .arg("-C")
             .arg(folder)
@@ -546,7 +560,7 @@ fn tracked(folder: &Path, rel: &str) -> bool {
 /// Makes git ignore a file in the folder's repository, through `.git/info/exclude` (local, never
 /// committed). Returns a few words for the step.
 fn keep_out_of_git(folder: &Path, rel: &str) -> anyhow::Result<String> {
-    if !folder.join(".git").exists() {
+    if repo_top(folder).is_none() {
         return Ok(String::new());
     }
     let git = |args: &[&str]| {
@@ -567,16 +581,34 @@ fn keep_out_of_git(folder: &Path, rel: &str) -> anyhow::Result<String> {
     }
     let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
     let exclude = if Path::new(&path).is_absolute() { PathBuf::from(path) } else { folder.join(path) };
+    // The pattern is from the repository's top: the folder may be one inside it.
+    let out = git(&["rev-parse", "--show-prefix"]).context("running git rev-parse")?;
+    if !out.status.success() {
+        bail!("git rev-parse: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    let prefix = String::from_utf8_lossy(&out.stdout).trim().to_owned();
     let mut text = std::fs::read_to_string(&exclude).unwrap_or_default();
     if !text.is_empty() && !text.ends_with('\n') {
         text.push('\n');
     }
-    text.push_str(&format!("/{rel}\n"));
+    text.push_str(&format!("/{}\n", exclude_pattern(&format!("{prefix}{rel}"))));
     if let Some(dir) = exclude.parent() {
         std::fs::create_dir_all(dir)?;
     }
     std::fs::write(&exclude, text)?;
     Ok(" (added to .git/info/exclude, so git ignores it without a commit)".into())
+}
+
+/// A path as a gitignore pattern that matches only itself: wildcards and spaces escaped.
+fn exclude_pattern(path: &str) -> String {
+    let mut out = String::new();
+    for c in path.chars() {
+        if "\\*?[ ".contains(c) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// The owner's one command for a project's folder: start the agent there. Everything else is
@@ -614,6 +646,43 @@ mod tests {
         assert!(!is_ours("/usr/bin/notflow hello --token-file /t"));
         assert!(is_ours("/home/v/.local/bin/flow sync --token-file /t"));
         assert!(!is_ours("echo agentflow hello --token-file"));
+    }
+
+    /// T-183: a project folder inside a repository is part of that repository.
+    #[test]
+    fn a_subfolder_of_a_repository_gets_no_repository_of_its_own() {
+        let home = tempfile::tempdir().unwrap();
+        let outer = home.path().join("mono");
+        std::fs::create_dir_all(outer.join("my app")).unwrap();
+        let out = std::process::Command::new("git").arg("-C").arg(&outer).args(["init", "-q"]).output().unwrap();
+        assert!(out.status.success());
+        let p = NewProject { name: "App".into(), slug: "app".into(), ..Default::default() };
+        let folder = outer.join("my app");
+        let done = create_files(
+            &p,
+            &folder,
+            "af_prj_x",
+            &home.path().join("tokens"),
+            &home.path().join("claude"),
+            "https://f",
+        )
+        .unwrap();
+        assert!(!folder.join(".git").exists(), "a nested repository was made: {:?}", done.steps);
+        assert!(done.steps.iter().any(|s| s.contains("in the git repository at")), "{:?}", done.steps);
+        // Its setup stays out of the repository it's in; the rest of the folder, and the top's
+        // own files of the same names, don't.
+        std::fs::write(folder.join("main.rs"), "").unwrap();
+        std::fs::write(outer.join(".mcp.json"), "{}").unwrap();
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&outer)
+            .args(["status", "--porcelain", "--untracked-files=all"])
+            .output()
+            .unwrap();
+        let status = String::from_utf8_lossy(&out.stdout);
+        let mut lines: Vec<&str> = status.lines().collect();
+        lines.sort_unstable();
+        assert_eq!(lines, ["?? \"my app/main.rs\"", "?? .mcp.json"], "{status}");
     }
 
     #[test]
