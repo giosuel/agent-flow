@@ -768,7 +768,8 @@ pub struct RemoteArgs {
     #[arg(long, default_value = ".")]
     pub dir: PathBuf,
     /// Run it in the builder's home instead of the checkout, to install tools the project needs
-    /// (rustup, Go, Node…): `flow remote --setup -- sh -c '…'`. Logged on both sides.
+    /// (rustup, Go, Node…): `flow remote --setup --name "Install the tools" -- sh -c '…'`. Logged on
+    /// both sides.
     #[arg(long)]
     pub setup: bool,
     /// Cancel jobs of this project instead (by number, e.g. `flow remote --cancel 338`): they stop
