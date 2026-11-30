@@ -3,8 +3,8 @@
 //! A builder connects itself to the server (`agentflow-builder`, see `crate::builders`); SSH
 //! builders are gone (the owner, 2026-11-17: "can we remove SSH builders overall? like even the
 //! option to have one"). AgentFlow brings the project's work folder there to the agent's snapshot,
-//! queues and starts the job when the machine has room, streams its output to the agent, the job's
-//! page and the Log, and sends results back.
+//! queues and starts the job when the machine has room, streams its output to the agent and the
+//! job's page (the Log gets its start and its end), and sends results back.
 //!
 //! The owner, 2026-11-11: "lets make sure cache is used effectively and as little as possible is
 //! rebuilt or moved over the network all the time" and "lets make it so the cap is dynamic, based
@@ -1049,13 +1049,31 @@ pub fn line_severity(line: &str) -> &'static str {
     }
 }
 
-/// Output lines as Log entries, a batch at a time.
+/// The most of a job's output kept, in bytes: a job that prints without end (`yes`) mustn't fill
+/// the disk production shares. Past it only errors and AgentFlow's own notes are kept, up to
+/// OUTPUT_TAIL more, so the end still says how it went.
+pub const MAX_OUTPUT: u64 = 32 << 20;
+const OUTPUT_TAIL: u64 = 1 << 20;
+/// The longest line kept whole (a failed `assert_eq!` on a large value prints one line of
+/// hundreds of KB); longer ones are cut.
+pub const MAX_LINE: usize = 64 * 1024;
+/// A job's output is kept this long after it ended (the daily cleanup, `remove_old_output`).
+pub const OUTPUT_KEPT_DAYS: i64 = 30;
+
+/// A job's output: its file, the one copy (`flow remote` and the job's page read it), the counts
+/// in its row, and the lines worth seeing in its Log entry. Before, each line was a Log entry of
+/// its own too, kept for good (T-180).
 struct Out {
     file: tokio::fs::File,
-    batch: Vec<(String, &'static str)>,
+    /// Bytes in the file (MAX_OUTPUT).
+    bytes: u64,
+    /// The file has reached MAX_OUTPUT and said so.
+    cut: bool,
     lines: i64,
     warnings: i64,
     errors: i64,
+    /// `lines` when the row last had it.
+    flushed: i64,
     /// The lines worth seeing in the Log's entry, numbered: the first few, warnings and errors, the
     /// last few.
     highlights: Vec<(i64, String)>,
@@ -1064,14 +1082,49 @@ struct Out {
 }
 
 impl Out {
+    /// Output going on into `file`, which holds `bytes` and `lines` already.
+    fn new(file: tokio::fs::File, bytes: u64, lines: i64) -> Self {
+        Out {
+            file,
+            bytes,
+            cut: bytes >= MAX_OUTPUT,
+            lines,
+            warnings: 0,
+            errors: 0,
+            flushed: lines,
+            highlights: Vec::new(),
+            first: Vec::new(),
+            last: Default::default(),
+        }
+    }
+
     async fn line(&mut self, text: &str) {
-        let _ = self.file.write_all(format!("{text}\n").as_bytes()).await;
+        // Secrets never reach the file, the agent's terminal, the job's page or the Log (05-9).
+        let text = keepable(text);
+        let text = text.as_str();
         let sev = line_severity(text);
         self.lines += 1;
         match sev {
             "error" => self.errors += 1,
             "warn" => self.warnings += 1,
             _ => {}
+        }
+        let size = text.len() as u64 + 1;
+        let keep = if self.bytes + size <= MAX_OUTPUT {
+            true
+        } else {
+            if !self.cut {
+                self.cut = true;
+                self.write(&note(&format!(
+                    "the output passed {} MB: from here on only errors and AgentFlow's notes are kept",
+                    MAX_OUTPUT >> 20
+                )))
+                .await;
+            }
+            (sev == "error" || text.starts_with("· ")) && self.bytes + size <= MAX_OUTPUT + OUTPUT_TAIL
+        };
+        if keep {
+            self.write(text).await;
         }
         let n = self.lines;
         if sev != "info" && self.highlights.len() < 40 {
@@ -1084,8 +1137,26 @@ impl Out {
         if self.last.len() > 4 {
             self.last.pop_front();
         }
-        self.batch.push((text.to_owned(), sev));
     }
+
+    async fn write(&mut self, text: &str) {
+        if self.file.write_all(format!("{text}\n").as_bytes()).await.is_ok() {
+            self.bytes += text.len() as u64 + 1;
+        }
+    }
+}
+
+/// A line as it's kept: secrets redacted, and cut at MAX_LINE (on a character's edge), so no line
+/// is longer than a read of the output (02-2). Redacted before the cut, so a token the cut would
+/// split goes whole; the margin bounds the work on a line of megabytes.
+fn keepable(text: &str) -> String {
+    let edge = |s: &str, max: usize| (0..=max.min(s.len())).rev().find(|i| s.is_char_boundary(*i)).unwrap_or(0);
+    let head = &text[..edge(text, MAX_LINE + 256)];
+    let redacted = crate::activity::redact(head);
+    if head.len() == text.len() && redacted.len() <= MAX_LINE {
+        return redacted;
+    }
+    format!("{} … (line cut: {} KB)", &redacted[..edge(&redacted, MAX_LINE)], text.len() >> 10)
 }
 
 /// A note of AgentFlow's own in the job's output (dimmed on the page): "· synced …".
@@ -1093,39 +1164,20 @@ fn note(text: &str) -> String {
     format!("· {} {text}", crate::util::fmt_utc(now_ms()).get(11..19).unwrap_or(""))
 }
 
+/// The job's counts into its row, for its page and `flow remote` (each second while it runs).
 async fn flush(state: &crate::web::AppState, job: &Job, out: &mut Out) {
-    if out.batch.is_empty() {
+    if out.lines == out.flushed {
         return;
     }
-    let lines = std::mem::take(&mut out.batch);
-    let (project, target, actor) = (job.project.clone(), job.target(), job.project.clone());
+    out.flushed = out.lines;
     let counts = (out.lines, out.warnings, out.errors, job.id);
     let r = state
         .db
         .call(move |c| {
-            let tx = c.unchecked_transaction()?;
-            for (text, sev) in &lines {
-                let e = crate::activity::Entry {
-                    actor_kind: "project".into(),
-                    actor: actor.clone(),
-                    project: Some(project.clone()),
-                    via: crate::activity::Via::Build,
-                    action: crate::activity::Action::Output,
-                    summary: crate::activity::clip(&crate::activity::redact(text), 300),
-                    target: Some(target.clone()),
-                    status: None,
-                    duration_ms: None,
-                    ip: None,
-                    detail: None,
-                    severity: sev,
-                };
-                crate::activity::write_conn(&tx, &e)?;
-            }
-            tx.execute(
+            c.execute(
                 "UPDATE remote_jobs SET lines = ?1, warnings = ?2, errors = ?3 WHERE id = ?4",
                 params![counts.0, counts.1, counts.2, counts.3],
             )?;
-            tx.commit()?;
             Ok(())
         })
         .await;
@@ -1154,16 +1206,7 @@ async fn run_job(state: crate::web::AppState, server: BuildServer, job: Job, thr
             return;
         }
     };
-    let mut out = Out {
-        file,
-        batch: Vec::new(),
-        lines: 0,
-        warnings: 0,
-        errors: 0,
-        highlights: Vec::new(),
-        first: Vec::new(),
-        last: Default::default(),
-    };
+    let mut out = Out::new(file, 0, 0);
     let started = crate::activity::Entry {
         actor_kind: "project".into(),
         actor: job.project.clone(),
@@ -1314,7 +1357,12 @@ async fn stream_daemon(
 /// finishes as any other (the builder kept what it said meanwhile and sends it now).
 async fn resume_job(state: crate::web::AppState, server: BuildServer, job: Job, rid: u64) {
     let path = log_path(&state.config.data_dir(), job.id);
-    let before = tokio::fs::read_to_string(&path).await.unwrap_or_default().lines().count() as i64;
+    // Where it was: the file's bytes (MAX_OUTPUT keeps it small) and lines, or the row's count when
+    // the file was cut.
+    let (bytes, newlines) = tokio::fs::read(&path)
+        .await
+        .map(|b| (b.len() as u64, b.iter().filter(|c| **c == b'\n').count() as i64))
+        .unwrap_or_default();
     let file = match tokio::fs::OpenOptions::new().append(true).create(true).open(&path).await {
         Ok(f) => f,
         Err(e) => {
@@ -1322,16 +1370,9 @@ async fn resume_job(state: crate::web::AppState, server: BuildServer, job: Job, 
             return;
         }
     };
-    let mut out = Out {
-        file,
-        batch: Vec::new(),
-        lines: before,
-        warnings: 0,
-        errors: 0,
-        highlights: Vec::new(),
-        first: Vec::new(),
-        last: Default::default(),
-    };
+    let mut out = Out::new(file, bytes, newlines.max(job.lines));
+    // Its counts go on from the row's, not from 0.
+    (out.warnings, out.errors) = (job.warnings, job.errors);
     out.line(&note("AgentFlow restarted; following the job again")).await;
     let events = crate::builders::hub().adopt(&server.name, rid);
     let code = follow(&state, &server, &job, rid, events, &mut out).await;
@@ -1587,7 +1628,7 @@ async fn finish(state: &crate::web::AppState, job: &Job, st: &str, reason: &str,
 }
 
 /// The job's entry in the Log: its result, and the lines worth seeing (the start, warnings and
-/// errors, the end); every line is an entry of its own too.
+/// errors, the end), each cut as the Log cuts a summary; the whole output is the job's file.
 async fn log_finish(state: &crate::web::AppState, job: &Job, st: &str, code: Option<i64>, out: &Out) {
     let started = job.started_at.unwrap_or(job.created_at);
     let took = {
@@ -1630,7 +1671,7 @@ async fn log_finish(state: &crate::web::AppState, job: &Job, st: &str, code: Opt
         duration_ms: Some(now_ms() - started),
         ip: None,
         detail: Some(
-            serde_json::json!({"job": job.id, "lines": lines.iter().map(|l| crate::activity::redact(l)).collect::<Vec<_>>()}),
+            serde_json::json!({"job": job.id, "lines": lines.iter().map(|l| crate::activity::clip(l, 300)).collect::<Vec<_>>()}),
         ),
         severity: if st == "done" || st == "cancelled" {
             if out.warnings > 0 { "warn" } else { "info" }
@@ -1683,10 +1724,76 @@ pub fn read_output(data_dir: &Path, id: i64, after: u64, max: u64) -> (String, u
     }
     let mut buf = Vec::new();
     let _ = f.take(max).read_to_end(&mut buf);
-    // Only whole lines.
-    let end = buf.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+    // Only whole lines. A line that fills the whole read is cut there (on a character's edge), or
+    // nothing after it would ever be read (02-2); `keepable` keeps new lines shorter than a read.
+    let end = match buf.iter().rposition(|b| *b == b'\n') {
+        Some(i) => i + 1,
+        None if buf.len() as u64 == max => match std::str::from_utf8(&buf) {
+            Err(e) if e.error_len().is_none() && e.valid_up_to() > 0 => e.valid_up_to(),
+            _ => buf.len(),
+        },
+        None => 0,
+    };
     buf.truncate(end);
-    (String::from_utf8_lossy(&buf).into_owned(), after + end as u64)
+    let mut text = String::from_utf8_lossy(&buf).into_owned();
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    (text, after + end as u64)
+}
+
+/// How many lines a job's output has before byte `at` (its page numbers a tail as in the whole).
+pub fn lines_before(data_dir: &Path, id: i64, at: u64) -> usize {
+    use std::io::Read;
+    let Ok(f) = std::fs::File::open(log_path(data_dir, id)) else { return 0 };
+    let (mut r, mut buf, mut n) = (f.take(at), vec![0u8; 256 * 1024], 0);
+    while let Ok(k) = r.read(&mut buf) {
+        if k == 0 {
+            break;
+        }
+        n += buf[..k].iter().filter(|b| **b == b'\n').count();
+    }
+    n
+}
+
+/// Removes the output of jobs that ended more than OUTPUT_KEPT_DAYS ago (T-180). A job that hasn't
+/// ended keeps its file whatever its age: `flow remote` and a restarted AgentFlow read on from it.
+/// Also the Log's entries of single lines, from before the file was the one copy, as old. Returns
+/// how many files went.
+pub fn remove_old_output(conn: &Connection, data_dir: &Path, now: i64) -> anyhow::Result<usize> {
+    let cutoff = now - OUTPUT_KEPT_DAYS * 86_400_000;
+    let mut removed = 0;
+    if let Ok(dir) = std::fs::read_dir(data_dir.join("remote").join("jobs")) {
+        for e in dir.flatten() {
+            let name = e.file_name();
+            let Some(id) = name.to_str().and_then(|n| n.strip_suffix(".log")).and_then(|n| n.parse::<i64>().ok())
+            else {
+                continue;
+            };
+            let ended: Option<i64> = conn
+                .query_row(
+                    "SELECT COALESCE(finished_at, created_at) FROM remote_jobs
+                     WHERE id = ?1 AND state IN ('done', 'failed', 'cancelled')",
+                    [id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if ended.is_some_and(|t| t < cutoff) && std::fs::remove_file(e.path()).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    // A batch at a time, so the database isn't held long; what's left goes next time.
+    for _ in 0..20 {
+        let n = conn.execute(
+            "DELETE FROM log WHERE seq IN (SELECT seq FROM log WHERE action = 'output' AND at < ?1 LIMIT 50000)",
+            [cutoff],
+        )?;
+        if n < 50000 {
+            break;
+        }
+    }
+    Ok(removed)
 }
 
 #[cfg(test)]
@@ -1705,6 +1812,68 @@ mod tests {
         assert!(f.contains_key(&1));
         orphans(&mut f, &[2], FORGET_FOLLOWED_MS + 1);
         assert!(!f.contains_key(&1));
+    }
+
+    /// 02-2: a line longer than one read doesn't stop the output: it comes cut, on a character's
+    /// edge, and what follows it comes too.
+    #[test]
+    fn a_line_longer_than_a_read_doesnt_stop_the_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = log_path(dir.path(), 1);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        let long = format!("a{}", "é".repeat(150 * 1024));
+        std::fs::write(&p, format!("{long}\nerror: the end\n")).unwrap();
+        let (mut after, mut seen) = (0, String::new());
+        for _ in 0..4 {
+            let (text, next) = read_output(dir.path(), 1, after, 256 * 1024);
+            seen.push_str(&text);
+            after = next;
+        }
+        assert!(seen.ends_with("\nerror: the end\n"), "stuck at byte {after}, {} bytes shown", seen.len());
+        assert!(!seen.contains('\u{fffd}'), "cut inside a character");
+        assert_eq!(seen.replace('\n', ""), format!("{long}error: the end"));
+        // A line still being written isn't shown half.
+        std::fs::write(&p, "done\nhalf").unwrap();
+        assert_eq!(read_output(dir.path(), 1, 0, 256 * 1024), ("done\n".to_owned(), 5));
+    }
+
+    /// T-180, 05-9, 02-2: what a job prints is kept once, in its file: secrets redacted, a line cut
+    /// at MAX_LINE, the file at MAX_OUTPUT, past which only errors and AgentFlow's notes go on.
+    /// Every line is counted.
+    #[tokio::test]
+    async fn output_is_kept_redacted_and_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = log_path(dir.path(), 1);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        let mut out = Out::new(tokio::fs::File::create(&p).await.unwrap(), 0, 0);
+        let token = crate::util::new_secret("af_prj_");
+        out.line(&format!("TOKEN={token}")).await;
+        out.line(&format!("{} {token} {}", "x".repeat(MAX_LINE - 20), "z".repeat(100))).await;
+        // Most of the way to the cap at once, as a resumed job's file.
+        out.bytes = MAX_OUTPUT - 100;
+        out.line(&"y".repeat(50)).await;
+        out.line(&"y".repeat(50)).await;
+        out.line("plain, past the cap").await;
+        out.line("error: kept past the cap").await;
+        out.line(&note("exit code 101")).await;
+        out.file.flush().await.unwrap();
+        let text = std::fs::read_to_string(&p).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], "TOKEN=[redacted]");
+        assert!(!text.contains(&token));
+        let cut = lines[1];
+        assert!(cut.len() <= MAX_LINE + 40, "{}", cut.len());
+        assert!(cut.ends_with("x [redacted] zzzzzzzz … (line cut: 64 KB)"), "{}", &cut[cut.len() - 60..]);
+        assert_eq!(lines[2], "y".repeat(50));
+        assert!(lines[3].ends_with("the output passed 32 MB: from here on only errors and AgentFlow's notes are kept"));
+        assert_eq!(lines[4], "error: kept past the cap");
+        assert!(lines[5].ends_with("exit code 101") && lines.len() == 6, "{:?}", &lines[2..]);
+        assert_eq!((out.lines, out.errors), (7, 1), "what isn't kept is counted");
+        // A job printing errors without end stops growing the file too.
+        for _ in 0..2000 {
+            out.line(&format!("error: {}", "e".repeat(1000))).await;
+        }
+        assert!(out.bytes <= MAX_OUTPUT + OUTPUT_TAIL && out.bytes > MAX_OUTPUT + OUTPUT_TAIL - 1100, "{}", out.bytes);
     }
 
     #[test]

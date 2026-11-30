@@ -505,6 +505,12 @@ fn spawn_archiver(state: AppState) {
             {
                 tracing::info!("removed {n} unused blobs ({} MB) and {results} old jobs' results", bytes >> 20);
             }
+            let data = state.config.data_dir();
+            match state.db.call(move |c| crate::remote::remove_old_output(c, &data, now)).await {
+                Ok(0) => {}
+                Ok(n) => tracing::info!("removed the output of {n} jobs that ended a month ago"),
+                Err(e) => tracing::warn!("removing old jobs' output: {e:#}"),
+            }
             beat.round();
         }
     });

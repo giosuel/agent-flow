@@ -186,7 +186,9 @@ const SECRET_PREFIXES: &[&str] = &[
     "af_prj_",
     "af_adm_",
     "af_lnk_",
-    "af_ses_", // AgentFlow
+    "af_ses_",
+    "af_bld_",
+    "af_apv_", // AgentFlow (builders' tokens and approvals' poll secrets too: 01-7)
     "ghp_",
     "gho_",
     "ghu_",
@@ -274,6 +276,10 @@ mod tests {
         assert_eq!(redact(&format!("TOKEN={t};x_{t}")), "TOKEN=[redacted];[redacted]");
         assert_eq!(redact("key sk-ant-api03-abcdefghijklmnopqrstuv end"), "key [redacted] end");
         assert_eq!(redact("AKIAABCDEFGHIJKLMNOP"), "[redacted]");
+        // Every kind of AgentFlow's own secrets.
+        for prefix in ["af_dev_", "af_prj_", "af_adm_", "af_bld_", "af_lnk_", "af_ses_", "af_apv_"] {
+            assert_eq!(redact(&crate::util::new_secret(prefix)), "[redacted]", "{prefix}");
+        }
         let pem = "a\n-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaA\n-----END OPENSSH PRIVATE KEY-----\nb";
         assert_eq!(redact(pem), "a\n[redacted private key]\nb");
         let mut v = serde_json::json!({"features": [format!("Login: use {t}")]});

@@ -248,6 +248,40 @@ fn handle(me: Arc<Builder>, req: Request) {
 /// The most of a script's output kept for a whole answer.
 const MAX_OUTPUT: usize = 4 * 1024 * 1024;
 
+/// The longest line a job's output sends whole; a longer one goes in pieces, so a job printing
+/// without newlines neither grows the builder's memory nor needs a message larger than the server
+/// takes (02-2).
+const MAX_LINE: usize = 64 * 1024;
+
+/// The next line of a stream (without its newline), cut at MAX_LINE; None at its end. Bytes that
+/// aren't UTF-8 are replaced, not an error: that ended the job's output while the job ran on,
+/// stuck writing into a pipe nobody read. Cancel-safe: what was read stays in `buf`.
+async fn next_line<R: tokio::io::AsyncBufRead + Unpin>(
+    r: &mut R,
+    buf: &mut Vec<u8>,
+) -> std::io::Result<Option<String>> {
+    if buf.len() < MAX_LINE {
+        let n = (&mut *r).take((MAX_LINE - buf.len()) as u64).read_until(b'\n', buf).await?;
+        if n == 0 && buf.is_empty() {
+            return Ok(None);
+        }
+    }
+    let mut line = std::mem::take(buf);
+    if line.last() == Some(&b'\n') {
+        line.pop();
+        if line.last() == Some(&b'\r') {
+            line.pop();
+        }
+    } else if let Err(e) = std::str::from_utf8(&line)
+        && e.error_len().is_none()
+        && e.valid_up_to() > 0
+    {
+        // Cut inside a character: its first bytes start the next piece.
+        *buf = line.split_off(e.valid_up_to());
+    }
+    Ok(Some(String::from_utf8_lossy(&line).into_owned()))
+}
+
 async fn sh(me: &Arc<Builder>, id: u64, script: &str, stream: bool, timeout_s: u64) -> anyhow::Result<Reply> {
     let mut cmd = tokio::process::Command::new("sh");
     cmd.arg("-s")
@@ -283,18 +317,18 @@ async fn sh(me: &Arc<Builder>, id: u64, script: &str, stream: bool, timeout_s: u
     }
     let (tx, mut stop) = tokio::sync::oneshot::channel();
     me.kills.lock().unwrap_or_else(|e| e.into_inner()).insert(id, tx);
-    let mut out = tokio::io::BufReader::new(so).lines();
-    let mut err = tokio::io::BufReader::new(se).lines();
+    let (mut out, mut err) = (tokio::io::BufReader::new(so), tokio::io::BufReader::new(se));
+    let (mut out_buf, mut err_buf) = (Vec::new(), Vec::new());
     let mut err_open = true;
     let mut last_err = VecDeque::new();
     let status = loop {
         tokio::select! {
-            l = out.next_line() => match l {
+            l = next_line(&mut out, &mut out_buf) => match l {
                 Ok(Some(text)) => me.out.push(Reply::Line { re: id, text, err: false }),
                 _ => {
                     // stdout is done: what stderr still holds comes before the end.
                     while err_open {
-                        match tokio::time::timeout(Duration::from_secs(5), err.next_line()).await {
+                        match tokio::time::timeout(Duration::from_secs(5), next_line(&mut err, &mut err_buf)).await {
                             Ok(Ok(Some(text))) => {
                                 last_err.push_back(text.clone());
                                 if last_err.len() > 20 { last_err.pop_front(); }
@@ -306,7 +340,7 @@ async fn sh(me: &Arc<Builder>, id: u64, script: &str, stream: bool, timeout_s: u
                     break child.wait().await.ok();
                 }
             },
-            l = err.next_line(), if err_open => match l {
+            l = next_line(&mut err, &mut err_buf), if err_open => match l {
                 Ok(Some(text)) => {
                     last_err.push_back(text.clone());
                     if last_err.len() > 20 { last_err.pop_front(); }
@@ -637,5 +671,27 @@ mod tests {
         let m = snapshot(vec![entry("assets/x", &readme)], vec![link("assets", "crates")]);
         assert!(sync(&me, "work", &m, "", "", "").is_err());
         assert!(!work.join("crates/x").exists());
+    }
+
+    /// 02-2: a job's lines come whole up to MAX_LINE, longer ones in pieces that don't split a
+    /// character, and bytes that aren't UTF-8 don't end the output.
+    #[tokio::test]
+    async fn long_and_odd_lines_come_in_pieces() {
+        let wide = format!("a{}", "é".repeat(MAX_LINE / 2));
+        let mut data = b"short\r\n".to_vec();
+        data.extend(vec![b'x'; MAX_LINE + 10]);
+        data.push(b'\n');
+        data.extend(wide.as_bytes());
+        data.extend(b"\n\xff not utf-8\nno newline at the end");
+        let (mut r, mut buf, mut got) = (tokio::io::BufReader::new(&data[..]), Vec::new(), Vec::new());
+        while let Some(l) = next_line(&mut r, &mut buf).await.unwrap() {
+            got.push(l);
+        }
+        assert_eq!(got.len(), 7, "{:?}", got.iter().map(String::len).collect::<Vec<_>>());
+        assert_eq!(got[0], "short");
+        assert_eq!((got[1].len(), got[2].as_str()), (MAX_LINE, "xxxxxxxxxx"));
+        assert_eq!(format!("{}{}", got[3], got[4]), wide, "cut between characters");
+        assert_eq!(got[5], "\u{fffd} not utf-8");
+        assert_eq!(got[6], "no newline at the end");
     }
 }

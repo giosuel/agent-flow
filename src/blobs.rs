@@ -44,6 +44,39 @@ pub const MAX_BLOB: u64 = 512 * 1024 * 1024;
 /// The most a pack may unpack to, all blobs together.
 pub const MAX_PACK: u64 = 8 * 1024 * 1024 * 1024;
 
+/// The disk would have less free than the floor other projects need: refused, 507 (T-178).
+#[derive(Debug)]
+pub struct DiskFull;
+
+impl std::fmt::Display for DiskFull {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the server's disk is nearly full; not storing it")
+    }
+}
+
+impl std::error::Error for DiskFull {}
+
+/// Bytes free on the disk that holds `dir` (0 when that can't be told).
+pub fn free_bytes(dir: &Path) -> u64 {
+    rustix::fs::statvfs(dir).map(|s| s.f_bavail.saturating_mul(s.f_frsize)).unwrap_or(0)
+}
+
+/// Marks a blob used now (gc keeps what's used), unless it was within the hour. False if it isn't
+/// there.
+fn touch(path: &Path) -> bool {
+    let Ok(m) = std::fs::metadata(path) else { return false };
+    if !m.is_file() {
+        return false;
+    }
+    let hour = std::time::Duration::from_secs(3600);
+    m.modified().is_ok_and(|t| t.elapsed().is_ok_and(|e| e < hour))
+        || std::fs::File::options()
+            .write(true)
+            .open(path)
+            .and_then(|f| f.set_modified(std::time::SystemTime::now()))
+            .is_ok()
+}
+
 pub fn check_sha(sha: &str) -> anyhow::Result<()> {
     if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) {
         bail!("{sha:?} isn't a SHA-256");
@@ -104,13 +137,9 @@ impl Store {
     pub fn put(&self, sha: &str, data: &mut impl Read) -> anyhow::Result<()> {
         check_sha(sha)?;
         let dest = self.path(sha);
-        if dest.is_file() {
+        // Used again: it stays (see gc). One gc took meanwhile is written anew.
+        if touch(&dest) {
             std::io::copy(&mut data.take(MAX_BLOB + 1), &mut std::io::sink())?;
-            // Used again: it stays (see gc).
-            let _ = std::fs::File::options()
-                .write(true)
-                .open(&dest)
-                .and_then(|f| f.set_modified(std::time::SystemTime::now()));
             return Ok(());
         }
         let dir = dest.parent().context("a blob's folder")?;
@@ -139,9 +168,12 @@ impl Store {
         Ok(())
     }
 
-    /// The hashes of `wanted` this store doesn't have.
+    /// The hashes of `wanted` this store doesn't have. Those it has are used now: a file that
+    /// hasn't changed in weeks is in every job's snapshot but never uploaded again, and gc took it
+    /// from under the jobs (07-8).
     pub fn missing<'a>(&self, wanted: impl IntoIterator<Item = &'a str>) -> Vec<String> {
-        let mut v: Vec<String> = wanted.into_iter().filter(|s| !self.has(s)).map(str::to_owned).collect();
+        let mut v: Vec<String> =
+            wanted.into_iter().filter(|s| check_sha(s).is_err() || !touch(&self.path(s))).map(str::to_owned).collect();
         v.sort();
         v.dedup();
         v
@@ -154,6 +186,7 @@ impl Store {
         for sha in shas {
             check_sha(sha)?;
             let path = self.path(sha);
+            touch(&path);
             let mut f = std::fs::File::open(&path).with_context(|| format!("blob {sha} isn't here"))?;
             let mut h = tar::Header::new_gnu();
             h.set_size(f.metadata()?.len());
@@ -167,6 +200,11 @@ impl Store {
 
     /// Takes in a pack, checking every blob against its name. Returns how many arrived.
     pub fn unpack(&self, input: impl Read) -> anyhow::Result<usize> {
+        self.unpack_keeping(input, 0)
+    }
+
+    /// `unpack`, stopping with DiskFull before a blob would leave less than `keep_free` bytes free.
+    pub fn unpack_keeping(&self, input: impl Read, keep_free: u64) -> anyhow::Result<usize> {
         let dec = zstd::stream::read::Decoder::new(input)?;
         let mut tar = tar::Archive::new(dec);
         let mut n = 0;
@@ -176,6 +214,9 @@ impl Store {
             total += e.size();
             if total > MAX_PACK {
                 bail!("the pack unpacks to more than {} GB", MAX_PACK >> 30);
+            }
+            if keep_free > 0 && free_bytes(&self.dir) < keep_free.saturating_add(e.size()) {
+                return Err(DiskFull.into());
             }
             let name = e.path()?.to_string_lossy().to_string();
             self.put(&name, &mut e)?;
@@ -272,6 +313,37 @@ mod tests {
         pack_bytes(&[(sha_of(b"x"), b"y".to_vec())], &mut bad).unwrap();
         assert!(sb.unpack(bad.as_slice()).is_err());
         assert!(check_sha("../../etc/passwd").is_err());
+        // T-178: not below the free-space floor.
+        let c = tempfile::tempdir().unwrap();
+        let err = Store::new(c.path()).unpack_keeping(pack.as_slice(), u64::MAX / 4).unwrap_err();
+        assert!(err.downcast_ref::<DiskFull>().is_some(), "{err:#}");
+    }
+
+    /// 07-8: a blob jobs use is used, though nobody uploads it again: asking which are missing, or
+    /// packing it for a builder, keeps it from gc; one gc took is written again.
+    #[test]
+    fn blobs_in_use_stay() {
+        let d = tempfile::tempdir().unwrap();
+        let st = Store::new(d.path());
+        let data = b"unchanged for weeks\n".to_vec();
+        let sha = sha_of(&data);
+        st.put(&sha, &mut data.as_slice()).unwrap();
+        let weeks = std::time::Duration::from_secs(14 * 86400);
+        let age = || {
+            let f = std::fs::File::options().write(true).open(st.path(&sha)).unwrap();
+            f.set_modified(std::time::SystemTime::now() - 2 * weeks).unwrap();
+        };
+        age();
+        assert!(st.missing([sha.as_str()]).is_empty());
+        assert_eq!(st.gc(weeks).0, 0, "asked for: used");
+        age();
+        st.pack(std::slice::from_ref(&sha), std::io::sink()).unwrap();
+        assert_eq!(st.gc(weeks).0, 0, "sent to a builder: used");
+        age();
+        assert_eq!(st.gc(weeks).0, 1, "unused for weeks: gone");
+        assert_eq!(st.missing([sha.as_str()]), vec![sha.clone()]);
+        st.put(&sha, &mut data.as_slice()).unwrap();
+        assert!(st.has(&sha), "written again");
     }
 
     #[test]

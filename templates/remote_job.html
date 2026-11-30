@@ -17,10 +17,10 @@
       <span class="grow"></span>
       <label class="check ndoc-wrap"><input type="checkbox" class="cv-wrap"> Wrap long lines</label>
       <button type="button" class="ibtn flat" data-copy-from="job-log" title="Copy the output" aria-label="Copy the output">{{ crate::web::icons::icon("copy")|safe }}</button>
-      <a class="act hide-phone" href="/log?q=target:job-{{ job.id }}&amp;range=all" title="Every line is in the Log too">In the Log</a>
+      <a class="act hide-phone" href="/machines/jobs/{{ job.id }}/output.txt" title="The whole output as text">Whole output</a>
     </div>
-    <div class="codeview cv-scroll" id="job-log" role="log" aria-live="polite" aria-label="The job's output" data-job="{{ job.id }}" data-next="{{ next }}" data-n="{{ lines.len() }}" data-done="{% if job.is_finished() %}1{% endif %}">{% for (n, cls, line) in lines %}<span class="cv-n">{{ n }}</span><span class="cv-t{% if !cls.is_empty() %} {{ cls }}{% endif %}">{{ line }}</span>{% endfor %}</div>
-    {% if lines.is_empty() %}<p class="ndoc-body sub" id="job-empty">{% if job.is_finished() %}It printed nothing.{% else %}Nothing yet; lines show here as they come.{% endif %}</p>{% endif %}
+    <div class="codeview cv-scroll" id="job-log" role="log" aria-live="polite" aria-label="The job's output" data-job="{{ job.id }}" data-next="{{ next }}" data-n="{{ last }}" data-done="{% if job.is_finished() %}1{% endif %}">{% for (n, cls, line) in lines %}<span class="cv-n">{% if let Some(n) = n %}{{ n }}{% endif %}</span><span class="cv-t{% if !cls.is_empty() %} {{ cls }}{% endif %}">{{ line }}</span>{% endfor %}</div>
+    {% if lines.is_empty() %}<p class="ndoc-body sub" id="job-empty">{% if removed %}Its output was removed {{ crate::remote::OUTPUT_KEPT_DAYS }} days after it ended.{% else if job.is_finished() %}It printed nothing.{% else %}Nothing yet; lines show here as they come.{% endif %}</p>{% endif %}
   </section>
 
   <aside class="nside">
