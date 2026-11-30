@@ -250,7 +250,7 @@ async fn press(state: &AppState, actor: &Actor, ip: &ClientIp, id: i64, hash: &s
         let started = std::time::Instant::now();
         let result = actions::execute(&claimed).await;
         let ok = result.ok;
-        let a = claimed.clone();
+        let (a, who) = (claimed.clone(), actor2.name());
         let summary = format!(
             "pressed \"{}\": {}",
             a.label,
@@ -259,7 +259,7 @@ async fn press(state: &AppState, actor: &Actor, ip: &ClientIp, id: i64, hash: &s
         let record = state2
             .db
             .call(move |c| {
-                actions::finish(c, &a, &result)?;
+                actions::finish(c, &a, &result, &who)?;
                 records::get(c, a.record_id)
             })
             .await?;
