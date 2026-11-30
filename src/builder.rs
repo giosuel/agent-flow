@@ -489,6 +489,19 @@ fn plain_git_config(git_dir: &Path) -> Vec<String> {
     removed
 }
 
+/// A folder on the way to `rel` in a work folder that is a link, if one is: nothing is written,
+/// made or deleted through it. The snapshot's own links are checked before (none has anything
+/// beyond it); this is for what is on disk without the state knowing: a link of a sync that
+/// failed halfway, or one a job's command left.
+fn link_on_the_way(dir: &Path, rel: &str) -> Option<PathBuf> {
+    let mut folders: Vec<&Path> = Path::new(rel).ancestors().skip(1).filter(|a| !a.as_os_str().is_empty()).collect();
+    folders.reverse();
+    folders
+        .into_iter()
+        .find(|a| dir.join(a).symlink_metadata().is_ok_and(|md| md.file_type().is_symlink()))
+        .map(Path::to_owned)
+}
+
 /// Brings a work folder to a snapshot: writes only files whose content changed, makes its links,
 /// deletes files and links the snapshot no longer has (only those an earlier snapshot put there;
 /// builds stay), and moves git's index to the commit, so `git describe` sees what the agent sees.
@@ -565,6 +578,13 @@ fn sync(
         if same {
             continue;
         }
+        if let Some(link) = link_on_the_way(&dir, &e.path) {
+            bail!(
+                "{} is a link in the work folder, and a folder in the snapshot ({}); remove it there",
+                link.display(),
+                e.path
+            );
+        }
         if let Some(p) = target.parent() {
             std::fs::create_dir_all(p)?;
         }
@@ -576,7 +596,8 @@ fn sync(
         changed += 1;
     }
     for path in before.keys() {
-        if !now.contains_key(path) {
+        // (Not through a link: what lies beyond one isn't the snapshot's to delete.)
+        if !now.contains_key(path) && link_on_the_way(&dir, path).is_none() {
             let file = dir.join(path);
             let _ = std::fs::remove_file(&file);
             changed += 1;
@@ -592,10 +613,21 @@ fn sync(
             }
         }
     }
+    // The state before the links: one of them can fail (a folder with a build's files in its
+    // place), and the links made until then must be known to the next snapshot, which removes
+    // them before it writes anything. A link listed here that wasn't made does no harm.
+    std::fs::write(&state_file, serde_json::to_vec(&now)?)?;
     for l in &m.links {
         let target = dir.join(&l.path);
         if std::fs::read_link(&target).is_ok_and(|t| t == Path::new(&l.target)) {
             continue;
+        }
+        if let Some(link) = link_on_the_way(&dir, &l.path) {
+            bail!(
+                "{} is a link in the work folder, and a folder in the snapshot ({}); remove it there",
+                link.display(),
+                l.path
+            );
         }
         if let Some(p) = target.parent() {
             std::fs::create_dir_all(p)?;
@@ -610,7 +642,6 @@ fn sync(
         std::os::unix::fs::symlink(&l.target, &target).with_context(|| format!("making the link {}", l.path))?;
         changed += 1;
     }
-    std::fs::write(&state_file, serde_json::to_vec(&now)?)?;
     // Git: new commits and tags from the bundle, then the index to the commit (files stay).
     let mut git_ok = false;
     if !m.commit.is_empty() && !shared.is_empty() {
@@ -765,6 +796,45 @@ mod tests {
         let m = snapshot(vec![entry("assets/x", &readme)], vec![link("assets", "crates")]);
         assert!(sync(&me, "work", &m, "", "", "").is_err());
         assert!(!work.join("crates/x").exists());
+
+        // Review of #194, item 1: nor out through another link.
+        let m = snapshot(vec![], vec![link("a/b/up", "../.."), link("y", "a/b/up/../../secret")]);
+        assert!(sync(&me, "work", &m, "", "", "").is_err());
+
+        // Review of #194, item 2: a sync that fails at a link (a folder with files in its place)
+        // still knows the links it made, so the next snapshot isn't written through them.
+        let m = snapshot(vec![entry("README.md", &readme)], vec![]);
+        sync(&me, "work", &m, "", "", "").unwrap();
+        std::fs::create_dir_all(work.join("crates")).unwrap();
+        std::fs::create_dir_all(work.join("out")).unwrap();
+        std::fs::write(work.join("out/built"), "a build's").unwrap();
+        let m = snapshot(vec![entry("README.md", &readme)], vec![link("made", "crates"), link("out", "crates")]);
+        assert!(sync(&me, "work", &m, "", "", "").is_err());
+        assert!(work.join("made").symlink_metadata().unwrap().file_type().is_symlink(), "the first link was made");
+        let m = snapshot(vec![entry("README.md", &readme), entry("made/x", &readme)], vec![]);
+        sync(&me, "work", &m, "", "", "").unwrap();
+        assert!(work.join("made").symlink_metadata().unwrap().file_type().is_dir(), "the link gave way");
+        assert!(!work.join("crates/x").exists(), "written through a link");
+
+        // A link the state doesn't know (a job's command left it): nothing goes through it.
+        let outside = home.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("keep"), "not the snapshot's").unwrap();
+        std::os::unix::fs::symlink(&outside, work.join("left")).unwrap();
+        let m = snapshot(vec![entry("README.md", &readme), entry("left/x", &readme)], vec![]);
+        let e = sync(&me, "work", &m, "", "", "").unwrap_err().to_string();
+        assert!(e.contains("left is a link in the work folder"), "{e}");
+        assert!(!outside.join("x").exists(), "written outside the work folder");
+        // Nor is anything deleted through one: a file of the last snapshot whose folder a job
+        // replaced by a link.
+        std::fs::remove_file(work.join("left")).unwrap();
+        let m = snapshot(vec![entry("README.md", &readme), entry("left/keep", &readme)], vec![]);
+        sync(&me, "work", &m, "", "", "").unwrap();
+        std::fs::remove_dir_all(work.join("left")).unwrap();
+        std::os::unix::fs::symlink(&outside, work.join("left")).unwrap();
+        let m = snapshot(vec![entry("README.md", &readme)], vec![]);
+        sync(&me, "work", &m, "", "", "").unwrap();
+        assert_eq!(std::fs::read_to_string(outside.join("keep")).unwrap(), "not the snapshot's");
     }
 
     /// Review of #198, item 1b: what a job left in the work folder's git doesn't run when the

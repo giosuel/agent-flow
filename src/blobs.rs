@@ -92,6 +92,10 @@ pub fn check_path(p: &str) -> anyhow::Result<()> {
 /// Where a link in a working tree points, as a path inside the tree: its target taken from the
 /// link's folder. A target that is absolute or climbs out of the tree is refused, so a link the
 /// builder makes never leads out of its work folder.
+///
+/// `..` may only come first ("../../README.md", as git's own links are): after a name it would be
+/// counted from the wrong place when that name is itself a link ("a/b/up/../../x" with
+/// `a/b/up -> ../..` is two folders above the tree, and reads as `a/x`).
 pub fn link_inside(path: &str, target: &str) -> anyhow::Result<PathBuf> {
     use std::path::Component;
     check_path(path)?;
@@ -99,14 +103,16 @@ pub fn link_inside(path: &str, target: &str) -> anyhow::Result<PathBuf> {
     if target.is_empty() {
         bail!("{path} is a link to nothing");
     }
+    let mut named = false;
     for c in Path::new(target).components() {
         let inside = match c {
             Component::Normal(n) => {
                 at.push(n);
+                named = true;
                 true
             }
             Component::CurDir => true,
-            Component::ParentDir => at.pop().is_some(),
+            Component::ParentDir => !named && at.pop().is_some(),
             Component::RootDir | Component::Prefix(_) => false,
         };
         if !inside {
@@ -356,5 +362,10 @@ mod tests {
         {
             assert!(link_inside(path, target).is_err(), "{path} -> {target}");
         }
+        // Review of #194, item 1: out through another link. Each reads as inside; with
+        // `a/b/up -> ../..` on disk, `y` is two folders above the tree.
+        assert!(link_inside("a/b/up", "../..").is_ok());
+        assert!(link_inside("y", "a/b/up/../../secret").is_err());
+        assert!(link_inside("sub/y", "x/../y").is_err(), "`..` only comes first");
     }
 }
