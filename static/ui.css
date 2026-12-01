@@ -621,6 +621,40 @@ a.item-row:hover { background: var(--hover-bg); }
 .notice.warn { background: var(--warn-bg); border-color: var(--warn-line); color: var(--warn-ink); }
 .notice.bad { background: var(--bad-bg); border-color: var(--bad-line); color: var(--bad-ink); }
 
+/* ---------------------------------------------------------------- Toast: what a press did
+   ui::toast. It floats bottom right (on the phone above the tab bar, the screen's width), over a
+   dialog too; a second one stacks above the first. A plain or .ok one goes by itself after 5 s, the
+   line along its bottom showing what's left; hovering or focusing it holds it, and so does the tab
+   being in the background. .warn and .bad stay until closed: they say what to do next. What is true
+   of a page, and a form's own error, stay a .notice (the owner, 2026-12-01, D-305: "can we replace
+   all these "notitification" alerts to popups that disappear"). */
+.toasts { position: fixed; z-index: 70; right: var(--sp-6); bottom: var(--sp-6); display: flex; flex-direction: column; align-items: flex-end; gap: var(--sp-2); pointer-events: none; }
+.toast { position: relative; display: flex; align-items: flex-start; gap: 10px; width: min(440px, calc(100vw - 2 * var(--sp-4))); padding: 12px 8px 12px var(--sp-4); border: 1px solid var(--border); border-radius: var(--r-lg); background: var(--hover-bg); box-shadow: var(--shadow-pop); color: var(--ink); font-size: var(--fs-sm); line-height: 1.45; overflow: hidden; pointer-events: auto; animation: toast-in .18s ease-out; }
+.toast > .i { width: var(--ic); height: var(--ic); flex: none; margin-top: 1px; color: var(--muted); }
+.toast > span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.toast a { color: inherit; }
+.toast > .ibtn { --ib: 28px; margin: -4px 0; }
+.toast.ok > .i { color: var(--ok); }
+.toast.warn { background: var(--warn-bg); border-color: var(--warn-line); color: var(--warn-ink); }
+.toast.warn > .i { color: var(--warn); }
+.toast.bad { background: var(--bad-bg); border-color: var(--bad-line); color: var(--bad-ink); }
+.toast.bad > .i { color: var(--bad); }
+.toast.warn > .ibtn, .toast.bad > .ibtn { color: inherit; }
+.toast > .left { position: absolute; left: 0; right: 0; bottom: 0; height: 2px; background: var(--muted); opacity: .7; transform-origin: left; animation: toast-left 5s linear forwards; }
+.toast.ok > .left { background: var(--ok); }
+.toast:hover > .left, .toast:focus-within > .left, .toasts.held .left { animation-play-state: paused; }
+.toast.out { opacity: 0; transform: translateY(8px); transition: opacity .18s, transform .18s; }
+@keyframes toast-in { from { opacity: 0; transform: translateY(8px); } }
+@keyframes toast-left { to { transform: scaleX(0); } }
+@media (prefers-reduced-motion: reduce) {
+  .toast { animation: none; }
+  .toast.out { transition: none; }
+}
+@media (max-width: 700px) {
+  .toasts { left: var(--sp-4); right: var(--sp-4); bottom: calc(90px + env(safe-area-inset-bottom)); align-items: stretch; }
+  .toast { width: auto; }
+}
+
 /* ---------------------------------------------------------------- Empty state: two
    .empty-state: a whole card with nothing in it yet (a tile with an icon, a title, a line on what fills
    it). .empty-in: one line where a list in a card is empty. Anywhere else a plain p.sub.

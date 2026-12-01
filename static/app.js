@@ -985,7 +985,7 @@ document.addEventListener("change", (e) => {
     if (post && box && d !== box) {
       const back = content && content.querySelector("form[data-unsaved]");
       if (res.ok && !back) return true;
-      const why = back && content.querySelector(".notice:not(.ok) span");
+      const why = back && content.querySelector(".notice:not(.ok) span, .toast.warn > span, .toast.bad > span");
       if (why) window.afDialog({ title: "Couldn't save", text: why.textContent.trim() });
       else if (back) window.afDialog({ title: "Couldn't save", text: "It was changed meanwhile. Nothing was saved." });
       else window.afRefused(html, res.status, false);
@@ -1674,3 +1674,61 @@ document.addEventListener("change", (e) => {
   if (!form || e.target.name !== "icon") return;
   for (const img of form.querySelectorAll("[data-pv-icon]")) img.src = "/static/avatars/" + e.target.value + ".svg";
 });
+
+// Toasts (ui::toast): what a press did, in the corner (the owner, 2026-12-01, D-305: "can we
+// replace all these "notitification" alerts to popups that disappear"). Each one a page or a dialog
+// brings moves into one list at the end of the page, which screen readers hear as it changes. A
+// plain or "ok" one goes when the line along its bottom has run out, 5 s; hovering or focusing it
+// holds it, and so does the tab being in the background. "warn" and "bad" ones stay until closed.
+// The address's keys that asked for it come off the address, so reloading doesn't show it again.
+(() => {
+  let list = null;
+  const host = () => {
+    if (list && list.isConnected) return list;
+    list = document.createElement("div");
+    list.className = "toasts";
+    list.setAttribute("aria-live", "polite");
+    list.classList.toggle("held", document.hidden);
+    document.body.append(list);
+    return list;
+  };
+  const close = (t) => {
+    if (t.classList.contains("out")) return;
+    t.classList.add("out");
+    setTimeout(() => t.remove(), matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : 200);
+  };
+  const drop = (keys) => {
+    const u = new URL(location.href);
+    const had = keys.filter((k) => u.searchParams.has(k));
+    if (!had.length) return;
+    for (const k of had) u.searchParams.delete(k);
+    history.replaceState(history.state, "", u.pathname + u.search + u.hash);
+  };
+  const arm = (t) => {
+    if (t.dataset.armed) return;
+    t.dataset.armed = "";
+    const from = t.parentElement;
+    host().append(t);
+    if (from && from !== list && from.matches(".toasts") && !from.children.length) from.remove();
+    const x = t.querySelector("[data-toast-close]");
+    if (x) x.addEventListener("click", () => close(t));
+    if (!t.matches(".warn, .bad")) {
+      const left = document.createElement("i");
+      left.className = "left";
+      left.setAttribute("aria-hidden", "true");
+      left.addEventListener("animationend", () => close(t));
+      t.append(left);
+    }
+    // After the dialog it came in has put its own address up (a record's does, once it's shown).
+    const keys = (t.dataset.drop || "").split(/\s+/).filter(Boolean);
+    if (keys.length) setTimeout(() => drop(keys), 0);
+  };
+  const all = (root) => {
+    for (const t of root.querySelectorAll("[data-toast]")) arm(t);
+  };
+  all(document);
+  document.addEventListener("af:content", (e) => e.detail && e.detail.querySelectorAll && all(e.detail));
+  document.addEventListener("visibilitychange", () => {
+    if (list) list.classList.toggle("held", document.hidden);
+  });
+})();
