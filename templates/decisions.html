@@ -55,7 +55,7 @@
         <h3 class="dec-t" id="dt-{{ e.short }}"><a href="{{ e.url }}">{{ e.title_html|safe }}</a></h3>
         {% if !e.quote_html.is_empty() %}<blockquote class="quote sm">“{{ e.quote_html|safe }}”</blockquote>{% endif %}
         <div class="dec-meta"><span class="tag{% if e.project_wide %} accent{% endif %}">{{ e.scope }}</span><span class="sub">{{ e.source }}</span>
-          {% if let Some((id, url, title)) = e.answers %}<a class="chip warn" href="{{ url }}">{{ crate::web::icons::icon("question")|safe }}<span>answers {{ id }}<span class="hide-phone"> · {{ title }}</span></span></a>{% endif %}
+          {% if let Some((id, url)) = e.answers %}<a class="chip warn" href="{{ url }}">{{ crate::web::icons::icon("question")|safe }}<span>answers {{ id }}</span></a>{% endif %}
           {% for (id, url) in e.replaces %}<a class="chip" href="{{ url }}">{{ crate::web::icons::icon("history")|safe }}<span>replaces {{ id }}</span></a>{% endfor %}
           {% if !e.not_in_force.is_empty() %}<span class="chip quiet">{{ e.not_in_force }}</span>{% endif %}
         </div>

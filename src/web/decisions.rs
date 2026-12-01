@@ -140,8 +140,9 @@ pub struct Entry {
     pub project_wide: bool,
     /// Who said it and where: "you, in chat".
     pub source: String,
-    /// The question it answers: (id, address, title).
-    pub answers: Option<(String, String, String)>,
+    /// The question it answers: (id, address). Only the id (the owner, 2026-12-01: "lets shorten
+    /// this to only the question ID").
+    pub answers: Option<(String, String)>,
     /// The decisions it replaced: (id, address).
     pub replaces: Vec<(String, String)>,
     /// Shown when it isn't in force: "replaced by D-12" or "archived".
@@ -347,12 +348,17 @@ pub fn view(
     let scope_ok = |r: &Record| picked.contains(&scope_of(r));
 
     let words: Vec<String> = f.q.to_lowercase().split_whitespace().map(str::to_owned).collect();
+    // The id of the question a decision answers is searched too: an older decision's text doesn't
+    // always name it (the owner, 2026-12-01: "make sure I can search for question ID, not just
+    // decision ID").
+    let answered = |r: &Record| answers.get(&r.id).and_then(|q| by_id.get(q)).map(|q| q.short_id()).unwrap_or_default();
     let search_ok = |r: &Record| {
         if words.is_empty() {
             return true;
         }
         let hay =
-            format!("{} {} {} {} {}", r.short_id(), r.title, r.body, r.str("owner_words"), scope_of(r)).to_lowercase();
+            format!("{} {} {} {} {} {}", r.short_id(), answered(r), r.title, r.body, r.str("owner_words"), scope_of(r))
+                .to_lowercase();
         words.iter().all(|w| hay.contains(w.as_str()))
     };
     let since = f.range_ms().map(|ms| now - ms);
@@ -434,7 +440,7 @@ pub fn view(
     for r in page_rows {
         let at = said_at(r);
         let words_q = r.str("owner_words");
-        let answer = answers.get(&r.id).and_then(|q| by_id.get(q)).map(|q| (q.short_id(), q.url(), q.title.clone()));
+        let answer = answers.get(&r.id).and_then(|q| by_id.get(q)).map(|q| (q.short_id(), q.url()));
         let olds: Vec<&Record> =
             replaced.get(&r.id).map(|v| v.iter().filter_map(|id| by_id.get(id).copied()).collect()).unwrap_or_default();
         let entry = Entry {
