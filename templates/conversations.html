@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% import "ui.html" as ui %}
 {% block title %}Conversations{% endblock %}
 {% block content %}
 {# Reworked 2026-11-18: a toolbar like the Log's (D-207); three panes: pairs, their conversations by day, one conversation (D-210). #}
@@ -11,7 +12,7 @@
 
 <form method="get" action="/conversations" class="toolbar alone cvtool">
   {% for (k, v) in keep %}<input type="hidden" name="{{ k }}" value="{{ v }}">{% endfor %}
-  <label class="search{% if !q.is_empty() %} set{% endif %}">{{ crate::web::icons::icon("search")|safe }}<span class="vh">Search messages</span><input name="q" value="{{ q }}" placeholder="Search messages, or a query like from:office to:agent-flow" autocomplete="off"></label>
+  {% call ui::search("q", q, "Search messages", "Search messages, or a query like from:office to:agent-flow") %}{% endcall %}
   <details class="dd cvwho{% if who_label != "All" %} set{% endif %}"><summary><span class="sub">Participant</span> {{ who_label }}</summary>
     <div class="dd-menu">
       <label class="search sm dd-find">{{ crate::web::icons::icon("search")|safe }}<span class="vh">Find a session</span><input type="search" placeholder="Find a session" data-find autocomplete="off"></label>

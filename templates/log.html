@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% import "ui.html" as ui %}
 {% block title %}Log{% endblock %}
 {% block scripts %}<script src="/static/log.js?v={{ nav.version }}" defer></script>{% endblock %}
 {% block content %}
@@ -16,7 +17,7 @@
 </div>
 
 <form method="get" action="/log" class="toolbar">
-  <label class="search{% if !q.is_empty() %} set{% endif %}">{{ crate::web::icons::icon("search")|safe }}<span class="vh">Search</span><input name="q" value="{{ q }}" placeholder="Search the text, or a query like actor:imaginarium -action:read" autocomplete="off"></label>
+  {% call ui::search("q", q, "Search", "Search the text, or a query like actor:imaginarium -action:read") %}{% endcall %}
   <input type="hidden" name="range" value="{{ range }}">
   {% for d in drops %}
   <details class="dd{% if !d.picked.is_empty() %} set{% endif %}"><summary><span class="sub">{{ d.label }}</span> {% if d.picked.is_empty() %}All{% else %}{{ d.picked }}{% endif %}</summary>

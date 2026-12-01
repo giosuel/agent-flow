@@ -32,7 +32,7 @@
 <form method="get" action="/p/{{ slug }}" class="toolbar">
   <input type="hidden" name="tab" value="builds">
   {% for (k, v) in bv.keep %}<input type="hidden" name="{{ k }}" value="{{ v }}">{% endfor %}
-  <label class="search{% if !bv.q.is_empty() %} set{% endif %}">{{ crate::web::icons::icon("search")|safe }}<span class="vh">Search what to try</span><input name="tq" value="{{ bv.q }}" placeholder="Search what to try" autocomplete="off"></label>
+  {% call ui::search("tq", bv.q, "Search what to try", "Search what to try") %}{% endcall %}
   <details class="dd{% if bv.cats_clear.is_some() %} set{% endif %}"><summary><span class="sub">Category</span> {{ bv.cat_label }}</summary>
     <div class="dd-menu wide">
       {% if bv.cats.len() > 6 %}<label class="search sm dd-find">{{ crate::web::icons::icon("search")|safe }}<span class="vh">Find a category</span><input type="search" placeholder="Find a category" data-find autocomplete="off"></label>{% endif %}

@@ -26,7 +26,7 @@
 <form method="get" action="/p/{{ slug }}" class="toolbar" id="decided">
   <input type="hidden" name="tab" value="questions">
   {% for (k, v) in dv.keep %}<input type="hidden" name="{{ k }}" value="{{ v }}">{% endfor %}
-  <label class="search{% if !dv.q.is_empty() %} set{% endif %}">{{ crate::web::icons::icon("search")|safe }}<span class="vh">Search decisions</span><input name="dq" value="{{ dv.q }}" placeholder="Search decisions, your words too" autocomplete="off"></label>
+  {% call ui::search("dq", dv.q, "Search decisions", "Search decisions, your words too") %}{% endcall %}
   <details class="dd{% if dv.scope_set %} set{% endif %}"><summary><span class="sub">Scope</span> {{ dv.scope_label }}</summary>
     <div class="dd-menu wide">
       {% if dv.scopes_open.len() + dv.scopes_closed.len() > 6 %}<label class="search sm dd-find">{{ crate::web::icons::icon("search")|safe }}<span class="vh">Find a scope</span><input type="search" placeholder="Find a scope" data-find autocomplete="off"></label>{% endif %}
@@ -55,7 +55,7 @@
         <h3 class="dec-t" id="dt-{{ e.short }}"><a href="{{ e.url }}">{{ e.title_html|safe }}</a></h3>
         {% if !e.quote_html.is_empty() %}<blockquote class="quote sm">“{{ e.quote_html|safe }}”</blockquote>{% endif %}
         <div class="dec-meta"><span class="tag{% if e.project_wide %} accent{% endif %}">{{ e.scope }}</span><span class="sub">{{ e.source }}</span>
-          {% if let Some((id, url, title)) = e.answers %}<a class="chip warn" href="{{ url }}">{{ crate::web::icons::icon("question")|safe }}<span>answers {{ id }}<span class="hide-phone"> · {{ title }}</span></span></a>{% endif %}
+          {% if let Some((id, url)) = e.answers %}<a class="chip warn" href="{{ url }}">{{ crate::web::icons::icon("question")|safe }}<span>answers {{ id }}</span></a>{% endif %}
           {% for (id, url) in e.replaces %}<a class="chip" href="{{ url }}">{{ crate::web::icons::icon("history")|safe }}<span>replaces {{ id }}</span></a>{% endfor %}
           {% if !e.not_in_force.is_empty() %}<span class="chip quiet">{{ e.not_in_force }}</span>{% endif %}
         </div>
@@ -67,5 +67,6 @@
   </div>
   {% endif %}
   {% if !dv.foot.is_empty() %}<p class="sub nfoot dec-foot">{{ crate::web::icons::icon("history")|safe }}<span>{{ dv.foot }}</span></p>{% endif %}
+  {% if let Some((text, href, show)) = dv.elsewhere %}<p class="sub nfoot dec-foot">{{ crate::web::icons::icon("search")|safe }}<span>{{ text }} <a href="{{ href }}">{{ show }}</a></span></p>{% endif %}
   {% if dv.pager.pages > 1 %}<div class="card-foot">{% call ui::pager_links(dv.pager) %}{% endcall %}</div>{% endif %}
 </section>

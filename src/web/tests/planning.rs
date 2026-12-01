@@ -189,7 +189,7 @@ async fn the_owner_answers_on_the_page_and_the_agent_reads_it() {
     assert_eq!((q["state"].as_str(), q["data"]["answer_option"].as_u64()), (Some("answered"), Some(2)));
     // With none waiting, the Questions tab says so at its top (D-249), above the decision it made.
     let tab = owner_page(&s, &cookie, "/p/vinculum?tab=questions").await;
-    let (none, decided) = (tab.find("No open questions.").unwrap(), tab.find("A or B?").unwrap());
+    let (none, decided) = (tab.find("No open questions.").unwrap(), tab.find("<span>answers Q-1</span>").unwrap());
     assert!(none < decided && !tab.contains("Waiting on you"), "{tab}");
     // The tab is the page's title; the project's name is the overview's.
     assert!(tab.contains("<h1>Questions</h1>"), "{tab}");
@@ -993,6 +993,32 @@ async fn questions_and_decisions_have_scopes() {
     assert!(replaced.contains(&format!("replaced by {}", short(&new_id))) && !replaced.contains(r#"class="dec-old""#));
     let found = owner_page(&s, &cookie, "/p/vinculum?tab=questions&dq=new+rule").await;
     assert!(found.contains("<mark>New</mark> <mark>rule</mark>") && found.contains(" found</span>"), "{found}");
+    // A search looks in the scopes in force and says what it finds in a closed milestone, with a
+    // link to the same search there too (2026-12-01: an older decision looked as if nothing matched).
+    let older = owner_page(&s, &cookie, "/p/vinculum?tab=questions&dq=m8+thing").await;
+    assert!(older.contains("0 found") && !older.contains("Nothing matches."), "{older}");
+    assert!(older.contains("Nothing in the scopes in force; 1 in a closed milestone:"), "{older}");
+    let end = older.find(">show it</a>").expect("the link to the closed milestone");
+    let start = older[..end].rfind("href=\"").unwrap() + 6;
+    let href = older[start..end - 1].replace("&#38;", "&");
+    assert!(href.contains("dq=m8+thing") && href.contains("dscope=") && href.contains("M8"), "{href}");
+    let there = owner_page(&s, &cookie, &href).await;
+    assert!(there.contains("<mark>M8</mark> <mark>thing</mark>") && there.contains("1 found"), "{there}");
+    assert!(!there.contains("show it</a>"), "{there}");
+    // A search that finds something in force says how many more are in closed milestones.
+    let d = json!({"title": "Project thing", "owner_words": "pt", "source": "owner", "scope": "project"});
+    assert!(call("record_decision", d).await.0);
+    let both = owner_page(&s, &cookie, "/p/vinculum?tab=questions&dq=thing").await;
+    assert!(both.contains("Project <mark>thing</mark>") && both.contains("1 more in a closed milestone:"), "{both}");
+    // A decision that answers a question shows only the question's id, and a search for that id
+    // finds it even when its text doesn't name the question (the owner, 2026-12-01).
+    let (_, q3) = call("get_record", json!({"id": "Q-3"})).await;
+    let links = q3["links"].as_array().unwrap();
+    let answer = links.iter().find(|l| l["relation"] == "Answered by").expect("Q-3's decision")["record"].clone();
+    let body = json!({"id": answer, "body": "Everywhere.", "reason": "its text doesn't name the question"});
+    assert!(call("update_decision", body).await.0);
+    let q3 = owner_page(&s, &cookie, "/p/vinculum?tab=questions&dq=q-3&dscope=M9").await;
+    assert!(q3.contains("1 found") && q3.contains("<span>answers Q-3</span></a>"), "{q3}");
     // hello lists project-wide decisions since the last session.
     let (_, h) = call("hello", hello).await;
     assert!(h["new_project_decisions"].to_string().contains("New rule"), "{h}");

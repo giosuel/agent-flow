@@ -140,8 +140,9 @@ pub struct Entry {
     pub project_wide: bool,
     /// Who said it and where: "you, in chat".
     pub source: String,
-    /// The question it answers: (id, address, title).
-    pub answers: Option<(String, String, String)>,
+    /// The question it answers: (id, address). Only the id (the owner, 2026-12-01: "lets shorten
+    /// this to only the question ID").
+    pub answers: Option<(String, String)>,
     /// The decisions it replaced: (id, address).
     pub replaces: Vec<(String, String)>,
     /// Shown when it isn't in force: "replaced by D-12" or "archived".
@@ -180,6 +181,9 @@ pub struct DecisionsView {
     pub summary: String,
     /// Under the timeline: what the State filter hides.
     pub foot: String,
+    /// Under the timeline, while searching the scopes in force: what the search finds in the closed
+    /// milestones ("2 more in closed milestones:") and the same search with them picked too.
+    pub elsewhere: Option<(String, String, &'static str)>,
     /// The project has no decisions at all.
     pub none: bool,
 }
@@ -344,12 +348,17 @@ pub fn view(
     let scope_ok = |r: &Record| picked.contains(&scope_of(r));
 
     let words: Vec<String> = f.q.to_lowercase().split_whitespace().map(str::to_owned).collect();
+    // The id of the question a decision answers is searched too: an older decision's text doesn't
+    // always name it (the owner, 2026-12-01: "make sure I can search for question ID, not just
+    // decision ID").
+    let answered = |r: &Record| answers.get(&r.id).and_then(|q| by_id.get(q)).map(|q| q.short_id()).unwrap_or_default();
     let search_ok = |r: &Record| {
         if words.is_empty() {
             return true;
         }
         let hay =
-            format!("{} {} {} {} {}", r.short_id(), r.title, r.body, r.str("owner_words"), scope_of(r)).to_lowercase();
+            format!("{} {} {} {} {} {}", r.short_id(), answered(r), r.title, r.body, r.str("owner_words"), scope_of(r))
+                .to_lowercase();
         words.iter().all(|w| hay.contains(w.as_str()))
     };
     let since = f.range_ms().map(|ms| now - ms);
@@ -431,7 +440,7 @@ pub fn view(
     for r in page_rows {
         let at = said_at(r);
         let words_q = r.str("owner_words");
-        let answer = answers.get(&r.id).and_then(|q| by_id.get(q)).map(|q| (q.short_id(), q.url(), q.title.clone()));
+        let answer = answers.get(&r.id).and_then(|q| by_id.get(q)).map(|q| (q.short_id(), q.url()));
         let olds: Vec<&Record> =
             replaced.get(&r.id).map(|v| v.iter().filter_map(|id| by_id.get(id).copied()).collect()).unwrap_or_default();
         let entry = Entry {
@@ -501,6 +510,34 @@ pub fn view(
     } else {
         String::new()
     };
+    // A search looks in the scopes in force, and most decisions are in milestones that have closed:
+    // what it finds there is said, with a link that picks those scopes too, or a search for an
+    // older decision looks as if it found nothing (the owner, 2026-12-01: "The search in
+    // "questions" doesn't seem to work").
+    let (foot, elsewhere) = {
+        let found_elsewhere = |r: &Record| !scope_ok(r) && f.state_ok(r) && time_ok(r) && search_ok(r);
+        let n = if f.scopes.is_empty() && !words.is_empty() { count(&found_elsewhere) } else { 0 };
+        if n == 0 {
+            (foot, None)
+        } else {
+            let mut scopes = default_scopes.clone();
+            for r in decisions.iter().filter(|r| found_elsewhere(r)) {
+                let s = scope_of(r);
+                if !scopes.contains(&s) {
+                    scopes.push(s);
+                }
+            }
+            let place = if n == 1 { "in a closed milestone" } else { "in closed milestones" };
+            let text = if shown.is_empty() {
+                format!("Nothing in the scopes in force; {n} {place}:")
+            } else {
+                format!("{n} more {place}:")
+            };
+            let href = f.with(|x| x.scopes = scopes).href(slug);
+            let foot = if foot == "Nothing matches." { String::new() } else { foot };
+            (foot, Some((text, href, if n == 1 { "show it" } else { "show them" })))
+        }
+    };
     let mut keep = Vec::new();
     for (k, v) in [("dscope", f.scopes.join("|")), ("dstate", f.state.clone()), ("drange", f.range.clone())] {
         if !v.is_empty() {
@@ -532,6 +569,7 @@ pub fn view(
         pager,
         summary,
         foot,
+        elsewhere,
         none,
     })
 }
