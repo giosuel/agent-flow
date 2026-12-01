@@ -180,6 +180,9 @@ pub struct DecisionsView {
     pub summary: String,
     /// Under the timeline: what the State filter hides.
     pub foot: String,
+    /// Under the timeline, while searching the scopes in force: what the search finds in the closed
+    /// milestones ("2 more in closed milestones:") and the same search with them picked too.
+    pub elsewhere: Option<(String, String, &'static str)>,
     /// The project has no decisions at all.
     pub none: bool,
 }
@@ -501,6 +504,34 @@ pub fn view(
     } else {
         String::new()
     };
+    // A search looks in the scopes in force, and most decisions are in milestones that have closed:
+    // what it finds there is said, with a link that picks those scopes too, or a search for an
+    // older decision looks as if it found nothing (the owner, 2026-12-01: "The search in
+    // "questions" doesn't seem to work").
+    let (foot, elsewhere) = {
+        let found_elsewhere = |r: &Record| !scope_ok(r) && f.state_ok(r) && time_ok(r) && search_ok(r);
+        let n = if f.scopes.is_empty() && !words.is_empty() { count(&found_elsewhere) } else { 0 };
+        if n == 0 {
+            (foot, None)
+        } else {
+            let mut scopes = default_scopes.clone();
+            for r in decisions.iter().filter(|r| found_elsewhere(r)) {
+                let s = scope_of(r);
+                if !scopes.contains(&s) {
+                    scopes.push(s);
+                }
+            }
+            let place = if n == 1 { "in a closed milestone" } else { "in closed milestones" };
+            let text = if shown.is_empty() {
+                format!("Nothing in the scopes in force; {n} {place}:")
+            } else {
+                format!("{n} more {place}:")
+            };
+            let href = f.with(|x| x.scopes = scopes).href(slug);
+            let foot = if foot == "Nothing matches." { String::new() } else { foot };
+            (foot, Some((text, href, if n == 1 { "show it" } else { "show them" })))
+        }
+    };
     let mut keep = Vec::new();
     for (k, v) in [("dscope", f.scopes.join("|")), ("dstate", f.state.clone()), ("drange", f.range.clone())] {
         if !v.is_empty() {
@@ -532,6 +563,7 @@ pub fn view(
         pager,
         summary,
         foot,
+        elsewhere,
         none,
     })
 }

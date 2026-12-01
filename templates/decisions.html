@@ -67,5 +67,6 @@
   </div>
   {% endif %}
   {% if !dv.foot.is_empty() %}<p class="sub nfoot dec-foot">{{ crate::web::icons::icon("history")|safe }}<span>{{ dv.foot }}</span></p>{% endif %}
+  {% if let Some((text, href, show)) = dv.elsewhere %}<p class="sub nfoot dec-foot">{{ crate::web::icons::icon("search")|safe }}<span>{{ text }} <a href="{{ href }}">{{ show }}</a></span></p>{% endif %}
   {% if dv.pager.pages > 1 %}<div class="card-foot">{% call ui::pager_links(dv.pager) %}{% endcall %}</div>{% endif %}
 </section>

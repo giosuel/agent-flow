@@ -993,6 +993,23 @@ async fn questions_and_decisions_have_scopes() {
     assert!(replaced.contains(&format!("replaced by {}", short(&new_id))) && !replaced.contains(r#"class="dec-old""#));
     let found = owner_page(&s, &cookie, "/p/vinculum?tab=questions&dq=new+rule").await;
     assert!(found.contains("<mark>New</mark> <mark>rule</mark>") && found.contains(" found</span>"), "{found}");
+    // A search looks in the scopes in force and says what it finds in a closed milestone, with a
+    // link to the same search there too (2026-12-01: an older decision looked as if nothing matched).
+    let older = owner_page(&s, &cookie, "/p/vinculum?tab=questions&dq=m8+thing").await;
+    assert!(older.contains("0 found") && !older.contains("Nothing matches."), "{older}");
+    assert!(older.contains("Nothing in the scopes in force; 1 in a closed milestone:"), "{older}");
+    let end = older.find(">show it</a>").expect("the link to the closed milestone");
+    let start = older[..end].rfind("href=\"").unwrap() + 6;
+    let href = older[start..end - 1].replace("&#38;", "&");
+    assert!(href.contains("dq=m8+thing") && href.contains("dscope=") && href.contains("M8"), "{href}");
+    let there = owner_page(&s, &cookie, &href).await;
+    assert!(there.contains("<mark>M8</mark> <mark>thing</mark>") && there.contains("1 found"), "{there}");
+    assert!(!there.contains("show it</a>"), "{there}");
+    // A search that finds something in force says how many more are in closed milestones.
+    let d = json!({"title": "Project thing", "owner_words": "pt", "source": "owner", "scope": "project"});
+    assert!(call("record_decision", d).await.0);
+    let both = owner_page(&s, &cookie, "/p/vinculum?tab=questions&dq=thing").await;
+    assert!(both.contains("Project <mark>thing</mark>") && both.contains("1 more in a closed milestone:"), "{both}");
     // hello lists project-wide decisions since the last session.
     let (_, h) = call("hello", hello).await;
     assert!(h["new_project_decisions"].to_string().contains("New rule"), "{h}");
