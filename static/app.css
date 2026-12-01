@@ -1331,16 +1331,9 @@ ol.lrows { padding: 0; margin: 0; list-style: none; gap: 0; }
   .cv-main .back { padding: 0 16px; }
 }
 
-/* An outcome ("Saved", "Test notification sent") on top of a dialog, flush under its header (the
-   owner, 2026-11-18: "put it a bit higher so its distinctly on the top"). */
-.set-pane > .notice.flash { position: sticky; top: -32px; z-index: 3; margin: -32px -36px 28px; padding: 14px 36px; border-width: 0 0 1px; border-radius: 0; }
-.pdlg .dlg-body .notice.flash { position: sticky; top: -20px; z-index: 3; margin: -20px -24px 18px; padding: 14px 24px; border-width: 0 0 1px; border-radius: 0; }
-/* The dialog's title goes over a page's own h1; nothing above the outcome then. */
+/* The dialog's title goes over a page's own h1. (An outcome such as "Saved" is a toast now, D-305;
+   it was a band on top of the dialog.) */
 .pdlg .dlg-body [data-dlg-content] > .head:empty { display: none; }
-@media (max-width: 700px) {
-  .set-pane > .notice.flash { top: 0; margin: -8px -16px 20px; padding: 12px 16px; }
-  .pdlg .dlg-body .notice.flash { top: -16px; margin: -16px -16px 16px; padding: 12px 16px; }
-}
 
 /* Conversations: the panes fill the window and scroll on their own (the owner, 2026-11-18: "make
    it so the panels scroll so they aren't as long"); the conversation's header and ‹ › stay. */

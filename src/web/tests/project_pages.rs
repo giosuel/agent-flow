@@ -132,6 +132,10 @@ async fn the_overview_puts_questions_first_and_folds_closed_milestones() {
         .await
         .unwrap();
     assert!(
+        page.contains(r#"<div class="toast ok" role="status" data-toast data-drop="ran ok tried answered">"#),
+        "a toast: {page}"
+    );
+    assert!(
         page.contains("Answered Q-1") && !page.contains(r#"id="qt-Q-1""#) && page.contains(r#"id="qt-Q-2""#),
         "{page}"
     );
@@ -231,7 +235,11 @@ async fn the_dashboard_features_a_question_and_answers_on_send() {
         .text()
         .await
         .unwrap();
-    assert!(html.contains("Sent to vinculum: vinculum/Q-2"), "notice");
+    assert!(
+        html.contains(r#"<div class="toast ok" role="status" data-toast data-drop="answered">"#)
+            && html.contains("<span>Sent to vinculum: vinculum/Q-2. The agent gets your answer word for word.</span>"),
+        "a toast: {html}"
+    );
     assert!(html.contains(r#"<b class="badge warn gbadge">1</b>"#));
 }
 

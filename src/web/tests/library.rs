@@ -347,6 +347,59 @@ async fn profile_icons_are_cached_for_a_day() {
     assert_eq!(cache("/static/app.css").await, "public, max-age=31536000, immutable");
 }
 
+/// What a press did is a toast in the corner, not a banner on the page (the owner, 2026-12-01,
+/// D-305: "can we replace all these "notitification" alerts to popups that disappear"). A success
+/// goes by itself, a failure stays and is read out at once, and each names the address's keys that
+/// asked for it, which the script takes off so reloading doesn't show it again. What's true of a
+/// page stays a notice.
+#[tokio::test]
+async fn what_a_press_did_is_a_toast() {
+    let s = TestServer::start().await;
+    let cookie = s.owner_cookie().await;
+    let page = owner_page(&s, &cookie, "/settings?done=passkey-removed").await;
+    assert!(
+        page.contains(r#"<div class="toasts"><div class="toast ok" role="status" data-toast data-drop="done">"#)
+            && page.contains("<span>Passkey removed.</span>"),
+        "{page}"
+    );
+    let page = owner_page(&s, &cookie, "/settings?done=approve-failed").await;
+    assert!(page.contains(r#"<div class="toast bad" role="alert" data-toast data-drop="done">"#), "it stays: {page}");
+    let page = owner_page(&s, &cookie, "/settings?s=builders&bs=error-busy").await;
+    assert!(
+        page.contains(r#"<div class="toast bad" role="alert" data-toast data-drop="bs">"#)
+            && page.contains("cancel them first"),
+        "{page}"
+    );
+    // The one-time link's hint points at the section below it: it stays on the page.
+    let page = owner_page(&s, &cookie, "/settings?add_passkey=1").await;
+    assert!(
+        page.contains(r#"<p class="notice info" role="status">"#)
+            && page.contains("Add a passkey for this device below")
+            && !page.contains("data-toast"),
+        "{page}"
+    );
+
+    // The library has it, the script moves and times it, and no page writes an outcome as a
+    // banner any more: the band on top of a pane or a dialog is gone.
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let read = |f: &str| std::fs::read_to_string(root.join(f)).unwrap();
+    assert!(read("static/ui.css").contains(".toasts { position: fixed;"));
+    let js = read("static/app.js");
+    assert!(js.contains(r#"querySelectorAll("[data-toast]")"#) && js.contains(r#"addEventListener("animationend""#));
+    assert!(!read("static/app.css").contains("notice.flash"));
+    for f in std::fs::read_dir(root.join("templates")).unwrap() {
+        let path = f.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let t = std::fs::read_to_string(&path).unwrap();
+        if name != "uilib.html" {
+            assert!(
+                !t.contains("notice flash") && !t.contains(r#"class="notice ok""#),
+                "{name}: an outcome is ui::toast"
+            );
+        }
+    }
+}
+
 /// The library's catalogue: the owner's, every component drawn with ui.css itself.
 #[tokio::test]
 async fn the_ui_catalogue_shows_the_library() {
@@ -363,6 +416,10 @@ async fn the_ui_catalogue_shows_the_library() {
     assert!(page.contains(r#"title="close">"#) && page.contains(r#"title="alert">"#), "every icon: {page}");
     // Everything the pages are built from since part 6: cards, navigation, the dialog, tables and
     // rows, messages and numbers, icon tiles (T-119).
+    assert!(
+        page.contains("<b>Toast</b>ui::toast") && page.contains(r#"<div class="toast bad" role="status">"#),
+        "{page}"
+    );
     for id in ["ui-card", "ui-nav", "ui-table", "ui-msg"] {
         assert!(page.contains(&format!(r#"id="{id}""#)), "{id}: {page}");
     }

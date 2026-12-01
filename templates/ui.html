@@ -38,6 +38,11 @@
    Push tag in words, with the agent's message; any other command shown whole. #}
 {% macro confirm_body(c) %}<template class="confirm-body"><div class="confirm-x"><p>{{ c.lead }}</p>{% if !c.block.is_empty() %}<div><p class="sub">{{ c.block_label }}</p><pre class="cmd wrap{% if !c.block_is_command %} msg{% else %} mono{% endif %}">{{ c.block }}</pre></div>{% endif %}{% if !c.command.is_empty() %}<details class="cmd-box"><summary class="sub">The exact command</summary><pre class="cmd wrap mono">{{ c.command }}</pre></details>{% endif %}</div></template>{% endmacro %}
 
+{# Toast (static/ui.css .toast): what a press did, as a popup in the corner. The script (app.js,
+   Toasts) moves it there, closes a plain or "ok" one after 5 s, and takes `drop`, the address's keys
+   that asked for it (space-separated), off the address, so reloading doesn't show it again. tone:
+   "ok", "warn", "bad" or "". #}
+{% macro toast(tone, text, drop) %}<div class="toasts"><div class="toast{% if !tone.is_empty() %} {{ tone }}{% endif %}" role="{% if crate::web::tone::toast_stays(tone) %}alert{% else %}status{% endif %}" data-toast data-drop="{{ drop }}">{{ crate::web::tone::toast_icon(tone)|safe }}<span>{{ text }}</span><button type="button" class="ibtn flat" aria-label="Close" data-toast-close>{{ crate::web::icons::icon("close")|safe }}</button></div></div>{% endmacro %}
 {# Search (static/ui.css .search): the search field of a filter form, and the form's submit button,
    out of sight. Enter submits a form by itself only when it has one text field: the filter menus'
    "Find a …" boxes are a second one, and without a button Enter did nothing (Questions, Notes,

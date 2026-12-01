@@ -1014,11 +1014,17 @@ fn press_notice(q: &TabQuery) -> (Option<String>, bool) {
         return (Some(n), false);
     }
     match (q.ran, q.ok) {
-        (Some(_), Some(1)) => (Some("Done. The agent has been told.".into()), false),
-        (Some(_), Some(_)) => {
-            (Some("The command failed; its output is under the button. The agent has been told.".into()), true)
-        }
+        (Some(_), Some(ok)) => (Some(pressed(ok == 1).into()), ok != 1),
         _ => (None, false),
+    }
+}
+
+/// What a button's press did, from the redirect's `ran` and `ok` (buttons::run_one).
+fn pressed(ok: bool) -> &'static str {
+    if ok {
+        "Done. The agent has been told."
+    } else {
+        "The command failed; its output is under the button. The agent has been told."
     }
 }
 
@@ -1992,6 +1998,9 @@ struct RecordQuery {
     draft: Option<String>,
     /// After a verdict on something to try: "TT-5.works".
     tried: Option<String>,
+    /// After a button's press (a release's Push tag): its id, and 1 when it worked.
+    ran: Option<i64>,
+    ok: Option<u8>,
 }
 
 async fn record(
@@ -2030,6 +2039,9 @@ async fn record(
     }
     if let Some(n) = q.tried.as_deref().and_then(super::totest::tried_notice) {
         page.draft_notice = Some((true, n));
+    }
+    if let (Some(_), Some(ok)) = (q.ran, q.ok) {
+        page.draft_notice = Some((ok == 1, pressed(ok == 1).into()));
     }
     render(page)
 }

@@ -113,6 +113,12 @@ async fn prs_are_listed_read_only_and_merged_on_github() {
         .await
         .unwrap();
     assert_eq!(res.headers()[LOCATION], format!("/p/vinculum/R-1?ran={tag_id}&ok=1"));
+    let html = owner_page(&s, &cookie, &format!("/p/vinculum/R-1?ran={tag_id}&ok=1")).await;
+    assert!(
+        html.contains(r#"<div class="toast ok" role="status" data-toast data-drop="draft tried ran ok">"#)
+            && html.contains("<span>Done. The agent has been told.</span>"),
+        "{html}"
+    );
     assert!(dir.path().join("tagged").exists());
     let (_, rel) = call("get_record", json!({"id": "R-1"})).await;
     assert_eq!(rel["state"], "tagged");

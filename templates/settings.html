@@ -14,7 +14,8 @@
     {% endfor %}
   </nav>
   <div class="set-pane">
-  {% if let Some(notice) = notice %}<p class="notice ok flash" role="status">{{ crate::web::icons::icon("check")|safe }}<span>{{ notice }}</span></p>{% endif %}
+  {% if passkey_hint %}<p class="notice info" role="status">{{ crate::web::icons::icon("info")|safe }}<span>You're signed in with a one-time link. Add a passkey for this device below, so you can sign in again.</span></p>{% endif %}
+  {% if let Some((tone, text)) = notice %}{% call ui::toast(tone, text, "done") %}{% endcall %}{% endif %}
   <a class="set-back" href="/settings">{{ crate::web::icons::icon("back")|safe }}<span>Settings</span></a>
 
   {% if section == "profile" %}

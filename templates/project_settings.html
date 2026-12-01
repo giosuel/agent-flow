@@ -1,10 +1,11 @@
 {% extends "base.html" %}
+{% import "ui.html" as ui %}
 {% block title %}Settings · {{ name }}{% endblock %}
 {% block content %}
 {# Project settings as a dialog over the project page (the owner, 2026-11-18, D-205). #}
 <div data-dlg-content class="stack">
 <div class="head"><h1>{{ name }}: settings</h1></div>
-{% if let Some(n) = notice %}<p class="notice flash{% if notice_bad %} bad{% else %} ok{% endif %}" role="status">{% if notice_bad %}{{ crate::web::icons::icon("alert")|safe }}{% else %}{{ crate::web::icons::icon("check")|safe }}{% endif %}<span>{{ n }}</span></p>{% endif %}
+{% if let Some(n) = notice %}{% call ui::toast(crate::web::tone::outcome(!notice_bad), n, "settings") %}{% endcall %}{% endif %}
 <form method="post" action="/p/{{ slug }}/settings" class="card" aria-labelledby="set-h"{% if unsaved %} data-unsaved{% endif %}>
   <div class="card-head"><h2 id="set-h">Details</h2></div>
   <div class="card-body stack">

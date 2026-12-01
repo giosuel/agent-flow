@@ -24,6 +24,27 @@ pub fn tone(state: &str) -> &'static str {
     }
 }
 
+/// How a press went, as a toast's tone (ui::toast): "ok", or "bad" when it didn't work. By
+/// reference, as templates pass what they call functions with.
+pub fn outcome(ok: &bool) -> &'static str {
+    if *ok { "ok" } else { "bad" }
+}
+
+/// A toast that stays until it's closed, and is read out at once: one that says something went
+/// wrong or needs doing. The others go by themselves after 5 s (D-305).
+pub fn toast_stays(tone: &str) -> bool {
+    matches!(tone, "warn" | "bad")
+}
+
+/// A toast's icon: a check for "ok", the alert sign for "warn" and "bad", else the info sign.
+pub fn toast_icon(tone: &str) -> &'static str {
+    super::icons::icon(match tone {
+        "ok" => "check",
+        "warn" | "bad" => "alert",
+        _ => "info",
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::tone;
@@ -37,5 +58,13 @@ mod tests {
         assert_eq!(tone("parked"), "quiet");
         assert_eq!(tone("todo"), "");
         assert_eq!(tone("queued"), "");
+    }
+
+    /// A failure's toast stays until it's closed; a success's goes by itself (D-305).
+    #[test]
+    fn a_failure_stays() {
+        use super::{outcome, toast_icon, toast_stays};
+        assert!(toast_stays(outcome(&false)) && !toast_stays(outcome(&true)) && !toast_stays(""));
+        assert!(toast_icon("ok").contains("m5 12 5 5 9-10") && toast_icon("bad") == toast_icon("warn"));
     }
 }
