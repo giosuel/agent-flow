@@ -18,7 +18,7 @@
 {% if !waits_for.is_empty() || !blocked_note.is_empty() %}
 <p class="notice warn blocked-line">{{ crate::web::icons::icon("alert")|safe }}<span>{% for q in waits_for %}Blocked by <a href="{{ q.url }}"><span class="mono">{{ q.short }}</span> {{ q.title }} ›</a>{% if !loop.last %}<br>{% endif %}{% endfor %}{% if !blocked_note.is_empty() %}{% if !waits_for.is_empty() %}<br>{% endif %}Blocked: {{ blocked_note }}{% endif %}</span></p>
 {% endif %}
-{% if let Some((ok, text)) = draft_notice %}<p class="notice{% if *ok %} ok{% else %} bad{% endif %}" role="status">{% if *ok %}{{ crate::web::icons::icon("check")|safe }}{% else %}{{ crate::web::icons::icon("alert")|safe }}{% endif %}<span>{{ text }}</span></p>{% endif %}
+{% if let Some((ok, text)) = draft_notice %}{% call ui::toast(crate::web::tone::outcome(*ok), text, "draft tried ran ok") %}{% endcall %}{% endif %}
 
 <div class="split rec-lay level">
   <div class="split-main stack-lg">
@@ -92,7 +92,7 @@
       <dl class="kv">{% for (k, v) in b.facts %}<dt>{{ k }}</dt><dd>{{ v }}</dd>{% endfor %}</dl>
     </section>
     {% if let Some(tt) = to_test %}{% include "to_test.html" %}{% endif %}
-    {% if b.sent %}<p class="notice ok" role="status">{{ crate::web::icons::icon("check")|safe }}<span>Feedback sent. The agent gets your words as you wrote them and turns problems into tasks.</span></p>{% endif %}
+    {% if b.sent %}{% call ui::toast("ok", "Feedback sent. The agent gets your words as you wrote them and turns problems into tasks.", "sent") %}{% endcall %}{% endif %}
     {% if !b.features.is_empty() && b.can_feedback && is_owner %}
     <form method="post" action="/p/{{ project_slug }}/{{ short }}/feedback" class="stack fb" aria-labelledby="fb-h">
       <div class="sec"><h2 id="fb-h">How did it go?</h2><span class="sub" data-fb-count>{{ b.features.len() }} feature{% if b.features.len() != 1 %}s{% endif %} to mark</span></div>

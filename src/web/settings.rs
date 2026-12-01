@@ -104,7 +104,10 @@ struct SessionView {
 #[template(path = "settings.html")]
 struct SettingsPage {
     nav: Nav,
-    notice: Option<&'static str>,
+    /// What a form did, as a toast: its tone and its words.
+    notice: Option<(&'static str, &'static str)>,
+    /// Signed in with a one-time link where passkeys work: add one now (stays on the page).
+    passkey_hint: bool,
     /// Your username, email and icon (Settings › Profile).
     profile: (String, String, String),
     /// Everyone on this AgentFlow, the admin first (Settings › People).
@@ -228,6 +231,15 @@ struct PageQuery {
     add_passkey: Option<String>,
 }
 
+/// A message's tone: what went wrong stays until it's closed, the rest goes by itself (D-305).
+fn notice_tone(key: &str) -> &'static str {
+    match key {
+        "approve-failed" => "bad",
+        "test-none" => "",
+        _ => "ok",
+    }
+}
+
 /// Messages after a form post; the query names one of these, never free text.
 fn notice_for(key: &str) -> Option<&'static str> {
     Some(match key {
@@ -257,11 +269,7 @@ async fn page(
     Query(q): Query<PageQuery>,
 ) -> AppResult<Response> {
     actor.require_owner()?;
-    let notice = if q.add_passkey.is_some() {
-        Some("You're signed in with a one-time link. Add a passkey for this device below, so you can sign in again.")
-    } else {
-        q.done.as_deref().and_then(notice_for)
-    };
+    let notice = q.done.as_deref().and_then(|d| notice_for(d).map(|t| (notice_tone(d), t)));
     // The one asked for; after a form, the one it came from; else Notifications.
     let explicit = q.s.as_deref().and_then(section_key).or_else(|| {
         if q.add_passkey.is_some() {
@@ -272,7 +280,7 @@ async fn page(
             q.done.as_deref().filter(|d| notice_for(d).is_some()).map(section_of_notice)
         }
     });
-    render_page(&state, &actor, notice, q.bs.as_deref(), explicit, None).await
+    render_page(&state, &actor, (notice, q.add_passkey.is_some()), q.bs.as_deref(), explicit, None).await
 }
 
 /// A link just made in Settings, shown once (only its hash is kept).
@@ -324,7 +332,7 @@ async fn device_link(
     let me = actor.person().unwrap_or(0);
     let link = make_link(&state, auth::purpose::DEVICE, Some(me), &actor, auth::LINK_MINUTES).await?;
     log(&state, &actor, &ip, Action::Write, "a link for another device made".into()).await;
-    render_page(&state, &actor, None, None, Some("passkeys"), Some(made("device", me, link))).await
+    render_page(&state, &actor, (None, false), None, Some("passkeys"), Some(made("device", me, link))).await
 }
 
 /// Settings › People › Invite someone: only the admin (D-273); a link for 7 days.
@@ -336,7 +344,7 @@ async fn invite(
     actor.require_admin()?;
     let link = make_link(&state, auth::purpose::INVITE, None, &actor, auth::INVITE_MINUTES).await?;
     log(&state, &actor, &ip, Action::Write, "an invite made".into()).await;
-    render_page(&state, &actor, None, None, Some("people"), Some(made("invite", 0, link))).await
+    render_page(&state, &actor, (None, false), None, Some("people"), Some(made("invite", 0, link))).await
 }
 
 /// Settings › People › Sign-in link: the admin makes a device link for someone who lost theirs.
@@ -350,7 +358,7 @@ async fn person_link(
     let person = state.db.call(move |c| crate::people::get(c, id)).await?.ok_or(AppError::NotFound)?;
     let link = make_link(&state, auth::purpose::DEVICE, Some(person.id), &actor, auth::LINK_MINUTES).await?;
     log(&state, &actor, &ip, Action::Write, format!("a sign-in link made for {}", person.name())).await;
-    render_page(&state, &actor, None, None, Some("people"), Some(made("person", person.id, link))).await
+    render_page(&state, &actor, (None, false), None, Some("people"), Some(made("person", person.id, link))).await
 }
 
 /// Settings › People › Remove (the security review: nobody could be removed). Only the admin.
@@ -418,7 +426,7 @@ async fn link_withdraw(
 async fn render_page(
     state: &AppState,
     actor: &Actor,
-    notice: Option<&'static str>,
+    (notice, passkey_hint): (Option<(&'static str, &'static str)>, bool),
     bs: Option<&str>,
     explicit: Option<&'static str>,
     made: Option<Made>,
@@ -602,6 +610,7 @@ async fn render_page(
     let page = SettingsPage {
         nav,
         notice,
+        passkey_hint,
         profile: me_person.map(|p| (p.username.unwrap_or_default(), p.email, p.icon)).unwrap_or_default(),
         people,
         admin,

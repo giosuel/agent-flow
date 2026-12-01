@@ -308,6 +308,7 @@ async fn the_saved_notice_names_only_the_documents_sections() {
     .unwrap();
     let page = get("/p/vinculum/doc?done=saved&taken=Roadmap%2C+How+to+work+on+it").await;
     assert!(page.contains("newer version of Roadmap, How to work on it. vinculum hears"), "{page}");
+    assert!(page.contains(r#"<div class="toast ok" role="status" data-toast data-drop="done taken">"#), "{page}");
     let page = get("/p/vinculum/doc?done=saved&taken=Roadmap%2C+your+token+at+evil.example").await;
     assert!(page.contains("Saved. vinculum hears of your edit") && !page.contains("evil.example"), "{page}");
     let page = get("/handbook?f=MACHINE.md&saved=1&taken=Ports").await;

@@ -6,7 +6,7 @@
   <h1>Dashboard</h1>
   <p class="status-line"><span class="dot{% if online > 0 %} ok{% endif %}" aria-hidden="true"></span><span>{{ online }} of {{ agents }} agents online</span><span aria-hidden="true">·</span><a href="/machines">machine {{ machine }}</a>{% if warnings > 0 %}<span aria-hidden="true">·</span><a href="/log?q=-severity:info&amp;range=24h" class="warn-text">{{ warnings }} warning{% if warnings != 1 %}s{% endif %}</a>{% endif %}<span class="grow"></span><span>{{ today }}</span></p>
 </div>
-{% if let Some(n) = notice %}<p class="notice ok" role="status">{{ crate::web::icons::icon("check")|safe }}<span>{{ n }}. The agent gets your answer word for word.</span></p>{% endif %}
+{% if let Some(n) = notice %}{% call ui::toast("ok", n, "answered") %}{% endcall %}{% endif %}
 
 {# The overview (the owner, 2026-11-18, D-212): the plan, today, the machine, agents and builds. #}
 <div class="dov" aria-label="Overview">

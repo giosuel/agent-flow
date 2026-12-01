@@ -353,9 +353,9 @@ async fn dashboard(
             )?;
             let notice = match answered {
                 Some(id) => match records::RecordRef::parse(&id) {
-                    Ok(r) => records::try_find(c, &r, None)?
-                        .filter(|q| q.state == "answered")
-                        .map(|q| format!("Sent to {}: {}", name(&q.project), q.ref_id)),
+                    Ok(r) => records::try_find(c, &r, None)?.filter(|q| q.state == "answered").map(|q| {
+                        format!("Sent to {}: {}. The agent gets your answer word for word.", name(&q.project), q.ref_id)
+                    }),
                     Err(_) => None,
                 },
                 None => None,
