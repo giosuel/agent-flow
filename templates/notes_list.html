@@ -6,7 +6,7 @@
 <form method="get" action="/p/{{ slug }}" class="toolbar ntool" id="notes">
   <input type="hidden" name="tab" value="notes">
   {% for (k, v) in nv.keep %}<input type="hidden" name="{{ k }}" value="{{ v }}">{% endfor %}
-  <label class="search{% if !nv.q.is_empty() %} set{% endif %}">{{ crate::web::icons::icon("search")|safe }}<span class="vh">Search notes</span><input name="nq" value="{{ nv.q }}" placeholder="Search titles and text, or a query like category:plan is:file" autocomplete="off"></label>
+  {% call ui::search("nq", nv.q, "Search notes", "Search titles and text, or a query like category:plan is:file") %}{% endcall %}
   <details class="dd ncats{% if nv.cat_label != "All" %} set{% endif %}"><summary><span class="sub">Category</span> {{ nv.cat_label }}</summary>
     <div class="dd-menu">
       {% if nv.cats.len() > 6 %}<label class="search sm dd-find">{{ crate::web::icons::icon("search")|safe }}<span class="vh">Find a category</span><input type="search" placeholder="Find a category" data-find autocomplete="off"></label>{% endif %}

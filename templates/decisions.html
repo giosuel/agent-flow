@@ -26,7 +26,7 @@
 <form method="get" action="/p/{{ slug }}" class="toolbar" id="decided">
   <input type="hidden" name="tab" value="questions">
   {% for (k, v) in dv.keep %}<input type="hidden" name="{{ k }}" value="{{ v }}">{% endfor %}
-  <label class="search{% if !dv.q.is_empty() %} set{% endif %}">{{ crate::web::icons::icon("search")|safe }}<span class="vh">Search decisions</span><input name="dq" value="{{ dv.q }}" placeholder="Search decisions, your words too" autocomplete="off"></label>
+  {% call ui::search("dq", dv.q, "Search decisions", "Search decisions, your words too") %}{% endcall %}
   <details class="dd{% if dv.scope_set %} set{% endif %}"><summary><span class="sub">Scope</span> {{ dv.scope_label }}</summary>
     <div class="dd-menu wide">
       {% if dv.scopes_open.len() + dv.scopes_closed.len() > 6 %}<label class="search sm dd-find">{{ crate::web::icons::icon("search")|safe }}<span class="vh">Find a scope</span><input type="search" placeholder="Find a scope" data-find autocomplete="off"></label>{% endif %}

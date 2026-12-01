@@ -257,6 +257,47 @@ fn the_ui_library_replaced_the_old_buttons() {
     }
 }
 
+/// Enter in a filter form's search field submits it (2026-12-01: on Questions, Notes, Builds and
+/// Conversations it did nothing). A browser submits a form on Enter by itself only when the form
+/// has one text field or a submit button, and a filter menu's "Find a …" box is a second text
+/// field. So every GET form with a text field has a submit button, the library's search field
+/// (`ui::search`) brings one, and no page writes the field by hand.
+#[test]
+fn enter_in_a_search_field_submits_its_form() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let ui = std::fs::read_to_string(root.join("templates/ui.html")).unwrap();
+    let mac = &ui[ui.find("{% macro search(").expect("the search macro")..];
+    let mac = &mac[..mac.find("{% endmacro %}").unwrap()];
+    assert!(mac.contains(r#"<button type="submit" class="vh" tabindex="-1">"#), "{mac}");
+    let mut forms = 0;
+    for f in std::fs::read_dir(root.join("templates")).unwrap() {
+        let path = f.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let t = std::fs::read_to_string(&path).unwrap();
+        if name != "ui.html" && name != "uilib.html" {
+            assert!(!t.contains(r#"<label class="search{%"#), "{name}: a search field by hand; use ui::search");
+        }
+        for (i, _) in t.match_indices("<form") {
+            let tag = &t[i..i + t[i..].find('>').unwrap()];
+            if !tag.contains(r#"method="get""#) {
+                continue;
+            }
+            let body = &t[i..i + t[i..].find("</form>").expect("the form's end")];
+            let text_field = body.match_indices("<input").any(|(j, _)| {
+                let input = &body[j..j + body[j..].find('>').unwrap()];
+                let kind = input.split("type=\"").nth(1).map(|k| &k[..k.find('"').unwrap()]);
+                matches!(kind, None | Some("text" | "search"))
+            }) || body.contains("ui::search(");
+            if text_field {
+                forms += 1;
+                let submits = body.contains(r#"type="submit""#) || body.contains("ui::search(");
+                assert!(submits, "{name}: a GET form with a text field and no submit button:\n{tag}");
+            }
+        }
+    }
+    assert!(forms >= 5, "the Log, Questions, Notes, Builds and Conversations filters: {forms}");
+}
+
 #[test]
 fn two_column_pages_end_level() {
     // The owner, 2026-11-26 (D-293): on every two-column page both columns end level, the shorter
