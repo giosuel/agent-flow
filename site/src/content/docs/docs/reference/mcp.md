@@ -17,7 +17,8 @@ when it connects, sum up how to use them.
 
 ### `hello`
 Start every session with it. Returns the project, its document, milestones, where you are (steps
-under way, tasks in doing, the next one, what's blocked), open questions, notes coming back and what
+under way, tasks in doing, the next one, what's blocked, each step's open PRs, and a hint when more
+than two PRs wait for the owner), open questions, notes coming back and what
 changed since the last session. `brief: true` after the context was reset or summarized: where you
 are, news and notes, without the document. Takes `session`, `machine`, `model`, `effort`.
 
