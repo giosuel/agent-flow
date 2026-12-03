@@ -639,8 +639,8 @@ impl FlowMcp {
         self.finish(&actor, "update_milestone", Action::Write, outcome).await
     }
 
-    #[tool(description = "Conclude a step once its tasks are done (open PRs and untested builds don't hold it: \
-        stack them and move on). Give a few lines on what it brought; AgentFlow adds the numbers, PRs and the owner's \
+    #[tool(description = "Conclude a step once its tasks are done (its open PR and untested builds don't hold it: \
+        start the next step on top). Give a few lines on what it brought; AgentFlow adds the numbers, PRs and the owner's \
         decisions. Tasks still open must be moved, parked or dropped first, or all moved with move_open_to. Steps start \
         by themselves when their first task goes to doing.")]
     async fn conclude_step(
