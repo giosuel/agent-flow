@@ -1,6 +1,8 @@
 //! How work moves through steps (the owner, 2026-11-12): a step starts by itself when its first
-//! task goes to doing; the agent concludes it, with a few lines, once its tasks are done. Open PRs
-//! and untested builds never hold a step: the agent stacks them and moves on. A task is blocked
+//! task goes to doing; the agent concludes it, with a few lines, once its tasks are done. A step is
+//! one PR, each of its tasks a commit in it (the owner, 2026-12-03, imaginarium/D-557: "make this
+//! the default for all projects"), and the owner merges it once they've tried it. Its open PR and
+//! untested builds don't hold the step: the next one starts on top. A task is blocked
 //! either by a question (anything that needs the owner: "if its facing me, it always links to a
 //! question") or by a short note (an agent's review, a remote build); answering the question
 //! unblocks it.
@@ -14,7 +16,7 @@ use crate::records::{self, Kind, Patch, Query, Record, event};
 use crate::util::now_ms;
 
 /// Task states that keep a step from concluding: still to do, in progress, or waiting on
-/// something. "review" (its PR is open) doesn't: open PRs never hold a step.
+/// something. "review" (its PR is open) doesn't: a step's open PR never holds it.
 pub const OPEN: &[&str] = &["todo", "doing", "blocked"];
 
 /// "2 h", "40 min", "1 h 30 min", "1.5h", "90m" → minutes. Estimates are the agent's own words,
@@ -490,8 +492,25 @@ fn unblock_after(conn: &Connection, q: &Record, why: &str, actor: &str) -> anyho
     Ok(freed)
 }
 
+/// How many open PRs may wait for the owner before `where` says so: a step or two (D-557). With a
+/// PR per task, Imaginarium had 107 open and nothing merged for 8 days.
+const WAITING_PRS: usize = 2;
+
+/// The open PRs that carry out a step's tasks (linked by their branch or `update_pr`), by number.
+fn step_prs(conn: &Connection, step_id: i64) -> anyhow::Result<Vec<i64>> {
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT p.number FROM links l JOIN records p ON p.id = l.from_id JOIN records t ON t.id = l.to_id
+         WHERE l.relation = 'implements' AND p.kind = 'pr' AND p.state = 'open'
+           AND t.kind = 'task' AND t.milestone_id = ?1 AND t.state != 'archived'
+         ORDER BY p.number",
+    )?;
+    let numbers = stmt.query_map([step_id], |r| r.get(0))?.collect::<Result<_, _>>()?;
+    Ok(numbers)
+}
+
 /// Where the agent is, for hello: each step that's under way, with the tasks in doing, the next
-/// one, and what's blocked by what.
+/// one, what's blocked by what and the step's open PRs; and, when more than a step or two of PRs
+/// wait for the owner, a line saying so.
 pub fn where_json(conn: &Connection, project_id: i64) -> anyhow::Result<Value> {
     let ms = projects::milestones(conn, project_id)?;
     let mut tasks =
@@ -532,10 +551,38 @@ pub fn where_json(conn: &Connection, project_id: i64) -> anyhow::Result<Value> {
         if let Some(p) = parent {
             v["milestone"] = p.into();
         }
+        let prs = step_prs(conn, m.id)?;
+        let mut hints = Vec::new();
+        if !prs.is_empty() {
+            v["prs"] = prs.iter().map(|n| format!("#{n}")).collect::<Vec<_>>().into();
+        }
+        if prs.len() > 1 {
+            hints.push(format!(
+                "this step's tasks are in {} open PRs: a step is one PR (one per theme in a big step), each task a commit in it",
+                prs.len()
+            ));
+        }
         if open == 0 && !mine.is_empty() {
-            v["hint"] = "every task is done or in review: conclude_step when you're through".into();
+            hints.push("every task is done or in review: conclude_step when you're through".to_owned());
+        }
+        if !hints.is_empty() {
+            v["hint"] = hints.join("; ").into();
         }
         out.push(v);
+    }
+    // Drafts aren't waiting for the owner: they aren't ready.
+    let waiting: Vec<i64> = crate::prs::merge_order(conn, project_id)?
+        .into_iter()
+        .filter(|o| !o.record.data.get("draft").and_then(Value::as_bool).unwrap_or(false))
+        .map(|o| o.record.number)
+        .collect();
+    if waiting.len() > WAITING_PRS {
+        out.push(json!({"prs_waiting": waiting.len(), "hint": format!(
+            "{} PRs wait for the owner, #{} first: keep it to a step or two (a PR per step, each task a commit in it), \
+             and tell them what to try and merge before you stack more",
+            waiting.len(),
+            waiting[0]
+        )}));
     }
     Ok(Value::Array(out))
 }
@@ -644,6 +691,92 @@ mod tests {
             assert_eq!(done.moved.len(), 2);
             assert_eq!(records::get(c, t1.id)?.milestone_id, Some(s2.id));
             assert!(conclude(c, &done.step, "again", None, "lumen").is_err());
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// One PR per step (D-557): `where` names a step's open PRs, says so when its tasks are spread
+    /// over several, and says when more than a step or two of PRs wait for the owner.
+    #[test]
+    fn where_names_a_steps_prs_and_a_deep_stack() {
+        use crate::github::fake::pr;
+        use crate::prs::sync;
+        let db = Db::open_memory();
+        db.call_blocking(|c| {
+            let p = projects::create(c, "lumen", "Lumen", "owner")?;
+            let m = projects::add_milestone(
+                c,
+                p.id,
+                &projects::NewMilestone { name: "M3", title: "Albums", description: "", parent: None, before: None },
+                "lumen",
+            )?;
+            let s1 = projects::add_milestone(
+                c,
+                p.id,
+                &projects::NewMilestone {
+                    name: "S1",
+                    title: "Model",
+                    description: "",
+                    parent: Some(m.id),
+                    before: None,
+                },
+                "lumen",
+            )?;
+            let task = |title: &str, branch: &str| {
+                let mut data = Map::new();
+                data.insert("branch".into(), branch.into());
+                records::create(
+                    c,
+                    p.id,
+                    "lumen",
+                    NewRecord {
+                        kind: Some(Kind::Task),
+                        title: title.into(),
+                        milestone_id: Some(s1.id),
+                        data,
+                        ..Default::default()
+                    },
+                )
+            };
+            let t1 = task("Albums table", "albums")?;
+            task("Smart albums", "smart-albums")?;
+            let (t1, _) =
+                records::update(c, &t1, "lumen", Patch { state: Some("doing".into()), ..Default::default() })?;
+            task_started(c, &t1, "lumen")?;
+            let step = |w: &Value| w.as_array().unwrap().iter().find(|e| e["step"] == "S1").cloned().unwrap();
+
+            // The step's one PR is named, without a hint.
+            sync(c, &p, "o/r", &pr(10, "main", "albums"), "poller")?;
+            let w = where_json(c, p.id)?;
+            assert_eq!(step(&w)["prs"], json!(["#10"]));
+            assert!(step(&w).get("hint").is_none());
+
+            // A PR per task: the step says it's one PR.
+            sync(c, &p, "o/r", &pr(11, "albums", "smart-albums"), "poller")?;
+            let w = where_json(c, p.id)?;
+            assert_eq!(step(&w)["prs"], json!(["#10", "#11"]));
+            assert!(step(&w)["hint"].as_str().unwrap().contains("in 2 open PRs: a step is one PR"));
+            assert_eq!(w.as_array().unwrap().len(), 1, "two waiting PRs are a step or two");
+
+            // A third ready PR is one too many; a draft isn't waiting for the owner.
+            sync(c, &p, "o/r", &pr(12, "smart-albums", "covers"), "poller")?;
+            let mut draft = pr(13, "covers", "faces");
+            draft.draft = true;
+            sync(c, &p, "o/r", &draft, "poller")?;
+            let w = where_json(c, p.id)?;
+            let deep = w.as_array().unwrap().iter().find(|e| e.get("prs_waiting").is_some()).cloned().unwrap();
+            assert_eq!(deep["prs_waiting"], 3);
+            assert!(deep["hint"].as_str().unwrap().starts_with("3 PRs wait for the owner, #10 first"));
+
+            // Merged PRs leave the step and the count.
+            let mut merged = pr(10, "main", "albums");
+            merged.state = "merged".into();
+            sync(c, &p, "o/r", &merged, "poller")?;
+            let w = where_json(c, p.id)?;
+            assert_eq!(step(&w)["prs"], json!(["#11"]));
+            assert!(step(&w).get("hint").is_none());
+            assert!(w.as_array().unwrap().iter().all(|e| e.get("prs_waiting").is_none()));
             Ok(())
         })
         .unwrap();

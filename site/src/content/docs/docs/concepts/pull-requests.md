@@ -7,6 +7,16 @@ Agents open pull requests on GitHub as usual. AgentFlow picks them up from the p
 repository by itself: every three minutes it reads each active project's open PRs and the ones it
 still thinks are open. Merges, closes and failing CI become news for the agent.
 
+## One PR per step
+
+A step is one PR, or one per theme in a big step, and each of its tasks is a commit in it, not a
+PR of its own. The owner merges it once they've tried it, so a stack stays a step or two deep.
+Give the step's tasks its branch (`branch` in `add_tasks`), and the PR links them by itself.
+
+The agent's `where` (in `hello`) names each step's open PRs. It says so when a step's tasks are
+in several, and when more than two ready PRs wait for the owner: then the agent tells the owner
+what to try and merge before it stacks more.
+
 ## Merge order
 
 The **Pull requests** tab lists a project's open PRs in merge order, worked out from their bases,

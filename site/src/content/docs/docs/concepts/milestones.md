@@ -25,7 +25,10 @@ each with an estimate.
 - The agent **concludes** it with `conclude_step` once its tasks are done, with a few lines on what
   it brought. AgentFlow adds the numbers, the PRs and the owner's decisions.
 - Tasks still open must be moved, parked or dropped first, or all moved on with `move_open_to`.
-- **Open PRs and untested builds never hold a step.** The agent stacks them and moves on.
+- **A step is one pull request**, or one per theme in a big step, with each task a commit in it.
+  The owner merges it once they've tried it.
+- **Its open PR and untested builds never hold a step.** The agent concludes it and starts the
+  next step on top, keeping stacks a step or two deep.
 
 A **review** is a step of its own: who reviewed (fresh agents with no context of the work), the
 commit, the owner's words, and the reports as notes. Its findings go in as tasks, ranked by
