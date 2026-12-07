@@ -1,0 +1,11 @@
+# Every hour: the first run of a day (UTC) makes its backup, the others find it there.
+[Unit]
+Description=Back up AgentFlow every day
+
+[Timer]
+OnCalendar=hourly
+RandomizedDelaySec=5m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

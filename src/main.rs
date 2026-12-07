@@ -21,18 +21,13 @@ struct Args {
 enum Command {
     /// Run the server.
     Serve,
-    /// Back up the database now, into the data folder's backups (e.g. before an install). Opens it
-    /// read-only, so it never migrates it; the server may keep running.
-    Backup {
-        /// What it's for, in the file's name, e.g. "pre-install".
-        #[arg(long, default_value = "")]
-        name: String,
-    },
-    /// Put a backup back in place of the database, with its notes, screenshots and push key when
-    /// it has them. AgentFlow must be stopped; what it replaces is kept beside it.
-    Restore {
-        /// The backup, e.g. <data_dir>/backups/flow-2026-11-30.db.
-        file: PathBuf,
+    /// Write every project as Markdown, readable without AgentFlow, into <data_dir>/export or
+    /// another folder. Opens the database read-only, so the server may keep running. Not a backup:
+    /// back up the data folder yourself (see the self-hosting docs).
+    Export {
+        /// The folder to write into.
+        #[arg(long)]
+        to: Option<PathBuf>,
     },
     /// Print the root command that installs Claude Code managed settings keeping agents' file
     /// tools away from AgentFlow's tokens and data (the packages will do this themselves).
@@ -74,31 +69,11 @@ fn main() -> anyhow::Result<()> {
             let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
             runtime.block_on(web::serve(web::AppState::new(db, config, vapid, std::sync::Arc::new(github::GhCli))))
         }
-        Command::Backup { name } => {
+        Command::Export { to } => {
             let config = config::Config::load(&config_path)?;
-            let path = agentflow::backup::backup_named(&config.data_dir(), &config.db_path(), &name)?;
-            println!("{}", path.display());
-            Ok(())
-        }
-        Command::Restore { file } => {
-            let config = config::Config::load(&config_path)?;
-            agentflow::backup::refuse_if_running(config.listen, &config.admin_socket())?;
-            let r = agentflow::backup::restore(&config.data_dir(), &config.db_path(), &file)?;
-            println!("restored {}", file.display());
-            if let Some(b) = &r.before {
-                println!("the database it replaced is kept as {}", b.display());
-            }
-            match &r.files {
-                Some(f) => println!(
-                    "notes, screenshots and vapid.key came from {} (the ones before are kept beside them)",
-                    f.display()
-                ),
-                None => println!("this backup has no files folder: notes, screenshots and keys were left as they are"),
-            }
-            if !r.missing.is_empty() {
-                println!("{} files the database names are missing: {}", r.missing.len(), r.missing.join(", "));
-            }
-            println!("start AgentFlow again; an older backup is brought up to date as it starts");
+            let dir = to.unwrap_or_else(|| config.data_dir().join("export"));
+            let n = agentflow::export::export_from(&config.db_path(), &dir)?;
+            println!("exported {n} projects to {}", dir.display());
             Ok(())
         }
         Command::ManagedSettings => {

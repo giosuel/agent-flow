@@ -1,6 +1,6 @@
 ---
 title: Self-hosting
-description: Running AgentFlow as its own user or as one user, https, passkeys, access, backups.
+description: Running AgentFlow as its own user or as one user, https, passkeys, access, what to back up.
 ---
 
 AgentFlow runs on one machine, usually the one the agents work on. There are two ways to run it.
@@ -77,7 +77,7 @@ script and the `flow` download are public.
   may use; every link is logged and pushed.
 - **Machines** connect with `flow connect` (or the install script): the owner approves in the
   browser, and the machine gets a read-only token of its own.
-- **The owner's admin jobs** from a connected machine (tokens, projects, backups, importing PRs)
+- **The owner's admin jobs** from a connected machine (tokens, projects, importing PRs)
   wait for approval in the browser, every time. A token on disk is never enough for them.
 - **Tokens** stand for a project's agent (changes its own project, reads the rest), the consultant
   (changes anything), a machine (reads) or a builder (builds). Only the owner's browser presses
@@ -85,41 +85,33 @@ script and the `flow` download are public.
 
 ## Backups
 
-Once a day the database is copied to `<data_dir>/backups/flow-<date>.db` and the copy is checked
-(`PRAGMA integrity_check`), and every project is exported as Markdown to
-`<data_dir>/export/<slug>.md`. Beside each copy, `files-<date>/` holds the notes, screenshots and
-`vapid.key` that go with it; the notes and screenshots are hard links, so they take no extra space
-on the same disk. `flow backup` makes a backup and the export at once, with the owner's approval;
-`agentflow backup` makes one right away on the server. The last 30 daily backups are kept, and the
-last 20 made on request.
+AgentFlow doesn't back itself up: that's the server admin's job, with the tools you already use.
+Everything it keeps is in its data folder (`/var/lib/agentflow`, or `~/.local/state/agentflow` for
+a single-user install). Back up:
 
-Not in a backup:
+- **The database, `flow.db`.** Copy it while AgentFlow runs with SQLite's online backup, for
+  example `sqlite3 flow.db ".backup '/backups/flow.db'"` or Python's `sqlite3.Connection.backup()`, or stop
+  AgentFlow and copy `flow.db` together with `flow.db-wal` if there is one. A plain `cp` of a
+  running database can give a damaged copy.
+- **`notes/` and `screenshots/`**: the files the notes and screenshots in the database point at.
+  A stored file is never rewritten, only replaced, so `rsync -aH` or hard-linked snapshots keep
+  every day's state cheaply.
+- **`vapid.key`**: without it every push subscription stops working and each device has to turn
+  notifications on again.
+- **`secret.key`**, somewhere apart from the rest, such as a password manager. The GitHub tokens in
+  Settings are encrypted with it, so a copy of the database alone never reveals them. Without it,
+  a restored AgentFlow works, but the two tokens in **Settings › GitHub** must be entered again.
+- **The config**, `/etc/agentflow/config.toml` (or `~/.config/agentflow/config.toml`).
 
-- **Build archives** (`builds/`) and the log archive (`log-archive/`): builds are large, and each
-  names the commit it was built from.
-- **`secret.key`**, on purpose. The GitHub tokens in Settings are encrypted with it, so a backup
-  alone never reveals them. Keep a copy of it somewhere else, such as a password manager. Without
-  it, a restored AgentFlow works, but the two tokens in **Settings › GitHub** must be entered again.
+`builds/` and `log-archive/` can be left out: builds are large and each names the commit it can be
+built from again.
 
-The backups sit on the server's own disk. To survive losing the disk, copy `backups/` to another
-machine with a tool that keeps hard links, such as `rsync -aH`.
+To restore, stop AgentFlow, put the files back in the data folder, owned by the server's user, and
+start it again. An older database is brought up to date as it starts.
 
-### Restoring a backup
-
-1. Stop AgentFlow: `sudo systemctl stop agentflow` (a single-user install:
-   `systemctl --user stop agentflow`).
-2. Restore it as the server's user:
-
-   ```sh
-   sudo -u agentflow agentflow --config /etc/agentflow/config.toml restore /var/lib/agentflow/backups/flow-2026-11-30.db
-   ```
-
-   A single-user install runs `agentflow restore ~/.local/state/agentflow/backups/flow-2026-11-30.db`.
-   It refuses while AgentFlow runs and refuses a damaged backup. The database it replaces is kept
-   as `flow.db.before-restore-<time>`. When the backup has its `files-<date>/` folder, its notes,
-   screenshots and `vapid.key` come back too, and the ones before are kept the same way.
-   `secret.key` isn't touched. At the end it lists the notes and screenshots whose file is missing.
-3. Start AgentFlow again. An older backup is brought up to date as it starts.
+`agentflow export` writes every project as Markdown to `<data_dir>/export/<slug>.md` (or
+`--to <folder>`), readable without AgentFlow. It opens the database read-only, so it can run while
+the server does, for instance after each backup.
 
 ## The handbook and the consultant
 

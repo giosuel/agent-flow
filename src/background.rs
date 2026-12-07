@@ -1,4 +1,4 @@
-//! The server's background loops (the GitHub poller, the transcript reader, backups, the build
+//! The server's background loops (the GitHub poller, the transcript reader, the build
 //! scheduler, …), kept running. Each runs as a task of its own under a supervisor: a panic ends
 //! only that task, is written to the Log, and the loop starts again after a pause. Before, one
 //! panic stopped a loop until the next restart, and nothing showed it (the review's A-7). Each
@@ -234,7 +234,7 @@ mod tests {
     fn a_hung_loop_is_late_and_an_ended_one_stopped() {
         let loops = Loops::default();
         let now = now_ms();
-        loops.with("backup", |h| {
+        loops.with("usage", |h| {
             *h =
                 Health { every: Some(Duration::from_secs(3600)), started_at: now - 9 * 3_600_000, ..Health::default() };
             h.last_round = now - 3 * 3_600_000;
@@ -248,8 +248,8 @@ mod tests {
         });
         let st = loops.status(now);
         let by = |n: &str| st.iter().find(|s| s.name == n).unwrap().clone();
-        assert!(by("backup").late, "no backup round for 3 hours");
-        assert_eq!(by("backup").quiet_s, 3 * 3600);
+        assert!(by("usage").late, "no usage round for 3 hours");
+        assert_eq!(by("usage").quiet_s, 3 * 3600);
         assert!(!by("transcript reader").late);
         assert_eq!((by("admin socket").late, by("admin socket").stopped), (false, true));
         assert_eq!(by("admin socket").last_round, None);

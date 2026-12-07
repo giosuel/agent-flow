@@ -503,7 +503,6 @@ async fn a_request_that_straddles_the_removal_makes_nothing() {
     let (mira_actor, admin_actor) = (signed_in(&s, mira).await, signed_in(&s, admin).await);
     let again = signed_in(&s, admin).await;
     s.db.call(move |c| {
-        let nowhere = std::path::Path::new("/nonexistent");
         let tokens = |c: &rusqlite::Connection| -> anyhow::Result<i64> {
             Ok(c.query_row("SELECT count(*) FROM tokens WHERE approved_by IS NOT NULL", [], |r| r.get(0))?)
         };
@@ -526,7 +525,7 @@ async fn a_request_that_straddles_the_removal_makes_nothing() {
         }
         crate::people::remove(c, mira)?;
         for a in &approved {
-            let e = execute(c, a, nowhere, &mira_actor).expect_err(&a.action);
+            let e = execute(c, a, &mira_actor).expect_err(&a.action);
             assert!(format!("{e:#}").contains("nothing was made"), "{}: {e:#}", a.action);
         }
         assert_eq!(tokens(c)?, 0, "a token was made for someone removed");
@@ -546,7 +545,7 @@ async fn a_request_that_straddles_the_removal_makes_nothing() {
         let (code, _) = create(c, "connect", &json!({}), "gio@lost", "", None)?;
         let a = decide(c, &code, true, Some(admin))?;
         crate::people::reset_admin(c, admin)?;
-        assert!(execute(c, &a, nowhere, &admin_actor).is_err(), "made from a browser signed out by the setup");
+        assert!(execute(c, &a, &admin_actor).is_err(), "made from a browser signed out by the setup");
         assert!(crate::onboard::new_setup_code(c, vinculum, &again).is_err(), "every browser of theirs");
         assert_eq!((tokens(c)?, codes(c)?), (0, 0));
         // A device link made in Settings would sign whoever holds that browser in as the admin.
@@ -567,7 +566,7 @@ async fn a_request_that_straddles_the_removal_makes_nothing() {
         let anew = auth::session_actor(c, &secret, &limits)?.unwrap();
         let (code, _) = create(c, "connect", &json!({}), "gio@new", "", None)?;
         let a = decide(c, &code, true, Some(admin))?;
-        assert!(execute(c, &a, nowhere, &anew)?["token"].is_string());
+        assert!(execute(c, &a, &anew)?["token"].is_string());
         crate::onboard::new_setup_code(c, vinculum, &anew)?;
         device(c, &anew)?;
         assert_eq!((tokens(c)?, codes(c)?, links(c)?), (1, 1, before + 1));

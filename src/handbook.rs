@@ -4,7 +4,7 @@
 //! actually make it so its not in git, we can just have it as actual files, and then have the
 //! backup make sure we don't lose anything. this way we don't have to care about the repo".
 //!
-//! Every file is kept in the database (so the daily backup holds it), each edit a revision; they're
+//! Every file is kept in the database (so a backup of the database holds it), each edit a revision; they're
 //! written out as plain files under `<data_dir>/handbook`, and `flow` keeps a copy on every machine
 //! (`~/.local/share/agentflow/handbook`), which Claude Code's `~/.claude/CLAUDE.md` includes. The
 //! owner edits on the Handbook page, the consultant through MCP; agents read through MCP.

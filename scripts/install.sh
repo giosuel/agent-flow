@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Builds the release programs (on the builder when it can), installs the server as ~/.local/bin/agentflow and the client as
-# ~/.local/bin/flow, and (re)starts the user service.
+# ~/.local/bin/flow, and (re)starts the user service. Also installs our own instance's daily backup
+# (scripts/backup.py as ~/.local/bin/agentflow-backup, with a timer); it isn't in the packages.
 # Run from a checkout on the server. Uses its own target dir and a memory cap (shared machine).
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -36,10 +37,10 @@ for bin in agentflow flow agentflow-builder; do
   "$rel/$bin" --version >/dev/null || { echo "$rel/$bin doesn't start here; nothing was installed" >&2; exit 1; }
 done
 install -d "$HOME/.local/bin" "$HOME/.config/systemd/user"
-# A backup before anything changes, by the new program (it opens the database read-only, so it
-# never migrates it; the old server keeps running until the restart below).
+# A backup before anything changes (scripts/backup.py: our own instance's backup, not shipped; it
+# opens the database read-only, and the old server keeps running until the restart below).
 if [ -n "${AGENTFLOW_CONFIG:-}" ] || [ -f "$HOME/.config/agentflow/config.toml" ]; then
-  "$rel/agentflow" backup --name "pre-install-$(scripts/version.sh 2>/dev/null | tr -c 'A-Za-z0-9.\n-' '-' | tail -c 40)" ||
+  python3 scripts/backup.py --no-export --name "pre-install-$(scripts/version.sh 2>/dev/null | tr -c 'A-Za-z0-9.\n-' '-' | tail -c 40)" ||
     { echo "the backup failed; nothing was installed" >&2; exit 1; }
 fi
 # Copy next to the old binary, then rename: a running server keeps its file until it restarts.
@@ -50,8 +51,12 @@ done
 # flow-run was the same program by another name; `flow run` replaces it.
 if [ -L "$HOME/.local/bin/flow-run" ]; then rm "$HOME/.local/bin/flow-run"; fi
 install -m 644 packaging/agentflow.service "$HOME/.config/systemd/user/agentflow.service"
+# The daily backup, which the server no longer makes itself (D-315).
+install -m 755 scripts/backup.py "$HOME/.local/bin/agentflow-backup"
+install -m 644 scripts/agentflow-backup.service scripts/agentflow-backup.timer "$HOME/.config/systemd/user/"
 systemctl --user daemon-reload
 systemctl --user enable agentflow.service >/dev/null
+systemctl --user enable --now agentflow-backup.timer >/dev/null
 systemctl --user restart agentflow.service
 sleep 1
 systemctl --user --no-pager --lines=5 status agentflow.service

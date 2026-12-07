@@ -372,7 +372,6 @@ pub async fn serve(state: AppState) -> anyhow::Result<()> {
             "config: build_servers (SSH builders) are no longer used; remove them. Builders connect themselves: flow builder add"
         );
     }
-    crate::backup::spawn(state.clone());
     crate::machine::spawn_sampler(state.clone());
     crate::remote::spawn(state.clone());
     spawn_archiver(state.clone());

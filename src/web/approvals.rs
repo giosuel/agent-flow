@@ -278,9 +278,8 @@ async fn carry_out(state: &AppState, a: &Approval, by: &Actor) -> anyhow::Result
         let (added, linked) = state.db.call(move |c| crate::prs::import(c, &p, &repo, &wanted, &who)).await?;
         return Ok(json!({"imported": added, "linked": linked}));
     }
-    let data = state.config.data_dir();
     let (a, by) = (a.clone(), by.clone());
-    state.db.call(move |c| approvals::execute(c, &a, &data, &by)).await
+    state.db.call(move |c| approvals::execute(c, &a, &by)).await
 }
 
 #[derive(Deserialize)]
