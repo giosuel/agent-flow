@@ -240,13 +240,18 @@ async fn a_machine_connects_after_the_owner_approves() {
         .http
         .post(s.url("/api/approvals"))
         .bearer_auth(&project)
-        .json(&json!({"action": "backup", "machine": "x"}))
+        .json(&json!({"action": "import_prs", "machine": "x"}))
         .send()
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::FORBIDDEN);
-    let res =
-        s.http.post(s.url("/api/approvals")).json(&json!({"action": "backup", "machine": "x"})).send().await.unwrap();
+    let res = s
+        .http
+        .post(s.url("/api/approvals"))
+        .json(&json!({"action": "import_prs", "machine": "x"}))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(res.status(), StatusCode::FORBIDDEN, "admin jobs come from a connected machine");
     let asked: Value = s
         .http

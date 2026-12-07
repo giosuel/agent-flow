@@ -58,8 +58,6 @@ enum Command {
         #[command(flatten)]
         client: cli::ClientArgs,
     },
-    /// Back up the server's database now and export every project (with your approval).
-    Backup(cli::ClientArgs),
     /// Bring a project's older PRs in as records, e.g. `flow import-prs imaginarium 300-374`
     /// (with your approval).
     ImportPrs {
@@ -387,7 +385,6 @@ fn real_main() -> anyhow::Result<()> {
                 connect::project_setup(&config_path, &client, folder, code, name)
             }
         },
-        Command::Backup(client) => connect::backup(&config_path, &client),
         Command::ImportPrs { project, range, client } => connect::import_prs(&config_path, &client, &project, &range),
         Command::Server { command: ServerCommand::Setup { socket } } => connect::server_setup(socket.as_deref()),
         Command::Server { command: ServerCommand::Invite { socket } } => connect::server_invite(socket.as_deref()),

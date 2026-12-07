@@ -22,7 +22,7 @@ pub struct Config {
     /// passkey relying party, the origin cookie posts must come from, and the MCP endpoint's
     /// allowed Host headers.
     pub public_url: String,
-    /// Database, VAPID keys, backups and log archives.
+    /// Database, VAPID keys, notes, screenshots, builds and log archives.
     pub data_dir: String,
     /// Requests from these peers may set X-Forwarded-For (Caddy on the same machine).
     pub trusted_proxies: Vec<std::net::IpAddr>,

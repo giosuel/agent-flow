@@ -2,7 +2,7 @@
 //! beside the text) and edited the same way, the whole file as Markdown with a preview (the owner,
 //! 2026-11-18: "make the handbook the same as the project document, not have each section edited
 //! manually, but in the markdown editor instead with the preview. reuse the components"). Every
-//! save is a revision kept by AgentFlow and its backup, no git; a save over the consultant's newer
+//! save is a revision kept in the database (and so in its backups), no git; a save over the consultant's newer
 //! edit merges by section. `GET /api/handbook` hands every file to `flow` for each machine's copy.
 
 use askama::Template;

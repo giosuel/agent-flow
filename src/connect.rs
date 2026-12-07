@@ -1,5 +1,5 @@
 //! `flow connect`, `disconnect`, `status`, `update`, the owner's admin jobs (`flow token`,
-//! `project`, `backup`, `import-prs`) and `flow server add-passkey` (the owner, 2026-11-13).
+//! `project`, `import-prs`) and `flow server add-passkey` (the owner, 2026-11-13).
 //!
 //! Connecting and the admin jobs wait for the owner's approval on the page (see
 //! [`crate::approvals`]): flow shows a link and a short code, opens the browser when it can, and
@@ -369,16 +369,6 @@ pub fn project_list(config_path: &Path, args: &ClientArgs) -> anyhow::Result<()>
             p["status"].as_str().unwrap_or(""),
             p["checkout"].as_str().unwrap_or("")
         );
-    }
-    Ok(())
-}
-
-pub fn backup(config_path: &Path, args: &ClientArgs) -> anyhow::Result<()> {
-    let client = Client::new(config_path, args)?;
-    let r = approve(&client, "backup", json!({}))?;
-    match r["backup"].as_str() {
-        Some(p) => println!("Backed up to {p} on the server; exported {} projects.", r["exported"]),
-        None => println!("Exported {} projects (today's backup existed already).", r["exported"]),
     }
     Ok(())
 }
@@ -1061,7 +1051,7 @@ mod tests {
             {"name": "GitHub poller", "quiet_s": 20, "late": false, "stopped": false, "panics": 2},
             {"name": "admin socket", "quiet_s": 0, "late": false, "stopped": true, "panics": 0},
             {"name": "archiver", "quiet_s": 600, "late": false, "stopped": false, "panics": 0},
-            {"name": "backup", "quiet_s": 10800, "late": true, "stopped": false, "panics": 0},
+            {"name": "usage", "quiet_s": 10800, "late": true, "stopped": false, "panics": 0},
         ]);
         let wrong = loops_wrong(loops.as_array().unwrap());
         assert_eq!(
@@ -1069,7 +1059,7 @@ mod tests {
             [
                 (false, "GitHub poller: started again after 2 panic(s); see the Log".to_owned()),
                 (true, "admin socket: stopped (the server's log says why)".to_owned()),
-                (true, "backup: no round for 3 h".to_owned()),
+                (true, "usage: no round for 3 h".to_owned()),
             ]
         );
     }

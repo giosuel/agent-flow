@@ -1,6 +1,6 @@
 //! Approvals: what `flow` asks for and the owner approves on the page, signed in with their
 //! passkey (the owner, 2026-11-13). Connecting a machine (`flow connect`) and the owner's admin
-//! jobs (tokens, projects, backups, importing PRs): a token on disk is never enough for those,
+//! jobs (tokens, projects, importing PRs): a token on disk is never enough for those,
 //! because agents running as the same Unix user could read it.
 //!
 //! `flow` sends a request and gets a short code, shown on both sides so the owner can tell it's
@@ -39,7 +39,6 @@ pub const ACTIONS: &[&str] = &[
     "project_create",
     "builder_create",
     "builder_remove",
-    "backup",
     "import_prs",
 ];
 
@@ -105,7 +104,7 @@ pub fn check_args(c: &Connection, action: &str, args: &Value) -> anyhow::Result<
     let s = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("").trim().to_owned();
     let n = |k: &str| args.get(k).and_then(Value::as_i64);
     match action {
-        "connect" | "backup" => Ok(()),
+        "connect" => Ok(()),
         "token_create" => {
             let kind: TokenKind = s("kind").parse()?;
             match kind {
@@ -385,7 +384,7 @@ pub fn poll(c: &Connection, secret: &str) -> anyhow::Result<Option<Value>> {
 /// writes carries their name, and the tokens it makes are theirs to answer for (they go when the
 /// person is removed). Approving and doing are two database calls: a token isn't made for someone
 /// removed or set up again between them (`auth::create_token_as`).
-pub fn execute(c: &mut Connection, a: &Approval, data_dir: &std::path::Path, by: &Actor) -> anyhow::Result<Value> {
+pub fn execute(c: &mut Connection, a: &Approval, by: &Actor) -> anyhow::Result<Value> {
     let who = by.name();
     let s = |k: &str| a.args.get(k).and_then(Value::as_str).unwrap_or("").trim().to_owned();
     let n = |k: &str| a.args.get(k).and_then(Value::as_i64).unwrap_or(0);
@@ -478,13 +477,6 @@ pub fn execute(c: &mut Connection, a: &Approval, data_dir: &std::path::Path, by:
             crate::builders::hub().drop_builder(&s("name"));
             Ok(json!({"removed": s("name")}))
         }
-        "backup" => {
-            let now = now_ms();
-            let stamp = format!("{}-{}", crate::util::fmt_date(now), crate::util::fmt_hm(now).replace(':', ""));
-            let made = crate::backup::backup(c, data_dir, &stamp)?;
-            let n = crate::backup::export(c, data_dir)?;
-            Ok(json!({"backup": made.map(|p| p.display().to_string()), "exported": n}))
-        }
         other => bail!("{other} isn't done here"),
     }
 }
@@ -514,7 +506,6 @@ pub fn describe(a: &Approval) -> String {
         "token_rotate" => format!("Replace token {} with a new one", n("id")),
         "project_add" => format!("Add the project {} ({})", s("name"), s("slug")),
         "project_create" => format!("Create the project {} ({}) in {}", s("name"), s("slug"), s("folder")),
-        "backup" => "Back up the database and export every project".into(),
         "builder_create" => {
             format!("Add the builder {} on {} (it runs agents' builds and tests)", s("name"), a.machine)
         }
@@ -540,7 +531,7 @@ mod tests {
             let a = decide(c, &code.to_lowercase(), true, None)?;
             // Approved but not done yet: flow keeps waiting instead of getting nothing.
             assert_eq!(super::poll(c, &poll)?.unwrap()["state"], "pending");
-            let out = execute(c, &a, std::path::Path::new("/nonexistent"), &Actor::System("test"));
+            let out = execute(c, &a, &Actor::System("test"));
             finish(c, a.id, &out)?;
             let got = super::poll(c, &poll)?.unwrap();
             assert_eq!(got["state"], "approved");
@@ -566,7 +557,8 @@ mod tests {
             assert!(create(c, "token_create", &json!({"kind": "device", "name": "x"}), "m", "d", None).is_err());
             assert!(create(c, "sudo", &json!({}), "m", "d", None).is_err());
             assert!(create(c, "connect", &json!({}), "", "", None).is_err(), "names the machine");
-            let (code, poll) = create(c, "backup", &json!({}), "viber@pc", "pc", None)?;
+            let (code, poll) =
+                create(c, "project_add", &json!({"slug": "newp", "name": "New"}), "viber@pc", "pc", None)?;
             decide(c, &code, false, None)?;
             assert_eq!(super::poll(c, &poll)?.unwrap()["state"], "denied");
             let (_, poll) = create(c, "connect", &json!({}), "viber@pc", "", None)?;
@@ -580,7 +572,10 @@ mod tests {
                 create(c, "connect", &json!({}), &format!("m{i}"), "", Some(&format!("10.0.1.{i}")))?;
             }
             assert!(create(c, "connect", &json!({}), "m", "", Some("10.0.2.1")).is_err(), "a flood is cut off");
-            assert!(create(c, "backup", &json!({}), "viber@pc", "pc", None).is_ok(), "the owner still gets through");
+            assert!(
+                create(c, "project_add", &json!({"slug": "newp", "name": "New"}), "viber@pc", "pc", None).is_ok(),
+                "the owner still gets through"
+            );
             Ok(())
         })
         .unwrap();
@@ -619,7 +614,7 @@ mod tests {
                 create(c, "token_rotate", &json!({"id": adm, "note": "your laptop's token"}), "m", "d", None).is_err()
             );
             assert!(create(c, "connect", &json!({"note": "the owner's phone"}), "m", "", None).is_err());
-            assert!(create(c, "backup", &json!(["x"]), "m", "d", None).is_err(), "not an object");
+            assert!(create(c, "project_add", &json!(["x"]), "m", "d", None).is_err(), "not an object");
             // What flow sends still goes through.
             let builder = json!({"name": "testbox", "threads": 16, "memory_gb": 64, "user": "builder"});
             create(c, "builder_create", &builder, "m", "d", None)?;
@@ -666,7 +661,7 @@ mod tests {
             let repo = crate::projects::ProjectPatch { repo: Some("giosuel/vinculum".into()), ..Default::default() };
             crate::projects::update(c, a.id, &repo, "owner")?;
             let ap = decide(c, &code, true, None)?;
-            let out = execute(c, &ap, std::path::Path::new("/nonexistent"), &Actor::System("test"));
+            let out = execute(c, &ap, &Actor::System("test"));
             assert!(format!("{:#}", out.unwrap_err()).contains("the repository of the project vinculum"));
             assert!(crate::projects::get(c, "vinculum2")?.is_none(), "the failed setup left the project behind");
             let tokens: i64 = c.query_row("SELECT count(*) FROM tokens", [], |r| r.get(0))?;

@@ -167,7 +167,7 @@ fn cut_off(conn: &Connection, id: i64) -> anyhow::Result<usize> {
             params![why, now, t.name],
         )?;
     }
-    // Only results that hold a token: an import, a new project or a backup they approved is done,
+    // Only results that hold a token: an import or a project they added is done,
     // and saying "failed" to the terminal that asked would be wrong.
     conn.execute(
         "UPDATE approvals SET state = 'failed', error = ?1, result = NULL
@@ -443,8 +443,8 @@ mod tests {
             let cut: Vec<String> = tokens_to_cut(c, a)?.iter().map(|t| t.whose()).collect();
             assert_eq!(cut, vec!["the machine viber@mothman", "the project lituus"]);
             // A request waiting from the machine they connected is void too.
-            let (_, poll) = crate::approvals::create(c, "backup", &serde_json::json!({}), "m", "viber@mothman", None)?;
-            // Results the terminal hasn't fetched yet: a token goes, a finished backup stays done.
+            let (_, poll) = crate::approvals::create(c, "connect", &serde_json::json!({}), "m", "viber@mothman", None)?;
+            // Results the terminal hasn't fetched yet: a token goes, a project added stays done.
             let unfetched = |c: &Connection, action: &str, args: serde_json::Value| -> anyhow::Result<String> {
                 let (code, poll) = crate::approvals::create(c, action, &args, "m", "viber@old", None)?;
                 let ap = crate::approvals::decide(c, &code, true, Some(a))?;
@@ -452,10 +452,10 @@ mod tests {
                 Ok(poll)
             };
             let token = unfetched(c, "token_create", serde_json::json!({"kind": "admin", "name": "helper"}))?;
-            let backup = unfetched(c, "backup", serde_json::json!({}))?;
+            let added = unfetched(c, "project_add", serde_json::json!({"slug": "newp", "name": "New"}))?;
             reset_admin(c, a)?;
             assert_eq!(crate::approvals::poll(c, &token)?.unwrap()["state"], "failed");
-            assert_eq!(crate::approvals::poll(c, &backup)?.unwrap()["result"]["made"], "x", "done, and said so");
+            assert_eq!(crate::approvals::poll(c, &added)?.unwrap()["result"]["made"], "x", "done, and said so");
             assert!(token_actor(c, &machine, "x")?.is_none() && token_actor(c, &agent, "x")?.is_none());
             assert!(token_actor(c, &old, "x")?.is_some(), "from before approvers were kept");
             assert_eq!(crate::approvals::poll(c, &poll)?.unwrap()["state"], "denied");
