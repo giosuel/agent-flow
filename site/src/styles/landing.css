@@ -55,9 +55,6 @@ img { max-width: 100%; }
 /* ------------------------------------------------------------ Section heads */
 section { position: relative; }
 .sec { padding: clamp(72px, 10vw, 140px) 0 0; }
-.sec-head { display: flex; align-items: center; gap: 12px; margin-bottom: 22px; font: 500 12px/1 var(--mono); letter-spacing: 0.16em; text-transform: uppercase; color: var(--muted); }
-.sec-head .n { color: var(--accent); }
-.sec-head .rule { flex: 1; height: 1px; background: linear-gradient(90deg, var(--line), transparent); }
 .sec-title { font-size: clamp(30px, 4.2vw, 56px); line-height: 1.05; letter-spacing: -0.03em; font-weight: 600; max-width: 20ch; text-wrap: balance; }
 .sec-lead { margin-top: 18px; max-width: 64ch; font-size: clamp(16px, 1.35vw, 19px); line-height: 1.6; color: var(--ink2); }
 .sec-top { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: var(--sp-8) clamp(32px, 5vw, 96px); align-items: end; margin-bottom: clamp(32px, 4vw, 56px); }
