@@ -122,17 +122,18 @@ pub fn folder_for(dir: &str) -> String {
 /// The projects' checkouts (expanded) and their transcript folders.
 struct Checkouts(Vec<(PathBuf, String, i64)>);
 
-impl Checkouts {
-    fn load(conn: &Connection) -> anyhow::Result<Self> {
-        Ok(Self(
-            crate::projects::sync::list(conn)?
-                .into_iter()
-                .filter(|p| !p.checkout.trim().is_empty())
-                .map(|p| (expand_home(p.checkout.trim()), folder_for(&p.checkout), p.id))
-                .collect(),
-        ))
-    }
+/// The projects' checkouts, for [`Checkouts::project`].
+fn checkouts(conn: &Connection) -> anyhow::Result<Checkouts> {
+    Ok(Checkouts(
+        crate::projects::sync::list(conn)?
+            .into_iter()
+            .filter(|p| !p.checkout.trim().is_empty())
+            .map(|p| (expand_home(p.checkout.trim()), folder_for(&p.checkout), p.id))
+            .collect(),
+    ))
+}
 
+impl Checkouts {
     /// A call's project: the checkout its working directory is in (the deepest, for nested ones),
     /// else the one whose folder the transcript is in. A project renamed since its session started
     /// keeps a folder of the old name, so the directory comes first.
@@ -241,7 +242,7 @@ impl Read {
     /// project), only Claude Code's own links are kept, and nothing is dated in the future.
     pub fn confine(&mut self, conn: &Connection, project_id: i64) -> anyhow::Result<()> {
         let now = crate::util::now_ms();
-        let own = Checkouts::load(conn)?.0.into_iter().find(|(_, _, id)| *id == project_id);
+        let own = checkouts(conn)?.0.into_iter().find(|(_, _, id)| *id == project_id);
         match own {
             Some((dir, folder, _)) => {
                 self.folder = folder;
@@ -439,7 +440,7 @@ pub fn store(conn: &mut Connection, read: &Read) -> anyhow::Result<usize> {
 /// Like [`store`]; `project` given, everything read counts for that project (an upload from
 /// `flow sync`, whose folders the server can't see).
 pub fn store_as(conn: &mut Connection, read: &Read, project: Option<i64>) -> anyhow::Result<usize> {
-    let checkouts = Checkouts::load(conn)?;
+    let checkouts = checkouts(conn)?;
     let mut touches: HashMap<i64, Vec<(i64, i64)>> = HashMap::new();
     // The write lock at once: a transaction that starts reading and writes later fails outright
     // ("database is locked", SQLITE_BUSY_SNAPSHOT) when another write lands in between, which
@@ -521,7 +522,7 @@ pub fn store_as(conn: &mut Connection, read: &Read, project: Option<i64>) -> any
 /// worked in the project's checkout (the deepest one, for nested checkouts), or its transcripts are
 /// in the checkout's folder.
 pub fn session_link(conn: &Connection, project_id: i64) -> anyhow::Result<Option<(String, i64)>> {
-    let checkouts = Checkouts::load(conn)?;
+    let checkouts = checkouts(conn)?;
     let Some((dir, folder, _)) = checkouts.0.iter().find(|(_, _, id)| *id == project_id) else {
         return Ok(None);
     };
@@ -548,7 +549,7 @@ pub fn session_link(conn: &Connection, project_id: i64) -> anyhow::Result<Option
 /// project's, even the part spent in a directory of an older name).
 pub fn assign_projects(conn: &Connection) -> anyhow::Result<()> {
     // Deepest checkouts first, as for new calls, so a nested checkout keeps its own calls.
-    let mut checkouts = Checkouts::load(conn)?.0;
+    let mut checkouts = checkouts(conn)?.0;
     checkouts.sort_by_key(|(dir, _, _)| std::cmp::Reverse(dir.as_os_str().len()));
     for (dir, folder, id) in checkouts {
         let dir = dir.to_string_lossy().to_string();
@@ -653,21 +654,36 @@ impl Tokens {
 }
 
 fn tokens_row(r: &rusqlite::Row, from: usize) -> rusqlite::Result<Tokens> {
+    let model: String = r.get(from)?;
+    let fast: bool = r.get(from + 1)?;
+    let calls: i64 = r.get(from + 2)?;
+    let cache_write: i64 = r.get(from + 4)?;
+    let sums = crate::prices::Tokens {
+        input: r.get(from + 3)?,
+        output: r.get(from + 5)?,
+        cache_read: r.get(from + 6)?,
+        cache_write,
+        cache_write_1h: r.get(from + 7)?,
+    };
+    let cost = crate::prices::cost(&model, &sums, fast);
     Ok(Tokens {
-        calls: r.get(from)?,
-        input: r.get(from + 1)?,
-        cache_write: r.get(from + 2)?,
-        output: r.get(from + 3)?,
-        cache_read: r.get(from + 4)?,
-        cost_micro: r.get::<_, Option<i64>>(from + 5)?.unwrap_or(0),
-        unpriced: r.get::<_, Option<i64>>(from + 6)?.unwrap_or(0),
+        calls,
+        input: sums.input,
+        cache_write,
+        output: sums.output,
+        cache_read: sums.cache_read,
+        cost_micro: cost.map_or(0, |d| (d * 1e6).round() as i64),
+        unpriced: if cost.is_some() { 0 } else { calls },
     })
 }
 
-/// The sums [`tokens_row`] reads, in its order.
-const SUMS: &str = "count(*), sum(input), sum(cache_write), sum(output), sum(cache_read), \
-                    sum(price_micro(model, input, output, cache_read, cache_write, cache_write_1h, fast)), \
-                    sum(price_micro(model, input, output, cache_read, cache_write, cache_write_1h, fast) IS NULL)";
+/// The sums [`tokens_row`] reads, in its order, for rows grouped by `model, fast` too (with
+/// [`BY_PRICE`]): a call's cost is linear in its tokens at one model's prices, so each group is
+/// priced once here, in Rust, instead of every row in SQL. Cache writes whose duration isn't known
+/// (`cache_write_1h` NULL) count at the hour's price.
+const SUMS: &str = "model, fast, count(*), sum(input), sum(cache_write), sum(output), sum(cache_read), \
+                    sum(coalesce(cache_write_1h, cache_write))";
+const BY_PRICE: &str = "model, fast";
 
 /// Counted in quarter hours, which every time zone's hours and days are made of.
 const QUARTER: i64 = 15 * 60_000;
@@ -677,7 +693,7 @@ const QUARTER: i64 = 15 * 60_000;
 pub fn buckets(conn: &Connection, bounds: &[i64]) -> anyhow::Result<Vec<(usize, Option<i64>, Tokens)>> {
     let (Some(&from), Some(&to)) = (bounds.first(), bounds.last()) else { return Ok(Vec::new()) };
     let mut stmt = conn.prepare(&format!(
-        "SELECT (at - ?1) / ?3, project_id, {SUMS} FROM usage WHERE at >= ?1 AND at < ?2 GROUP BY 1, 2"
+        "SELECT (at - ?1) / ?3, project_id, {SUMS} FROM usage WHERE at >= ?1 AND at < ?2 GROUP BY 1, 2, {BY_PRICE}"
     ))?;
     let rows = stmt.query_map(params![from, to, QUARTER], |r| {
         Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?, tokens_row(r, 2)?))
@@ -694,11 +710,19 @@ pub fn buckets(conn: &Connection, bounds: &[i64]) -> anyhow::Result<Vec<(usize, 
 
 /// One row per project (None: outside any project) for the window, with its session count.
 pub fn per_project(conn: &Connection, from: i64, to: i64) -> anyhow::Result<Vec<(Option<i64>, i64, Tokens)>> {
-    let mut stmt = conn.prepare(&format!(
-        "SELECT project_id, count(DISTINCT session), {SUMS} FROM usage WHERE at >= ?1 AND at < ?2 GROUP BY 1"
-    ))?;
-    let rows = stmt.query_map(params![from, to], |r| Ok((r.get(0)?, r.get(1)?, tokens_row(r, 2)?)))?;
-    Ok(rows.collect::<Result<_, _>>()?)
+    let mut stmt = conn
+        .prepare(&format!("SELECT project_id, {SUMS} FROM usage WHERE at >= ?1 AND at < ?2 GROUP BY 1, {BY_PRICE}"))?;
+    let rows = stmt.query_map(params![from, to], |r| Ok((r.get::<_, Option<i64>>(0)?, tokens_row(r, 1)?)))?;
+    let mut by: std::collections::BTreeMap<Option<i64>, Tokens> = Default::default();
+    for row in rows {
+        let (project, t) = row?;
+        by.entry(project).or_default().add(&t);
+    }
+    let mut stmt =
+        conn.prepare("SELECT project_id, count(DISTINCT session) FROM usage WHERE at >= ?1 AND at < ?2 GROUP BY 1")?;
+    let sessions: std::collections::HashMap<Option<i64>, i64> =
+        stmt.query_map(params![from, to], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+    Ok(by.into_iter().map(|(p, t)| (p, sessions.get(&p).copied().unwrap_or(0), t)).collect())
 }
 
 /// Per task in the window: (task id or None for "not in a task", project, main session, subagents).
@@ -722,7 +746,7 @@ impl TaskUsage {
 pub fn per_task(conn: &Connection, from: i64, to: i64) -> anyhow::Result<Vec<TaskUsage>> {
     let mut stmt = conn.prepare(&format!(
         "SELECT task_id, project_id, subagent, min(at), max(at), {SUMS} FROM usage
-         WHERE at >= ?1 AND at < ?2 AND project_id IS NOT NULL GROUP BY 1, 2, 3"
+         WHERE at >= ?1 AND at < ?2 AND project_id IS NOT NULL GROUP BY 1, 2, 3, {BY_PRICE}"
     ))?;
     type Row = (Option<i64>, Option<i64>, bool, i64, i64, Tokens);
     let rows: Vec<Row> = stmt
