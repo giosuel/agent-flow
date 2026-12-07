@@ -11,28 +11,27 @@ const base = import.meta.env.BASE_URL;
       </div>
       <p class="sec-lead">All three are Rust programs for Linux, built from one crate. The server keeps everything in one SQLite database and backs it up every day.</p>
     </div>
-    <div class="progs">
-      <article class="prog rv">
-        <span class="itile lg accent"><Icon name="server" class="lg" /></span>
-        <span class="role">The server</span>
-        <span class="bin">agentflow</span>
-        <p>The web app, the MCP endpoint and the API. Runs under systemd, as its own user on a shared machine.</p>
-        <ul><li><b>agentflow setup</b> · system service</li><li><b>agentflow backup</b> · copy the database</li><li><b>agentflow managed-settings</b></li></ul>
-      </article>
-      <article class="prog rv">
-        <span class="itile lg t-teal"><Icon name="code" class="lg" /></span>
-        <span class="role">The command</span>
-        <span class="bin">flow</span>
-        <p>What people and agents type: connect a machine, set up a project, publish and run builds, hand in notes.</p>
-        <ul><li><b>flow run</b> lumen 7</li><li><b>flow publish</b> · <b>flow screenshot</b> · <b>flow note</b></li><li><b>flow remote</b> · <b>flow time</b> · <b>flow wait</b></li></ul>
-      </article>
-      <article class="prog rv">
-        <span class="itile lg t-orange"><Icon name="hammer" class="lg" /></span>
-        <span class="role">The builder</span>
-        <span class="bin">agentflow-builder</span>
-        <p>Runs agents' builds and tests on a stronger machine. Connects out over a WebSocket and keeps jobs going through network drops.</p>
-        <ul><li><b>flow builder add</b> · on the machine</li><li><b>flow builder status</b> · live in the terminal</li><li><b>flow builder edit</b> · limits</li></ul>
-      </article>
+    <div class="progs-wrap rv">
+      <table class="table progs-t">
+        <thead><tr><th>Program</th><th>What it does</th><th>Main commands</th></tr></thead>
+        <tbody>
+          <tr>
+            <td class="bin">agentflow</td>
+            <td>The server: the web app, the MCP endpoint and the API. Runs under systemd, as its own user on a shared machine.</td>
+            <td class="cmds"><code>agentflow setup</code> <code>agentflow backup</code> <code>agentflow managed-settings</code></td>
+          </tr>
+          <tr>
+            <td class="bin">flow</td>
+            <td>What people and agents type: connect a machine, set up a project, publish and run builds, hand in notes.</td>
+            <td class="cmds"><code>flow run</code> <code>flow publish</code> <code>flow screenshot</code> <code>flow note</code> <code>flow remote</code> <code>flow time</code> <code>flow wait</code></td>
+          </tr>
+          <tr>
+            <td class="bin">agentflow-builder</td>
+            <td>Runs agents' builds and tests on a stronger machine. Connects out over a WebSocket and keeps jobs going through network drops.</td>
+            <td class="cmds"><code>flow builder add</code> <code>flow builder status</code> <code>flow builder edit</code></td>
+          </tr>
+        </tbody>
+      </table>
     </div>
   </div>
 </section>

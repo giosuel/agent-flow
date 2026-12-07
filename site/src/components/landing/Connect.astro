@@ -21,12 +21,12 @@ const base = import.meta.env.BASE_URL;
       <div class="node agents-n">
         <div class="node-k"><span class="itile t-violet"><Icon name="robot" /></span><span><b>Claude Code</b><span class="sub">one agent per project</span></span></div>
         <ul>
-          <li><Icon name="check" class="xs" /><span><span class="mono">hello</span> at every session start</span></li>
-          <li><Icon name="check" class="xs" /><span>tools for the plan, questions, PRs, builds</span></li>
-          <li><Icon name="check" class="xs" /><span>the owner's news in every reply</span></li>
+          <li><span class="mono">hello</span> at every session start</li>
+          <li>tools for the plan, questions, PRs, builds</li>
+          <li>your answers and other news in every tool reply</li>
         </ul>
       </div>
-      <div class="wire w1"><span>MCP · /mcp</span><i></i><i class="d"></i></div>
+      <div class="wire w1"><span>MCP · /mcp</span></div>
       <div class="node core">
         <div class="core-head"><img src={logo} alt="" width="44" height="44" /><span><b>agentflow</b><span class="sub">one server, one SQLite database</span></span></div>
         <div class="core-mods">
@@ -36,16 +36,16 @@ const base = import.meta.env.BASE_URL;
           <div class="mod"><b>Log</b><span>every request, never deleted</span></div>
         </div>
       </div>
-      <div class="wire w2 back"><span>HTTPS · push</span><i></i><i class="d"></i></div>
+      <div class="wire w2 back"><span>HTTPS · push</span></div>
       <div class="node you">
         <div class="node-k"><span class="itile t-teal"><Icon name="person" /></span><span><b>You</b><span class="sub">a browser or the home-screen app</span></span></div>
         <ul>
-          <li><Icon name="question" class="xs" /><span>Send answer</span></li>
-          <li><Icon name="tag" class="xs" /><span>Push tag</span></li>
-          <li><Icon name="play" class="xs" /><span>Works · Problem · Skip</span></li>
+          <li>Send answer</li>
+          <li>Push tag</li>
+          <li>Works · Problem · Skip</li>
         </ul>
       </div>
-      <div class="wire v"><span>WebSocket, connects out</span><i></i><i class="d"></i></div>
+      <div class="wire v"><span>WebSocket, connects out</span></div>
       <div class="node cli">
         <div class="node-k"><span class="itile"><Icon name="code" /></span><span><b>flow</b><span class="sub">on every machine</span></span></div>
         <ul>
@@ -57,53 +57,39 @@ const base = import.meta.env.BASE_URL;
         <div class="node-k"><span class="itile t-orange"><Icon name="server" /></span><span><b>agentflow-builder</b><span class="sub">build servers</span></span></div>
         <ul>
           <li><span class="mono">flow remote --name "Release build" -- cargo build --release</span></li>
-          <li><Icon name="check" class="xs" /><span>connects out over a WebSocket</span></li>
-          <li><Icon name="check" class="xs" /><span>only changed files travel</span></li>
+          <li>connects out over a WebSocket</li>
+          <li>only changed files travel</li>
         </ul>
       </div>
       <div class="node gh">
         <div class="node-k"><span class="itile"><Icon name="git" /></span><span><b>GitHub</b><span class="sub">through gh</span></span></div>
         <ul>
-          <li><Icon name="refresh" class="xs" /><span>PRs read every 3 minutes</span></li>
-          <li><Icon name="merge" class="xs" /><span>you merge there; AgentFlow sees it</span></li>
-          <li><Icon name="tag" class="xs" /><span>your Push tag</span></li>
+          <li>PRs read every 3 minutes</li>
+          <li>you merge there; AgentFlow sees it</li>
+          <li>your Push tag</li>
         </ul>
       </div>
     </div>
 
-    <div class="steps3">
-      <div class="step3 rv">
-        <span class="k">Step 1</span>
-        <h3>Connect the machine</h3>
-        <p>Installs <code class="mono">flow</code> and asks for your approval in the browser, with the same short code on both sides.</p>
-        <code class="cmd">curl -fsSL https://flow.example/install.sh | sh</code>
-      </div>
-      <div class="step3 rv">
-        <span class="k">Step 2</span>
-        <h3>Set up the project</h3>
-        <p>In the project's folder. It writes the MCP entry, the hooks and the token file, all kept out of git.</p>
-        <code class="cmd">cd ~/lumen && flow project setup</code>
-      </div>
-      <div class="step3 rv">
-        <span class="k">Step 3</span>
-        <h3>Start the agent</h3>
-        <p>Its hooks run <code class="mono">flow hello</code> at every start, <code class="mono">flow news</code> before your prompts, and <code class="mono">flow sync</code> after each reply.</p>
-        <code class="cmd">claude</code>
-      </div>
-    </div>
+    <h3 class="setup-h rv">Setting up a project</h3>
+    <ol class="setup rv">
+      <li><span>Connect the machine. This installs <code class="mono">flow</code> and asks for your approval in the browser, with the same short code on both sides.</span><code class="cmd">curl -fsSL https://flow.example/install.sh | sh</code></li>
+      <li><span>Set up the project, in its folder. This writes the MCP entry, the hooks and the token file, all kept out of git.</span><code class="cmd">cd ~/lumen && flow project setup</code></li>
+      <li><span>Start the agent. Its hooks run <code class="mono">flow hello</code> at every start, <code class="mono">flow news</code> before your prompts, and <code class="mono">flow sync</code> after each reply.</span><code class="cmd">claude</code></li>
+    </ol>
 
-    <div class="term json rv">
-      <div class="term-h"><i></i><i></i><i></i><span>~/lumen/.mcp.json, written by flow project setup</span></div>
-      <pre>&#123;
-  <span class="a">"mcpServers"</span>: &#123;
-    <span class="a">"agentflow"</span>: &#123;
-      <span class="a">"type"</span>: <span class="g">"http"</span>,
-      <span class="a">"url"</span>: <span class="g">"https://flow.example/mcp"</span>,
-      <span class="a">"headersHelper"</span>: <span class="g">"flow mcp-headers --token-file ~/.config/agentflow/tokens/lumen.token"</span>
+    <figure class="json rv">
+      <figcaption><code class="mono">~/lumen/.mcp.json</code>, written by <code class="mono">flow project setup</code></figcaption>
+      <pre class="cmd">&#123;
+  "mcpServers": &#123;
+    "agentflow": &#123;
+      "type": "http",
+      "url": "https://flow.example/mcp",
+      "headersHelper": "flow mcp-headers --token-file ~/.config/agentflow/tokens/lumen.token"
     &#125;
   &#125;
 &#125;</pre>
-    </div>
-    <p class="sub rv" style="margin-top: 14px">The token is read from its file whenever Claude connects, so it never sits in a config. <a href={`${base}docs/reference/mcp/`}>The MCP tools</a></p>
+    </figure>
+    <p class="sub rv" style="margin-top: 14px">Claude reads the token from its file when it connects, so <code class="mono">.mcp.json</code> doesn't contain it. See <a href={`${base}docs/reference/mcp/`}>the MCP tools</a>.</p>
   </div>
 </section>
