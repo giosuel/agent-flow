@@ -757,6 +757,10 @@ pub struct RemoteArgs {
     /// Which build server, if not the one picked in the project's Settings.
     #[arg(long)]
     pub server: Option<String>,
+    /// What it's on, for its row in Timings: a task (T-12), a step (P9.3d) or a PR (#58). Left out:
+    /// the one task in doing, or the one step under way. `flow time --on` around it sets it.
+    #[arg(long, env = "AGENTFLOW_ON", hide_env = true)]
+    pub on: Option<String>,
     /// A file or folder to bring back when it succeeds, e.g. target/release/app (repeat for more).
     /// target/… comes from the project's target folder there.
     #[arg(long = "fetch")]
@@ -900,11 +904,16 @@ fn tree_rss_kb(root: u32) -> u64 {
 pub fn time(config_path: &Path, a: TimeArgs) -> anyhow::Result<i32> {
     let client = Client::new(config_path, &a.client)?;
     let what = a.what.clone().unwrap_or_else(|| a.command.join(" ")).chars().take(200).collect::<String>();
+    // A flow remote times itself: its job is its row in Timings, with the builder's wall time.
+    // Measured here it'd be the client waiting (0 s CPU, 15 MB), so it only gets the --on.
+    let remote = wraps_flow_remote(&a.command);
     let start = std::time::Instant::now();
-    let mut child = std::process::Command::new(&a.command[0])
-        .args(&a.command[1..])
-        .spawn()
-        .with_context(|| format!("couldn't start {}", a.command[0]))?;
+    let mut cmd = std::process::Command::new(&a.command[0]);
+    cmd.args(&a.command[1..]);
+    if let (true, Some(on)) = (remote, &a.on) {
+        cmd.env("AGENTFLOW_ON", on);
+    }
+    let mut child = cmd.spawn().with_context(|| format!("couldn't start {}", a.command[0]))?;
     let pid = child.id();
     let peak = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -931,6 +940,10 @@ pub fn time(config_path: &Path, a: TimeArgs) -> anyhow::Result<i32> {
         cpu_ms.map(|c| format!("{:.0} s", c as f64 / 1000.0)).unwrap_or_else(|| "?".into()),
         crate::times::fmt_mb(peak_mb),
     );
+    if remote {
+        eprintln!("flow time: the job is its own timing, on its page and in Timings");
+        return Ok(code);
+    }
     let body = serde_json::json!({"what": what, "wall_ms": wall_ms, "cpu_ms": cpu_ms, "peak_mb": peak_mb,
         "exit_code": code, "on": a.on.clone().unwrap_or_default()});
     match client.post_json("/api/timings", &body) {
@@ -938,6 +951,12 @@ pub fn time(config_path: &Path, a: TimeArgs) -> anyhow::Result<i32> {
         Err(e) => eprintln!("flow time: not logged: {e:#}"),
     }
     Ok(code)
+}
+
+/// Whether a command is `flow remote …`, maybe behind wrappers (`timeout 600 flow remote …`,
+/// `~/.local/bin/flow remote …`).
+fn wraps_flow_remote(command: &[String]) -> bool {
+    command.windows(2).any(|w| std::path::Path::new(&w[0]).file_name().is_some_and(|n| n == "flow") && w[1] == "remote")
 }
 
 /// A command's exit code as a shell gives it: 128 + the signal for one that was killed (an OOM
@@ -989,7 +1008,7 @@ pub fn remote(config_path: &Path, a: RemoteArgs) -> anyhow::Result<i32> {
     };
     let body = serde_json::json!({
         "name": a.name, "dir": if a.setup { dir.clone() } else { top.clone() }, "command": a.command, "fetch": a.fetch, "gpu": a.gpu,
-        "server": a.server, "subdir": subdir, "setup": a.setup,
+        "server": a.server, "subdir": subdir, "setup": a.setup, "on": a.on,
         "manifest": up.as_ref().map(|u| u.manifest.clone()).unwrap_or_default(),
         "bundle": up.as_ref().map(|u| u.bundle.clone()).unwrap_or_default(),
     });
@@ -1639,6 +1658,17 @@ fn sweep_builds(cache_root: &Path, keep: &str) {
 
 #[cfg(test)]
 mod tests {
+    use super::wraps_flow_remote;
+
+    #[test]
+    fn flow_time_knows_a_flow_remote() {
+        let v = |s: &str| s.split(' ').map(String::from).collect::<Vec<_>>();
+        assert!(wraps_flow_remote(&v("flow remote --name x -- cargo test")));
+        assert!(wraps_flow_remote(&v("timeout 900 /home/a/.local/bin/flow remote --name x -- true")));
+        assert!(!wraps_flow_remote(&v("cargo build --release")));
+        assert!(!wraps_flow_remote(&v("flow publish remote")));
+    }
+
     use super::*;
 
     /// 08-8: a killed command's code says so.

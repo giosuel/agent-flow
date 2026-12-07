@@ -139,16 +139,18 @@ async fn the_overview_puts_questions_first_and_folds_closed_milestones() {
         page.contains("Answered Q-1") && !page.contains(r#"id="qt-Q-1""#) && page.contains(r#"id="qt-Q-2""#),
         "{page}"
     );
-    // Plan: the same list, the done ones listed (in its scroll box), the one under way picked.
+    // Plan: the same list, the done ones listed (in its scroll box), the one under way picked; a
+    // plain row, not opened to its step (the owner, 2026-12-07).
     let plan = owner_page(&s, &cookie, "/p/vinculum/plan").await;
     assert!(plan.contains(r#"<details class="ml-done" open data-ml-done>"#), "{plan}");
     assert!(
-        plan.contains(r#"class="ml-row now picked open" href="/p/vinculum/plan/M2" data-ms aria-current="true""#),
+        plan.contains(r#"class="ml-row now picked" href="/p/vinculum/plan/M2" data-ms aria-current="true""#),
         "{plan}"
     );
+    assert!(!plan.contains(r#"class="ml-open"#), "{plan}");
     // A closed milestone picked stays in its place, lit; the path ends at Plan (D-225).
     let plan = owner_page(&s, &cookie, "/p/vinculum/plan/M1").await;
-    assert!(plan.contains(r#"class="ml-row done picked open" href="/p/vinculum/plan/M1""#), "{plan}");
+    assert!(plan.contains(r#"class="ml-row done picked" href="/p/vinculum/plan/M1""#), "{plan}");
     assert!(plan.contains(r#"<span aria-current="page" title="Plan">Plan</span>"#), "the path ends at Plan: {plan}");
 }
 

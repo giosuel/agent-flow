@@ -75,6 +75,10 @@ struct StartJob {
     /// `flow remote --setup`: run in the builder's home, to install tools.
     #[serde(default)]
     setup: bool,
+    /// What it's on, for its row in Timings ("T-12", "P9.3d", "#58"); left out, it's worked out
+    /// when it ends, as for `flow time`.
+    #[serde(default)]
+    on: Option<String>,
 }
 
 /// An agent starts a job. Refused at once when the server is offline, so the agent builds locally.
@@ -150,9 +154,24 @@ async fn start(State(state): State<AppState>, Extension(actor): Extension<Actor>
             manifest: s.manifest,
             bundle: s.bundle,
             setup: s.setup,
+            ..Default::default()
         }
     };
-    let created = state.db.call(move |c| remote::create(c, &new)).await;
+    let on = s.on.filter(|o| !o.trim().is_empty());
+    let on_slug = slug.clone();
+    let created = state
+        .db
+        .call(move |c| {
+            let mut new = new;
+            if let Some(on) = on {
+                match crate::times::resolve_on(c, new.project_id, &on_slug, Some(on.trim()))? {
+                    crate::times::On::Record(r) => new.on_record = Some(r.id),
+                    crate::times::On::Step(m) => new.on_milestone = Some(m.id),
+                }
+            }
+            remote::create(c, &new)
+        })
+        .await;
     let id = match created {
         Ok(id) => id,
         Err(e) => return json_error(StatusCode::BAD_REQUEST, format!("{e:#}")),

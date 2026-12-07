@@ -65,6 +65,7 @@ async fn timing(
                     peak_mb: b.peak_mb,
                     exit_code: b.exit_code,
                     note: &b.note,
+                    job_id: None,
                 },
                 &a.name(),
             )
