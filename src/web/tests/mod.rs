@@ -214,11 +214,11 @@ async fn owner_page(s: &TestServer, cookie: &str, path: &str) -> String {
     s.http.get(s.url(path)).header(COOKIE, cookie).send().await.unwrap().text().await.unwrap()
 }
 
-/// Plan's link to the step the board shows (D-219).
+/// Plan's link to the step the board shows: its picked row in the step list (D-219, D-308).
 fn step_bar_link(html: &str) -> String {
-    let at = html.find(r#"class="btn sm secondary step-open" href=""#).expect("a step line")
-        + r#"class="btn sm secondary step-open" href=""#.len();
-    html[at..].split('"').next().unwrap().to_owned()
+    let row = html.find(r#"<a class="srail-row"#).expect("a step list");
+    let on = html[row..].find(r#" on" href=""#).expect("a picked step") + row + r#" on" href=""#.len();
+    html[on..].split('"').next().unwrap().to_owned()
 }
 
 /// Waits (up to 10 s) until each PR's record is in `state`, for work that runs after a redirect.

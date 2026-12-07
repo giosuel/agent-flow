@@ -646,23 +646,17 @@ struct MsItem {
     sub: String,
 }
 
-struct StepView {
-    name: String,
-    title: String,
-    class: &'static str,
-    /// The step's page, opened as a dialog (D-218).
-    url: String,
-    /// "1 to do · 4 in progress · 10 tasks · 4 done · estimated 31 h".
-    sub: String,
-}
-
 struct TaskCard {
     short: String,
     url: String,
     title: String,
     step: String,
     sub: String,
+    /// Blocked: it waits in To do or In review with a blocked chip (D-307), naming what blocks
+    /// it (the questions and tasks linked, else the agent's note).
+    blocked: bool,
     blocked_by: Vec<(String, String)>,
+    blocked_note: String,
 }
 
 struct Column {
@@ -685,8 +679,8 @@ struct Board {
     rail: Vec<RailStep>,
     /// How many steps the milestone has.
     steps: usize,
-    /// The picked step, described above the board.
-    step: Option<StepView>,
+    /// Parked tasks, folded under the board (D-307: the board has no column for them).
+    parked: Vec<TaskCard>,
     /// A milestone with no steps and no tasks: "Nothing on the board yet" instead of columns.
     empty: bool,
     columns: Vec<Column>,
@@ -701,8 +695,12 @@ struct RailStep {
     class: &'static str,
     /// "4 of 10", "no tasks".
     count: String,
+    /// The board for this step; for the picked one, the step's own page (D-308: the step line
+    /// above the board that linked to it is gone).
     href: String,
     on: bool,
+    /// `href` opens the step's page instead of picking it.
+    opens: bool,
 }
 
 /// How a task's source reads on the page.
@@ -1317,7 +1315,9 @@ fn build_project_page(
             },
             _ => String::new(),
         },
+        blocked: r.state == "blocked",
         blocked_by: blockers.get(&r.id).cloned().unwrap_or_default(),
+        blocked_note: r.str("blocked_note").to_owned(),
     };
     let tasks: Vec<&Record> = all.iter().filter(|r| r.kind == Kind::Task).collect();
 
@@ -1509,6 +1509,12 @@ fn build_project_page(
         mine.sort_by(|a, b| a.position.partial_cmp(&b.position).unwrap_or(std::cmp::Ordering::Equal));
         let col = |title: &'static str, states: &[&str]| {
             let mut list: Vec<&Record> = mine.iter().copied().filter(|t| states.contains(&t.state.as_str())).collect();
+            // A blocked task waits where it was blocked, To do or In review, after the others (D-307).
+            list.extend(
+                mine.iter()
+                    .copied()
+                    .filter(|t| t.state == "blocked" && states.contains(&crate::steps::unblocked_state(t))),
+            );
             // Done: the newest first, six of them, the rest behind "Show all".
             let keep = if states == ["done"] {
                 list.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
@@ -1537,13 +1543,20 @@ fn build_project_page(
                 let t = tasks_of(s);
                 let counted = t.iter().filter(|x| !matches!(x.state.as_str(), "skipped" | "archived")).count();
                 let done = t.iter().filter(|x| x.state == "done").count();
+                let on = step.is_some_and(|x| x.id == s.id);
                 RailStep {
                     name: s.name.clone(),
                     title: s.title.clone(),
                     class: class(s),
                     count: if t.is_empty() { "no tasks".into() } else { format!("{done} of {counted}") },
-                    href: plan_href(&p.slug, ms_name, Some(&s.name)),
-                    on: step.is_some_and(|x| x.id == s.id),
+                    // The step's page opens as a dialog (D-218).
+                    href: if on {
+                        format!("/p/{}/steps/{}", p.slug, s.id)
+                    } else {
+                        plan_href(&p.slug, ms_name, Some(&s.name))
+                    },
+                    on,
+                    opens: on,
                 }
             })
             .collect();
@@ -1563,45 +1576,18 @@ fn build_project_page(
                 count: format!("{done} of {counted}"),
                 href: plan_href(&p.slug, ms_name, Some(LOOSE)),
                 on: own_picked,
+                opens: false,
             });
         }
-        let step_line = match step {
-            Some(s) => {
-                let t = tasks_of(s);
-                let n = |st: &str| t.iter().filter(|x| x.state == st).count();
-                let mut parts = Vec::new();
-                if s.state == "closed" {
-                    if let Some(at) = s.closed_at {
-                        parts.push(format!("done {}", tz.day(at)));
-                    }
-                } else {
-                    if n("todo") > 0 {
-                        parts.push(format!("{} to do", n("todo")));
-                    }
-                    if n("doing") > 0 {
-                        parts.push(format!("{} in progress", n("doing")));
-                    }
-                }
-                parts.push(totals(&t)?);
-                Some(StepView {
-                    name: s.name.clone(),
-                    title: s.title.clone(),
-                    class: class(s),
-                    url: format!("/p/{}/steps/{}", p.slug, s.id),
-                    sub: parts.join(" · "),
-                })
-            }
-            None => None,
-        };
         let columns = vec![
             col("To do", &["todo"]),
             col("In progress", &["doing"]),
             col("In review", &["review"]),
-            col("Blocked or parked", &["blocked", "parked"]),
             col("Done", &["done"]),
         ];
+        let parked = mine.iter().copied().filter(|t| t.state == "parked").map(&task_card).collect();
         // On the phone: the column with work in it first.
-        let first_col = [1, 0, 2, 3, 4].into_iter().find(|&i| columns[i].count > 0).unwrap_or(0);
+        let first_col = [1, 0, 2, 3].into_iter().find(|&i| columns[i].count > 0).unwrap_or(0);
         Ok(Board {
             title: match cur {
                 Some(cur) => format!("{} · {}", cur.name, cur.title),
@@ -1616,7 +1602,7 @@ fn build_project_page(
             empty: cur.is_some() && steps.is_empty() && all_mine.is_empty(),
             steps: steps.len(),
             rail,
-            step: step_line,
+            parked,
             columns,
             first_col,
         })

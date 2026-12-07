@@ -1151,14 +1151,19 @@ ol.lrows { padding: 0; margin: 0; list-style: none; gap: 0; }
 .srail-row .t { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .srail-row.done .t { color: var(--ink2); }
 .srail-row .n { font-size: var(--fs-label); white-space: nowrap; padding-top: 1px; }
+/* The step list scrolls in its own box, no taller than the board may be (D-308), the picked step
+   kept in view, with a fade on a side with more; on the phone half the screen. The picked step
+   opens its page, marked with the out icon. */
+.srail .navlist { position: relative; max-height: max(420px, calc(100dvh - 220px)); overflow-y: auto; scrollbar-width: thin; }
+.srail .navlist.more-down { -webkit-mask-image: linear-gradient(to bottom, black calc(100% - 26px), transparent 100%); mask-image: linear-gradient(to bottom, black calc(100% - 26px), transparent 100%); }
+.srail .navlist.more-up { -webkit-mask-image: linear-gradient(to bottom, transparent 0, black 18px); mask-image: linear-gradient(to bottom, transparent 0, black 18px); }
+.srail .navlist.more-up.more-down { -webkit-mask-image: linear-gradient(to bottom, transparent 0, black 18px, black calc(100% - 26px), transparent 100%); mask-image: linear-gradient(to bottom, transparent 0, black 18px, black calc(100% - 26px), transparent 100%); }
+.srail-row .n .i { width: var(--ic-2xs); height: var(--ic-2xs); margin-left: 4px; vertical-align: -1px; }
+/* A blocked task's chip under its title, in To do or In review (D-307). */
+.task-blocked { align-self: flex-start; }
 .srail-i { width: 10px; height: 10px; border-radius: 50%; border: 2px solid var(--muted); box-sizing: border-box; margin-top: 5px; justify-self: center; }
 .srail-i.now { border-color: var(--accent); background: var(--accent); }
 .srail-i.done { border: 0; width: 12px; height: 7px; border-radius: 0; border-left: 2px solid var(--ok); border-bottom: 2px solid var(--ok); transform: rotate(-45deg); margin-top: 4px; }
-.step-line { display: flex; align-items: center; gap: 8px 12px; flex-wrap: wrap; padding: 10px 14px; }
-.step-line .srail-i { margin-top: 0; }
-.sl-t { font-weight: 600; flex: 1 1 320px; min-width: 0; }
-.sl-sub { flex: 0 1 auto; }
-.step-open { margin-left: auto; }
 .pbar { width: 240px; max-width: 100%; margin: 6px 0 4px; }
 .loose-i { display: inline-flex; color: var(--muted); justify-self: center; }
 .loose-i .i { width: var(--ic); height: var(--ic); }
@@ -1216,7 +1221,7 @@ ol.lrows { padding: 0; margin: 0; list-style: none; gap: 0; }
   .srail[open] > summary .i { transform: rotate(90deg); }
   .srail[open] > summary { border-bottom: 1px solid var(--line2); }
   .srail-row { min-height: 44px; }
-  .step-open { margin-left: 0; }
+  .srail .navlist { max-height: 50dvh; }
   .ov-fold > summary { cursor: pointer; min-height: 56px; border-bottom: 0; }
   .ov-fold[open] > summary { border-bottom: 1px solid var(--line2); }
   .ofi, .of-phone { display: inline-flex; }

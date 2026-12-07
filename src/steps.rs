@@ -402,6 +402,12 @@ pub fn block(conn: &Connection, task: &Record, by: &str, actor: &str) -> anyhow:
         bail!("say what blocks it: a question (Q-12) for anything that needs the owner, or a short note");
     }
     let mut data = Map::new();
+    // Where it waits on the board, and where it goes back to (D-307): a task blocked in review
+    // stays in In review; any other in To do. A task blocked again keeps where it was first.
+    if task.state != "blocked" {
+        let from = if task.state == "review" { "review" } else { "todo" };
+        data.insert("blocked_from".into(), from.into());
+    }
     let question = match records::RecordRef::parse(by) {
         Ok(r) => records::try_find(conn, &r, Some(&task.project))?.filter(|q| q.kind == Kind::Question),
         Err(_) => None,
@@ -457,6 +463,12 @@ pub fn unblock_after_withdraw(conn: &Connection, q: &Record, actor: &str) -> any
     unblock_after(conn, q, &format!("{} withdrawn", q.short_id()), actor)
 }
 
+/// Where a blocked task waits and goes back to once nothing blocks it: In review if it was in
+/// review when it was blocked, else To do (D-307). Tasks blocked before that was kept go to To do.
+pub fn unblocked_state(task: &Record) -> &'static str {
+    if task.str("blocked_from") == "review" { "review" } else { "todo" }
+}
+
 /// Unblocks the tasks a question blocked (answered, withdrawn or archived), unless something else
 /// still does.
 fn unblock_after(conn: &Connection, q: &Record, why: &str, actor: &str) -> anyhow::Result<Vec<String>> {
@@ -471,11 +483,19 @@ fn unblock_after(conn: &Connection, q: &Record, why: &str, actor: &str) -> anyho
         if !blocking_questions(conn, t.id)?.is_empty() || !t.str("blocked_note").is_empty() {
             continue;
         }
+        let mut data = Map::new();
+        data.insert("blocked_from".into(), Value::Null);
         records::update(
             conn,
             &t,
             actor,
-            Patch { state: Some("todo".into()), note: format!("unblocked: {why}"), quiet: true, ..Default::default() },
+            Patch {
+                state: Some(unblocked_state(&t).into()),
+                data,
+                note: format!("unblocked: {why}"),
+                quiet: true,
+                ..Default::default()
+            },
         )?;
         freed.push(t.short_id());
     }
