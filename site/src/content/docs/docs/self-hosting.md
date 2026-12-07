@@ -90,7 +90,7 @@ Everything it keeps is in its data folder (`/var/lib/agentflow`, or `~/.local/st
 a single-user install). Back up:
 
 - **The database, `flow.db`.** Copy it while AgentFlow runs with SQLite's online backup, for
-  example `sqlite3 flow.db ".backup '/backups/flow.db'"` or Python's `sqlite3` `backup()`, or stop
+  example `sqlite3 flow.db ".backup '/backups/flow.db'"` or Python's `sqlite3.Connection.backup()`, or stop
   AgentFlow and copy `flow.db` together with `flow.db-wal` if there is one. A plain `cp` of a
   running database can give a damaged copy.
 - **`notes/` and `screenshots/`**: the files the notes and screenshots in the database point at.
