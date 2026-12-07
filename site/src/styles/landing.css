@@ -305,15 +305,13 @@ section { position: relative; }
 }
 
 /* ------------------------------------------------------------ Features: a plain list */
-.feats { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 36px 32px; }
-.feats li { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
-.feats .itile { width: 34px; height: 34px; }
-.feats .itile .i { width: 17px; height: 17px; }
-.feats h3 { font-size: 17px; font-weight: 600; letter-spacing: -0.01em; margin-top: 4px; }
-.feats p { color: var(--ink2); font-size: 15px; line-height: 1.55; }
-.feats p code { font: 0.9em var(--mono); color: var(--accent-chip-ink); }
-@media (max-width: 1100px) { .feats { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-@media (max-width: 560px) { .feats { grid-template-columns: minmax(0, 1fr); gap: 26px; } }
+.feats { margin: 0; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 clamp(32px, 5vw, 96px); }
+.feats > div { display: grid; grid-template-columns: minmax(0, 14rem) minmax(0, 1fr); gap: 6px 24px; padding: 18px 0; border-top: 1px solid var(--line2); min-width: 0; }
+.feats dt { font-size: 17px; font-weight: 600; color: var(--ink); }
+.feats dd { margin: 0; color: var(--ink2); font-size: 15px; line-height: 1.55; }
+.feats dd code { font: 0.9em var(--mono); color: var(--accent-chip-ink); }
+@media (max-width: 1100px) { .feats { grid-template-columns: minmax(0, 1fr); } }
+@media (max-width: 560px) { .feats > div { grid-template-columns: minmax(0, 1fr); } }
 
 /* ------------------------------------------------------------ How agents connect */
 /* A terminal window (the .mcp.json beside the steps). */
