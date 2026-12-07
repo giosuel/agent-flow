@@ -62,7 +62,6 @@ These wait for your approval in the browser, every time. Agents' tokens can't as
 | --- | --- |
 | `flow token create project <project> [--file F]` | A token for a project's agent (`consultant` for the consultant). |
 | `flow token list` / `revoke <id>` / `rotate <id>` | Every active token without its secret; revoke one; replace one. |
-| `flow backup` | Back up the database and export every project now. |
 | `flow import-prs <project> 300-374` | Bring a project's older PRs in as records. |
 | `flow builder add` / `list` / `edit` / `remove` / `status` | Build machines. See [Build servers](/docs/build-servers/). |
 | `sudo flow server setup` | On the server: a one-time link (15 minutes) that makes the admin, or makes the admin anew when they lost every passkey. |
@@ -77,7 +76,6 @@ These wait for your approval in the browser, every time. Agents' tokens can't as
 | --- | --- |
 | `agentflow serve` | Run the server. |
 | `agentflow setup --public-url U [--agents-user U] [--listen A] [--import DIR] [--dry-run]` | Make it a system service running as its own user. |
-| `agentflow backup [--name pre-install]` | Back up the database now; opens it read-only, so the server may keep running. |
-| `agentflow restore <backup>` | Put a backup back, with its notes, screenshots and push key, while the server is stopped. |
+| `agentflow export [--to DIR]` | Write every project as Markdown (into `<data_dir>/export` by default); opens the database read-only, so the server may keep running. |
 | `agentflow managed-settings` | Print the root command that installs Claude Code managed settings keeping agents' file tools away from AgentFlow's files. |
 | `agentflow hands` | The helper that works as the agents' user (its service runs it). |

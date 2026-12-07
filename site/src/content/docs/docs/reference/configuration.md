@@ -11,7 +11,7 @@ system service (`agentflow setup` writes it). Every field is optional; unknown f
 ```toml
 listen = "127.0.0.1:8790"              # never a wildcard address: refused at start
 public_url = "https://flow.example"    # cookies, the passkey domain, allowed hosts
-data_dir = "~/.local/state/agentflow"  # database, keys, builds, backups, log archive
+data_dir = "~/.local/state/agentflow"  # database, keys, notes, screenshots, builds, log archive
 trusted_proxies = ["127.0.0.1", "::1"] # may set X-Forwarded-For (your reverse proxy)
 proxy_secret = ""                      # if set, the proxy must also send it as X-AgentFlow-Proxy
 session_idle_days = 14                 # the owner's session ends after this long idle
@@ -55,9 +55,7 @@ reveal them. Without them, `gh` uses the login of the user it runs as.
 | Path | What's in it |
 | --- | --- |
 | `flow.db` | The SQLite database (WAL mode). |
-| `backups/flow-<date>.db` | The daily copy; the last 30 are kept, and the last 20 made on request. |
-| `backups/files-<date>/` | The notes, screenshots and `vapid.key` that go with that copy (hard links). |
-| `export/<slug>.md` | Every project as Markdown, readable without AgentFlow. |
+| `export/<slug>.md` | Every project as Markdown, readable without AgentFlow, when `agentflow export` was run. |
 | `log-archive/` | Reads older than 90 days, one zstd file per month. |
 | `builds/` | Test builds, as they were published. |
 | `screenshots/`, `notes/` | Uploaded screenshots and note files. |
@@ -65,7 +63,7 @@ reveal them. Without them, `gh` uses the login of the user it runs as.
 | `outgoing/` | AgentFlow's own repositories for contributions. |
 | `blobs/` | Files `flow remote` sent, by their content. |
 | `vapid.key` | The server's key for signing push messages. |
-| `secret.key` | The key the GitHub tokens are encrypted with. Not in backups: keep a copy elsewhere. |
+| `secret.key` | The key the GitHub tokens are encrypted with. Back it up apart from the rest. |
 
 ## A machine with `flow`
 
