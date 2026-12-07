@@ -1100,6 +1100,7 @@ impl FlowMcp {
                         peak_mb: p.peak_mb,
                         exit_code: None,
                         note: &p.note,
+                        job_id: None,
                     },
                     &a.name(),
                 )?;

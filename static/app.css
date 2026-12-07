@@ -611,6 +611,11 @@ a.ms:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .cmp tr.tot td { font-weight: 600; }
 .cmp a { color: var(--ink); }
 .timing td.mono { white-space: nowrap; }
+/* What was timed, on one line (the whole command on hover): a job by its name, linked to it.
+   It takes the room the numbers leave, so they always show. */
+.timing td:first-child { width: 100%; max-width: 0; min-width: 14ch; }
+.timing td.m { white-space: nowrap; }
+.tm-what { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .rv-chips { display: inline-flex; flex-wrap: wrap; gap: 6px; margin-right: 8px; }
 .skip-why { display: block; margin-top: 2px; }
 /* The project document as a dialog over the overview, edited whole (the owner, 2026-11-18). */
@@ -1143,6 +1148,10 @@ ol.lrows { padding: 0; margin: 0; list-style: none; gap: 0; }
 .plan-card .t { margin: 0; font-size: var(--fs-h2); line-height: 1.3; }
 .plan-lay { display: grid; grid-template-columns: 300px minmax(0, 1fr); gap: 16px; align-items: start; }
 .plan-lay.norail { grid-template-columns: minmax(0, 1fr); }
+/* Beside each other, the step list and the board reach down to the page's foot at the window's
+   bottom (fillPlan in app.js measures where they start and what's under them), however few tasks
+   there are. */
+@media (min-width: 701px) { .plan-lay.fills { min-height: max(420px, calc(100dvh - var(--lay-top) - var(--lay-below))); } }
 .srail { border: 1px solid var(--line); border-radius: var(--r-lg); background: var(--panel); overflow: hidden; }
 .srail > summary { display: none; }
 .srail-row { display: grid; grid-template-columns: 16px 50px minmax(0, 1fr) auto; gap: 8px; align-items: start; padding: 11px 14px; border-top: 1px solid var(--line2); color: var(--ink); text-decoration: none; font-size: var(--fs-sm); line-height: 1.4; }

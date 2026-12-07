@@ -638,7 +638,7 @@ struct MsItem {
     tag: String,
     /// On Plan: the milestone the board shows.
     picked: bool,
-    /// Shown open: on the overview the ones under way, on Plan the picked one.
+    /// Shown open, with its step: on the overview the ones under way; never on Plan.
     open: bool,
     /// "Step D · Screens in …".
     step: String,
@@ -1374,7 +1374,10 @@ fn build_project_page(
             }
         };
         let picked = plan && current.as_ref().is_some_and(|c| c.id == m.id);
-        let open = if plan { picked } else { kind == "now" };
+        // On the overview the ones under way show their step; on Plan the list stays plain, the
+        // picked row only marked (the owner, 2026-12-07: "a regular list whose entries are not
+        // expanding when selected").
+        let open = !plan && kind == "now";
         // What an open row says: the step under way, then since when, the totals, the release.
         let (step, sub) = if open {
             let step = step_now.map(|s| format!("Step {} · {}", s.name, s.title)).unwrap_or_default();

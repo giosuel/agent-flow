@@ -702,12 +702,27 @@ const foldRail = (root) => {
     }
     fadeList(box);
   }
+  fillPlan();
   if (!window.matchMedia("(max-width: 700px)").matches) return;
   for (const d of root.querySelectorAll("details[data-srail], details[data-fold-phone]")) d.open = false;
   for (const d of root.querySelectorAll("details[data-ml-done]")) {
     if (!d.querySelector(".picked")) d.open = false;
   }
 };
+// The step list and the board reach the bottom of the window (the owner, 2026-12-07): the
+// layout's top is measured, and the CSS gives it the rest of the screen.
+const fillPlan = () => {
+  const lay = document.querySelector(".plan-lay");
+  if (!lay) return;
+  // Where it starts, and what's under it (the page's foot), measured at its own height.
+  lay.classList.remove("fills");
+  const r = lay.getBoundingClientRect();
+  const below = document.documentElement.scrollHeight - (r.bottom + window.scrollY);
+  lay.style.setProperty("--lay-top", `${Math.round(r.top + window.scrollY)}px`);
+  lay.style.setProperty("--lay-below", `${Math.max(0, Math.round(below))}px`);
+  lay.classList.add("fills");
+};
+window.addEventListener("resize", fillPlan, { passive: true });
 document.addEventListener("DOMContentLoaded", () => foldRail(document));
 // Again once the styles are in: before that the list's box has no height to scroll in.
 window.addEventListener("load", () => foldRail(document));

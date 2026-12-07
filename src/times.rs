@@ -207,6 +207,8 @@ pub struct Timing {
     pub note: String,
     pub at: i64,
     pub on: String,
+    /// The build job it is (D-275's name in `what`), whose page has the rest.
+    pub job_id: Option<i64>,
 }
 
 pub struct NewTiming<'a> {
@@ -217,6 +219,8 @@ pub struct NewTiming<'a> {
     pub peak_mb: Option<i64>,
     pub exit_code: Option<i64>,
     pub note: &'a str,
+    /// For a build job's own timing.
+    pub job_id: Option<i64>,
 }
 
 /// What a timing is on: a task, a step or a PR. Left out: the one task in doing, or else the one
@@ -284,8 +288,8 @@ pub fn add(conn: &Connection, project_id: i64, on: &On, t: &NewTiming, actor: &s
     };
     let now = crate::util::now_ms();
     conn.execute(
-        "INSERT INTO timings (project_id, record_id, milestone_id, what, place, wall_ms, cpu_ms, peak_mb, exit_code, note, actor, at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        "INSERT INTO timings (project_id, record_id, milestone_id, what, place, wall_ms, cpu_ms, peak_mb, exit_code, note, actor, at, job_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         params![
             project_id,
             rid,
@@ -298,7 +302,8 @@ pub fn add(conn: &Connection, project_id: i64, on: &On, t: &NewTiming, actor: &s
             t.exit_code,
             crate::activity::redact(t.note.trim()),
             actor,
-            now
+            now,
+            t.job_id
         ],
     )?;
     let id = conn.last_insert_rowid();
@@ -313,6 +318,7 @@ pub fn add(conn: &Connection, project_id: i64, on: &On, t: &NewTiming, actor: &s
         note: t.note.trim().into(),
         at: now,
         on: label,
+        job_id: t.job_id,
     })
 }
 
@@ -328,12 +334,22 @@ fn timing_from_row(r: &rusqlite::Row) -> rusqlite::Result<Timing> {
         note: r.get(7)?,
         at: r.get(8)?,
         on: r.get(9)?,
+        job_id: r.get(10)?,
+    })
+    .map(|mut t| {
+        // A job shows by its name, also the ones logged by their command before (039).
+        if t.job_id.is_some() {
+            t.what = r.get(11).unwrap_or(t.what);
+        }
+        t
     })
 }
 
 const TIMING_SELECT: &str = "SELECT t.id, t.what, t.place, t.wall_ms, t.cpu_ms, t.peak_mb, t.exit_code, t.note, t.at,
-    coalesce(CASE WHEN r.kind = 'pr' THEN '#' || r.number ELSE upper(substr(r.kind, 1, 1)) || '-' || r.number END, m.name, '')
-    FROM timings t LEFT JOIN records r ON r.id = t.record_id LEFT JOIN milestones m ON m.id = t.milestone_id";
+    coalesce(CASE WHEN r.kind = 'pr' THEN '#' || r.number ELSE upper(substr(r.kind, 1, 1)) || '-' || r.number END, m.name, ''),
+    t.job_id, coalesce(nullif(j.name, ''), t.what)
+    FROM timings t LEFT JOIN records r ON r.id = t.record_id LEFT JOIN milestones m ON m.id = t.milestone_id
+    LEFT JOIN remote_jobs j ON j.id = t.job_id";
 
 /// Timings on one record (a task, a PR), newest first.
 pub fn of_record(conn: &Connection, record_id: i64) -> anyhow::Result<Vec<Timing>> {
@@ -357,7 +373,12 @@ pub fn of_step(conn: &Connection, step_id: i64) -> anyhow::Result<Vec<Timing>> {
 
 /// A timing as a page shows it.
 pub struct TimingRow {
+    /// On one line: a job's name, the name a `flow remote` was given, or the command.
     pub what: String,
+    /// The whole command or name, on hover.
+    pub full: String,
+    /// The job's page, for a job.
+    pub job: Option<i64>,
     pub place: String,
     pub wall: String,
     pub cpu: String,
@@ -371,18 +392,50 @@ pub struct TimingRow {
 
 pub fn rows(list: &[Timing], tz: &crate::tz::Tz) -> Vec<TimingRow> {
     list.iter()
-        .map(|t| TimingRow {
-            what: t.what.clone(),
+        .map(|t| {
+            // A flow time around a flow remote measured only the client waiting: no CPU or memory.
+            let waited = t.job_id.is_none() && t.what.contains("flow remote");
+            (t, waited)
+        })
+        .map(|(t, waited)| TimingRow {
+            what: short_what(&t.what),
+            full: t.what.clone(),
+            job: t.job_id,
             place: t.place.clone(),
             wall: fmt_wall(t.wall_ms),
-            cpu: t.cpu_ms.map(|c| format!("{:.0} s", c as f64 / 1000.0)).unwrap_or_default(),
-            peak: t.peak_mb.filter(|m| *m > 0).map(fmt_mb).unwrap_or_default(),
+            cpu: t.cpu_ms.filter(|_| !waited).map(|c| format!("{:.0} s", c as f64 / 1000.0)).unwrap_or_default(),
+            peak: t.peak_mb.filter(|m| *m > 0 && !waited).map(fmt_mb).unwrap_or_default(),
             when: tz.short(t.at),
             on: t.on.clone(),
             failed: t.exit_code.is_some_and(|c| c != 0),
-            v: (t.wall_ms, t.cpu_ms.unwrap_or(-1), t.peak_mb.unwrap_or(-1), t.at),
+            v: (
+                t.wall_ms,
+                t.cpu_ms.filter(|_| !waited).unwrap_or(-1),
+                t.peak_mb.filter(|_| !waited).unwrap_or(-1),
+                t.at,
+            ),
         })
         .collect()
+}
+
+/// What a timing shows on one line: a `flow time` around a `flow remote` (from before a job was
+/// its own timing) by the job's --name, anything else as it is.
+fn short_what(what: &str) -> String {
+    if what.contains("flow remote")
+        && let Some(at) = what.find("--name ")
+    {
+        let rest = &what[at + "--name ".len()..];
+        let end = [" -- ", " --server", " --fetch", " --on", " --gpu", " --dir"]
+            .iter()
+            .filter_map(|m| rest.find(m))
+            .min()
+            .unwrap_or(rest.len());
+        let name = rest[..end].trim().trim_matches(['"', '\'']);
+        if !name.is_empty() {
+            return name.to_owned();
+        }
+    }
+    what.to_owned()
 }
 
 /// "2 min 41 s", "8.6 s".
@@ -455,6 +508,20 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    /// A `flow time` around a `flow remote`, logged before a job was its own timing, shows by the
+    /// job's name; anything else as it is.
+    #[test]
+    fn a_wrapped_flow_remote_shows_by_its_name() {
+        assert_eq!(
+            short_what(
+                "flow remote --server HEADQUARTERS --name Checks for Default apps' accordions (A11), again -- sh -c cargo fmt"
+            ),
+            "Checks for Default apps' accordions (A11), again"
+        );
+        assert_eq!(short_what("timeout 900 flow remote --name \"Tests\" --fetch target/x -- cargo test"), "Tests");
+        assert_eq!(short_what("cargo test --workspace"), "cargo test --workspace");
     }
 
     #[test]

@@ -1255,3 +1255,93 @@ async fn pausing_builds_survives_a_restart() {
     let j = s.db.call(move |c| crate::remote::get(c, id)).await.unwrap().unwrap();
     assert_eq!((j.state.as_str(), j.reason.as_str()), ("paused", "memory is short: you're using it"));
 }
+
+/// A job is its own timing (the owner, 2026-12-07): on what `flow remote --on` names, by the job's
+/// name, linked to the job; an `on` that names nothing is refused before the job starts.
+#[tokio::test]
+async fn a_job_is_its_own_timing_on_what_it_names() {
+    let s = TestServer::start().await;
+    crate::remote::spawn(s.state.clone());
+    let agent = s.token(TokenKind::Project, Some("imaginarium")).await;
+    let sess = mcp_session(&s, &agent).await;
+    assert!(mcp_tool(&s, &agent, &sess, "add_milestone", json!({"name": "M4", "title": "Keybinds"})).await.0);
+    assert!(
+        mcp_tool(&s, &agent, &sess, "add_milestone", json!({"name": "K1", "title": "Read binds", "step_of": "M4"}))
+            .await
+            .0
+    );
+    let (ok, r) = mcp_tool(
+        &s,
+        &agent,
+        &sess,
+        "add_tasks",
+        json!({"milestone": "K1", "tasks": [
+        {"title": "Parse", "estimate": "1 h"}, {"title": "Store", "estimate": "1 h"}]}),
+    )
+    .await;
+    assert!(ok, "{r}");
+    assert_eq!(r["ids"], json!(["T-1", "T-2"]), "{r}");
+    let name = "hq-timing";
+    let (_home, cfg, _secret) = builder_home(&s, name, "imaginarium", SYSTEMD_RUN_HIDING).await;
+    let _builder = tokio::spawn(crate::builder::run(cfg));
+    wait_online(name, true).await;
+    let start = |on: &'static str| {
+        let (s, agent) = (&s, agent.clone());
+        async move {
+            s.http
+                .post(s.url("/api/remote/jobs"))
+                .bearer_auth(agent)
+                .json(&json!({"name": "Tests for K1", "dir": "/x", "command": ["sh", "-c", "echo ok"], "setup": true, "on": on}))
+                .send()
+                .await
+                .unwrap()
+        }
+    };
+    let bad = start("T-99").await;
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+    let res = start("T-2").await;
+    assert_eq!(res.status(), StatusCode::OK, "{}", res.text().await.unwrap());
+    let id = res.json::<Value>().await.unwrap()["id"].as_i64().unwrap();
+    let (text, st) = finished_job(&s, &agent, id).await;
+    assert_eq!(st["state"], "done", "{st}\n{text}");
+    let row = {
+        let mut row = None;
+        for _ in 0..50 {
+            row = s
+                .db
+                .call(move |c| {
+                    Ok(c.query_row(
+                        "SELECT t.what, t.place, r.number FROM timings t JOIN records r ON r.id = t.record_id WHERE t.job_id = ?1",
+                        [id],
+                        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)),
+                    )
+                    .ok())
+                })
+                .await
+                .unwrap();
+            if row.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        row.expect("the job's timing")
+    };
+    assert_eq!(row, ("Tests for K1".to_owned(), name.to_owned(), 2));
+    // On the task's page: one line, the job's name, linked to the job.
+    let page = s
+        .http
+        .get(s.url("/p/imaginarium/T-2"))
+        .header(reqwest::header::COOKIE, s.owner_cookie().await)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        page.contains(&format!(
+            r#"<a class="mono" href="/machines/jobs/{id}">#{id}</a> <span title="Tests for K1">Tests for K1</span>"#
+        )),
+        "{page}"
+    );
+}
