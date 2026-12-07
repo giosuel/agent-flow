@@ -440,13 +440,15 @@ section { position: relative; }
 }
 
 /* ------------------------------------------------------------ Features: a plain list */
-.feats { margin: 0; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 clamp(32px, 5vw, 96px); }
-.feats > div { display: grid; grid-template-columns: minmax(0, 14rem) minmax(0, 1fr); gap: 6px 24px; padding: 18px 0; border-top: 1px solid var(--line2); min-width: 0; }
-.feats dt { font-size: 17px; font-weight: 600; color: var(--ink); }
-.feats dd { margin: 0; color: var(--ink2); font-size: 15px; line-height: 1.55; }
-.feats dd code { font: 0.9em var(--mono); color: var(--accent-chip-ink); }
-@media (max-width: 1100px) { .feats { grid-template-columns: minmax(0, 1fr); } }
-@media (max-width: 560px) { .feats > div { grid-template-columns: minmax(0, 1fr); } }
+.feats { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 36px 32px; }
+.feats li { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.feats .itile { width: 34px; height: 34px; }
+.feats .itile .i { width: 17px; height: 17px; }
+.feats h3 { font-size: 17px; font-weight: 600; letter-spacing: -0.01em; margin-top: 4px; }
+.feats p { color: var(--ink2); font-size: 15px; line-height: 1.55; }
+.feats p code { font: 0.9em var(--mono); color: var(--accent-chip-ink); }
+@media (max-width: 1100px) { .feats { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 560px) { .feats { grid-template-columns: minmax(0, 1fr); gap: 26px; } }
 
 /* ------------------------------------------------------------ How agents connect */
 .arch {
@@ -514,13 +516,26 @@ section { position: relative; }
 @media (max-width: 960px) { .progs { grid-template-columns: minmax(0, 1fr); } }
 
 /* ------------------------------------------------------------ Install */
-.inst-card { display: flex; flex-direction: column; gap: 18px; max-width: 980px; margin-inline: auto; padding: clamp(24px, 4vw, 48px); border: 1px solid var(--line); border-radius: var(--r-xl); background: var(--panel); }
-.inst-card .sec-title { max-width: none; }
-.inst-card .cmd { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 14px; }
-.inst-card p { color: var(--ink2); font-size: 16px; line-height: 1.6; }
-.inst-card p.sub { color: var(--muted); font-size: 14px; }
-.inst-card code.mono { font-size: 0.9em; color: var(--ink); overflow-wrap: anywhere; }
-.inst-card .cta { margin-top: 6px; }
+.inst-card {
+  display: grid; grid-template-columns: minmax(0, 0.34fr) minmax(0, 1fr); align-items: center; gap: clamp(24px, 4vw, 56px);
+  max-width: 1240px; margin-inline: auto; padding: clamp(28px, 4vw, 56px);
+  border: 1px solid var(--line); border-radius: var(--r-xl);
+  background: radial-gradient(120% 140% at 0% 0%, rgba(167, 139, 250, 0.14), transparent 55%), var(--panel);
+}
+.inst-art { display: grid; place-items: center; }
+.inst-art img { width: min(220px, 100%); height: auto; filter: drop-shadow(0 18px 40px rgba(167, 139, 250, 0.35)); }
+.inst-body { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+.inst-body h2 { font-size: clamp(28px, 2.8vw, 40px); line-height: 1.1; letter-spacing: -0.025em; font-weight: 600; }
+.inst-body .cmd { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13.5px; }
+.inst-body .cmd .p { color: var(--muted); user-select: none; }
+.inst-body p { color: var(--ink2); font-size: 15.5px; line-height: 1.6; }
+.inst-body p.sub { color: var(--muted); font-size: 13.5px; }
+.inst-body code.mono { font-size: 0.92em; color: var(--accent-chip-ink); }
+.inst-body .cta { margin-top: 4px; }
+@media (max-width: 760px) {
+  .inst-card { grid-template-columns: minmax(0, 1fr); }
+  .inst-art img { width: 120px; }
+}
 
 /* ------------------------------------------------------------ The footer */
 .foot { padding: 28px 0 40px; }

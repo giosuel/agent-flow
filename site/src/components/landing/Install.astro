@@ -1,4 +1,5 @@
 ---
+import logo from '../../../../static/logo.svg?url';
 import Icon from '../Icon.astro';
 const base = import.meta.env.BASE_URL;
 ---
@@ -40,19 +41,22 @@ const base = import.meta.env.BASE_URL;
 <section class="sec" id="install">
   <div class="wrap">
     <div class="inst-card rv">
-      <h2 class="sec-title">Install the server</h2>
-      <code class="cmd">sudo apt install ./agentflow-client_0.1.0_amd64.deb ./agentflow_0.1.0_amd64.deb</code>
-      <p>
-        Then run <code class="mono">sudo agentflow setup --public-url https://flow.example --agents-user you</code>, put
-        https in front, and open the link <code class="mono">sudo flow server setup</code> prints to make your account.
-      </p>
-      <p class="sub">
-        The packages come with v0.1.0, which isn't out yet. The getting started guide also has the AUR packages,
-        the release archive, and building from source.
-      </p>
-      <div class="cta">
-        <a class="btn" href={`${base}docs/getting-started/`}>Read the getting started guide</a>
-        <a class="btn secondary" href={`${base}docs/`}>Browse the docs</a>
+      <div class="inst-art" aria-hidden="true"><img src={logo} alt="" width="200" height="200" /></div>
+      <div class="inst-body">
+        <h2>Install the server</h2>
+        <code class="cmd"><span class="p">$ </span>sudo apt install ./agentflow-client_0.1.0_amd64.deb ./agentflow_0.1.0_amd64.deb</code>
+        <p>
+          Then run <code class="mono">sudo agentflow setup</code>, put https in front, and open the link that{' '}
+          <code class="mono">sudo flow server setup</code> prints to make your account.
+        </p>
+        <p class="sub">
+          The packages come with v0.1.0, which isn't out yet. The getting started guide also has the AUR
+          packages, the release archive, and building from source.
+        </p>
+        <div class="cta">
+          <a class="btn" href={`${base}docs/getting-started/`}>Read the getting started guide</a>
+          <a class="btn secondary" href={`${base}docs/`}>Browse the docs</a>
+        </div>
       </div>
     </div>
   </div>
