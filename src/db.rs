@@ -82,8 +82,7 @@ impl Db {
         let db = Self::at(path.to_owned());
         {
             let mut c = db.conn().await?;
-            // The file's own mode, kept from then on; not inside a transaction.
-            q!("PRAGMA journal_mode = WAL").rows(&mut c).await?;
+            wal(&mut c).await?;
             migrate(&mut c).await?;
         }
         restrict_permissions(path);
@@ -207,6 +206,27 @@ fn sqlite_pool(path: &Path) -> anyhow::Result<sqlx::AnyPool> {
         })
         .connect_lazy(&url)?;
     Ok(pool)
+}
+
+/// Puts the database in WAL mode, the file's own mode from then on. Switching needs the file to
+/// itself, and SQLite refuses at once ("database is locked", without waiting out busy_timeout) when
+/// another process opens a new database at the same moment: then it tries again, for as long as
+/// busy_timeout would wait.
+async fn wal(c: &mut Conn) -> anyhow::Result<()> {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let mode: String = q!("PRAGMA journal_mode").one(c).await?;
+        if mode.eq_ignore_ascii_case("wal") {
+            return Ok(());
+        }
+        match q!("PRAGMA journal_mode = WAL").rows(c).await {
+            Ok(_) => continue,
+            Err(e) if std::time::Instant::now() < until && format!("{e:#}").contains("database is locked") => {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await
+            }
+            Err(e) => return Err(e.context("PRAGMA journal_mode = WAL")),
+        }
+    }
 }
 
 async fn schema_version(c: &mut Conn) -> anyhow::Result<usize> {
@@ -434,7 +454,7 @@ mod tests {
     async fn two_processes_migrating_at_once_take_turns() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("flow.db");
-        let opens = (0..3).map(|_| {
+        let opens = (0..8).map(|_| {
             let path = path.clone();
             tokio::spawn(async move { Db::open(&path).await.map(|_| ()) })
         });
