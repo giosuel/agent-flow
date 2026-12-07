@@ -1,6 +1,7 @@
 //! The project document, notes, the handbook and screenshots.
 
 use super::*;
+use crate::q;
 
 #[tokio::test]
 async fn the_owner_and_the_consultant_edit_the_handbook_and_agents_read_it() {
@@ -256,7 +257,7 @@ async fn refused_saves_come_back_in_the_editor_marked_unsaved() {
     let page = res.text().await.unwrap();
     assert!(page.contains("bigger than 512 KB") && page.contains(&big[..200]), "the editor with the text");
     assert!(page.contains(" data-unsaved>") && page.contains(r#"name="base_rev" value="1""#), "unsaved, over rev 1");
-    let file = s.db.call(|c| crate::handbook::sync::read(c, "MACHINE.md")).await.unwrap();
+    let file = s.db.run(async |c| crate::handbook::read(c, "MACHINE.md").await).await.unwrap();
     assert_eq!(file.rev, 1, "nothing saved");
     // Both changed Ports: unsaved too.
     let res = hb(1, "# MACHINE\n\nThe server.\n\n## Ports\n\nUse 127.0.0.1.\n".into()).await;
@@ -265,10 +266,10 @@ async fn refused_saves_come_back_in_the_editor_marked_unsaved() {
     assert!(page.contains("Use its version") && page.contains(" data-unsaved>"), "{page}");
     // A save that fails after its first write (here the file's row refuses the update): given back
     // the same way, and rolled back, so no revision is kept without its file.
-    s.db.call(|c| {
-        c.execute_batch(
-            "CREATE TRIGGER hb_fail BEFORE UPDATE ON handbook_files BEGIN SELECT RAISE(ABORT, 'disk trouble'); END;",
-        )?;
+    s.db.run(async |c| {
+        q!("CREATE TRIGGER hb_fail BEFORE UPDATE ON handbook_files BEGIN SELECT RAISE(ABORT, 'disk trouble'); END;")
+            .exec(c)
+            .await?;
         Ok(())
     })
     .await
@@ -280,11 +281,10 @@ async fn refused_saves_come_back_in_the_editor_marked_unsaved() {
         page.contains("nothing was saved") && page.contains("Use wg1.") && page.contains(" data-unsaved>"),
         "{page}"
     );
-    let revs: i64 = s
-        .db
-        .call(|c| Ok(c.query_row("SELECT MAX(rev) FROM handbook_revs WHERE path = 'MACHINE.md'", [], |r| r.get(0))?))
-        .await
-        .unwrap();
+    let revs: i64 =
+        s.db.run(async |c| Ok(q!("SELECT MAX(rev) FROM handbook_revs WHERE path = 'MACHINE.md'").one(c).await?))
+            .await
+            .unwrap();
     assert_eq!(revs, 2, "no revision without its file");
 }
 
@@ -299,15 +299,10 @@ async fn the_saved_notice_names_only_the_documents_sections() {
         let (s, cookie) = (&s, cookie.clone());
         async move { s.http.get(s.url(path)).header(COOKIE, &cookie).send().await.unwrap().text().await.unwrap() }
     };
-    s.db.call(|c| {
-        let p = crate::projects::sync::require(c, "vinculum")?;
-        crate::projectdoc::sync::set(
-            c,
-            p.id,
-            "## Roadmap\n\n- M1\n\n## How to work on it\n\n- Rebase\n",
-            "vinculum",
-            "x",
-        )?;
+    s.db.run(async |c| {
+        let p = crate::projects::require(c, "vinculum").await?;
+        crate::projectdoc::set(c, p.id, "## Roadmap\n\n- M1\n\n## How to work on it\n\n- Rebase\n", "vinculum", "x")
+            .await?;
         Ok(())
     })
     .await

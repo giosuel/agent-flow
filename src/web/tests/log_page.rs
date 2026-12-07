@@ -1,6 +1,7 @@
 //! The Log and conversations.
 
 use super::*;
+use crate::q;
 
 /// The owner, 2026-11-12: conversations log what sessions send each other with Claude Code's
 /// SendMessage and what subagents are told and report, read from the transcripts.
@@ -54,10 +55,10 @@ async fn conversations_log_sessions_and_subagents_from_the_transcripts() {
     )
     .unwrap();
     let path = root.path().to_owned();
-    s.db.call(move |c| {
-        crate::usage::sync::ingest(c, &path)?;
+    s.db.run(async move |c| {
+        crate::usage::ingest(c, &path).await?;
         // Read again: nothing twice.
-        crate::usage::sync::ingest(c, &path)?;
+        crate::usage::ingest(c, &path).await?;
         Ok(())
     })
     .await
@@ -234,7 +235,7 @@ async fn the_dashboards_warnings_are_on_the_page_it_opens() {
     let s = TestServer::start().await;
     let cookie = s.owner_cookie().await;
     // A job that printed a warning: its output line and the job's own row.
-    s.db.call(|c| {
+    s.db.run(async |c| {
         for (action, summary) in [
             (crate::activity::Action::Output, "warning: unused variable probe190"),
             (crate::activity::Action::Write, "job 1 finished with warnings"),
@@ -253,7 +254,7 @@ async fn the_dashboards_warnings_are_on_the_page_it_opens() {
                 detail: None,
                 severity: "warn",
             };
-            crate::activity::sync::write_conn(c, &e)?;
+            crate::activity::write_conn(c, &e).await?;
         }
         Ok(())
     })
@@ -280,9 +281,9 @@ async fn archived_reads_take_their_place_among_older_entries() {
     }
     log_entry(&s, Action::Write, "probe last").await;
     let data = s.state.config.data_dir();
-    s.db.call(move |c| {
-        c.execute("UPDATE log SET at = at - 100 * 86400000 WHERE summary LIKE 'probe %'", [])?;
-        crate::logview::sync::archive_old_reads(c, &data, crate::util::now_ms())
+    s.db.run(async move |c| {
+        q!("UPDATE log SET at = at - 100 * 86400000 WHERE summary LIKE 'probe %'").exec(c).await?;
+        crate::logview::archive_old_reads(c, &data, crate::util::now_ms()).await
     })
     .await
     .unwrap();
@@ -340,7 +341,7 @@ async fn the_live_log_stops_for_a_removed_person() {
     let seen = log_entry(&s, Action::Write, "probe before").await;
     let mut res = s.http.get(s.url(&format!("/log/stream?after={seen}"))).header(COOKIE, &cookie).send().await.unwrap();
     assert_eq!(res.status(), StatusCode::OK);
-    s.db.call(move |c| crate::people::sync::remove(c, mira)).await.unwrap();
+    s.db.run(async move |c| crate::people::remove(c, mira).await).await.unwrap();
     log_entry(&s, Action::Write, "probe after removal").await;
     let mut got = String::new();
     // Up to three rounds of the stream (2 s each); a stream that ends is what's wanted.

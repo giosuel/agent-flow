@@ -8,8 +8,6 @@ use crate::records::event;
 use crate::sql::{Conn, Row};
 use crate::util::now_ms;
 
-pub mod sync;
-
 #[derive(Debug, Clone, Serialize)]
 pub struct Project {
     pub id: i64,

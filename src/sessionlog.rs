@@ -22,8 +22,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-pub mod sync;
-
 /// The longest message kept; the rest is cut (a brief can be long, a whole report rarely is).
 const MAX_BODY: usize = 64 * 1024;
 
@@ -926,7 +924,6 @@ pub async fn messages(conn: &mut Conn, thread: &str) -> anyhow::Result<Vec<LogMs
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rusqlite::params;
 
     #[test]
     fn names_tags_and_lines() {
@@ -977,47 +974,41 @@ mod tests {
         assert_eq!((&f.msgs[0].from, &f.msgs[1].to), (&Who::Parent, &Who::Parent));
     }
 
-    #[test]
-    fn a_stray_title_is_left_out_and_repaired() {
+    #[tokio::test]
+    async fn a_stray_title_is_left_out_and_repaired() {
         assert!(!is_name("\\") && !is_name(" / ") && is_name("Imaginarium") && is_name("v2"));
         let db = crate::db::Db::open_memory();
-        db.call_blocking(|c| {
-            let ins = |k: &str, thread: &str, from: &str, to: &str, body: &str, session: &str| {
-                c.execute(
-                    "INSERT INTO session_messages (key, at, thread, from_name, to_name, body, session) VALUES (?1, 1, ?2, ?3, ?4, ?5, ?6)",
-                    params![k, thread, from, to, body, session],
-                )
+        db.run(async |c| {
+            let ins = async |c: &mut crate::sql::Conn, k: &str, thread: &str, from: &str, to: &str, body: &str, session: &str| {
+                q!("INSERT INTO session_messages (key, at, thread, from_name, to_name, body, session) VALUES (?1, 1, ?2, ?3, ?4, ?5, ?6)", k, thread, from, to, body, session).exec(c).await
                 .unwrap();
             };
             // Imaginarium's own transcript, before and after the stray title; agent-flow's has one of them too.
-            ins(&key(&["pair:agent-flow|imaginarium", "imaginarium", "hello"]), "pair:agent-flow|imaginarium", "Imaginarium", "agent-flow", "hello", "s2");
-            ins(&key(&["pair:agent-flow|imaginarium", "agent-flow", "hi"]), "pair:agent-flow|imaginarium", "agent-flow", "Imaginarium", "hi", "s2");
-            ins("k3", "pair:\\|agent-flow", "\\", "agent-flow", "later", "s2");
-            ins("k4", "pair:\\|agent-flow", "agent-flow", "\\", "seen twice", "s2");
-            ins(&key(&["pair:agent-flow|imaginarium", "agent-flow", "seen twice"]), "pair:agent-flow|imaginarium", "agent-flow", "Imaginarium", "seen twice", "s1");
-            c.execute("INSERT INTO session_names (session, name, folder, at) VALUES ('s2', '\\', '-home-viber-office', 1)", []).unwrap();
-            c.execute(
-                "INSERT INTO session_names (session, name, folder, at) VALUES ('s1', 'agent-flow', '-home-viber-agent-flow', 1)",
-                [],
-            )
+            ins(c, &key(&["pair:agent-flow|imaginarium", "imaginarium", "hello"]), "pair:agent-flow|imaginarium", "Imaginarium", "agent-flow", "hello", "s2").await;
+            ins(c, &key(&["pair:agent-flow|imaginarium", "agent-flow", "hi"]), "pair:agent-flow|imaginarium", "agent-flow", "Imaginarium", "hi", "s2").await;
+            ins(c, "k3", "pair:\\|agent-flow", "\\", "agent-flow", "later", "s2").await;
+            ins(c, "k4", "pair:\\|agent-flow", "agent-flow", "\\", "seen twice", "s2").await;
+            ins(c, &key(&["pair:agent-flow|imaginarium", "agent-flow", "seen twice"]), "pair:agent-flow|imaginarium", "agent-flow", "Imaginarium", "seen twice", "s1").await;
+            q!("INSERT INTO session_names (session, name, folder, at) VALUES ('s2', '\\', '-home-viber-office', 1)").exec(c).await.unwrap();
+            q!("INSERT INTO session_names (session, name, folder, at) VALUES ('s1', 'agent-flow', '-home-viber-agent-flow', 1)").exec(c).await
             .unwrap();
-            assert_eq!(super::sync::repair_names(c).unwrap(), 1);
-            let n: String = c.query_row("SELECT name FROM session_names WHERE session = 's2'", [], |r| r.get(0)).unwrap();
+            assert_eq!(super::repair_names(c).await.unwrap(), 1);
+            let n: String = q!("SELECT name FROM session_names WHERE session = 's2'").one(c).await.unwrap();
             assert_eq!(n, "Imaginarium");
-            let left: i64 = c.query_row("SELECT count(*) FROM session_messages WHERE thread != 'pair:agent-flow|imaginarium'", [], |r| r.get(0)).unwrap();
+            let left: i64 = q!("SELECT count(*) FROM session_messages WHERE thread != 'pair:agent-flow|imaginarium'").one(c).await.unwrap();
             assert_eq!(left, 0, "one pair");
-            let all: i64 = c.query_row("SELECT count(*) FROM session_messages", [], |r| r.get(0)).unwrap();
+            let all: i64 = q!("SELECT count(*) FROM session_messages").one(c).await.unwrap();
             assert_eq!(all, 4, "the message seen from both sides is kept once");
-            assert_eq!(super::sync::repair_names(c).unwrap(), 0, "clean now");
+            assert_eq!(super::repair_names(c).await.unwrap(), 0, "clean now");
             Ok(())
-        })
+        }).await
         .unwrap();
     }
 
     /// D-228, D-229: a subagent's model and its `flow note` calls from its transcript; old runs'
     /// models from the usage records, only where that's one model.
-    #[test]
-    fn models_and_note_calls() {
+    #[tokio::test]
+    async fn models_and_note_calls() {
         assert_eq!(model_label("claude-fable-5-2"), "Fable 5.2");
         assert_eq!(model_label("claude-sonnet-4-5-20250929"), "Sonnet 4.5");
         assert_eq!(model_label("claude-haiku-5-5"), "Haiku 5.5");
@@ -1043,48 +1034,39 @@ mod tests {
         assert_eq!(found.note_calls[0].1, "handover.md");
 
         let db = crate::db::Db::open_memory();
-        db.call_blocking(|c| {
+        db.run(async |c| {
             for (id, from, to) in [("r1", 1_000_000, 1_300_000), ("r2", 3_000_000, 3_600_000)] {
-                c.execute(
-                    "INSERT INTO subagent_threads (agent_id, session, folder, started_at, last_at) VALUES (?1, 's1', 'f', ?2, ?3)",
-                    params![id, from, to],
-                )?;
+                q!("INSERT INTO subagent_threads (agent_id, session, folder, started_at, last_at) VALUES (?1, 's1', 'f', ?2, ?3)", id, from, to).exec(c).await?;
             }
-            let call = |id: &str, at: i64, model: &str, sub: bool| {
-                c.execute(
-                    "INSERT INTO usage (message_id, at, folder, session, subagent, model, input, output, cache_write, cache_read)
-                     VALUES (?1, ?2, 'f', 's1', ?3, ?4, 1, 1, 0, 0)",
-                    params![id, at, sub, model],
-                )
+            let call = async |c: &mut crate::sql::Conn, id: &str, at: i64, model: &str, sub: bool| {
+                q!("INSERT INTO usage (message_id, at, folder, session, subagent, model, input, output, cache_write, cache_read)
+                     VALUES (?1, ?2, 'f', 's1', ?3, ?4, 1, 1, 0, 0)", id, at, sub, model).exec(c).await
                 .unwrap();
             };
-            call("m1", 1_100_000, "claude-fable-5-2", true);
-            call("m2", 3_100_000, "claude-fable-5-2", true);
-            call("m3", 3_400_000, "claude-haiku-5-5", true);
-            call("m4", 3_500_000, "claude-opus-5-5", false);
-            assert_eq!(super::sync::backfill_models(c)?, 1, "r2 had two models in its time: left unknown");
-            let m: String = c.query_row("SELECT model FROM subagent_threads WHERE agent_id = 'r1'", [], |r| r.get(0))?;
+            call(c, "m1", 1_100_000, "claude-fable-5-2", true).await;
+            call(c, "m2", 3_100_000, "claude-fable-5-2", true).await;
+            call(c, "m3", 3_400_000, "claude-haiku-5-5", true).await;
+            call(c, "m4", 3_500_000, "claude-opus-5-5", false).await;
+            assert_eq!(super::backfill_models(c).await?, 1, "r2 had two models in its time: left unknown");
+            let m: String = q!("SELECT model FROM subagent_threads WHERE agent_id = 'r1'").one(c).await?;
             assert_eq!(m, "claude-fable-5-2");
-            assert_eq!(super::sync::session_model(c, "s1")?, "claude-opus-5-5", "the session's own calls, not its subagents'");
+            assert_eq!(super::session_model(c, "s1").await?, "claude-opus-5-5", "the session's own calls, not its subagents'");
             Ok(())
-        })
+        }).await
         .unwrap();
     }
 
-    #[test]
-    fn the_pair_that_wrote_first_comes_first() {
+    #[tokio::test]
+    async fn the_pair_that_wrote_first_comes_first() {
         let db = crate::db::Db::open_memory();
-        db.call_blocking(|c| {
+        db.run(async |c| {
             for (k, at, from, to) in [("k1", 10, "zeta", "alpha"), ("k2", 20, "alpha", "zeta")] {
-                c.execute(
-                    "INSERT INTO session_messages (key, at, thread, from_name, to_name, body) VALUES (?1, ?2, 'pair:alpha|zeta', ?3, ?4, 'hi')",
-                    params![k, at, from, to],
-                )?;
+                q!("INSERT INTO session_messages (key, at, thread, from_name, to_name, body) VALUES (?1, ?2, 'pair:alpha|zeta', ?3, ?4, 'hi')", k, at, from, to).exec(c).await?;
             }
-            let t = super::sync::session_threads(c, 10)?;
+            let t = super::session_threads(c, 10).await?;
             assert_eq!(t[0].parties, ["zeta", "alpha"], "zeta started it, though the key sorts alpha first");
             Ok(())
-        })
+        }).await
         .unwrap();
     }
 }

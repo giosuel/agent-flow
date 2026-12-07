@@ -3,8 +3,6 @@
 
 use crate::q;
 use crate::sql::Conn;
-
-pub mod sync;
 #[derive(Debug, Clone, Default)]
 pub struct Snapshot {
     pub cores: usize,
@@ -414,20 +412,21 @@ mod tests {
         assert_eq!((p.ppid, p.comm.as_str(), p.ticks, p.rss_kb), (7, "tokio (rt) x", 200, 10_000));
     }
 
-    #[test]
-    fn history_averages_over_every_sample() {
+    #[tokio::test]
+    async fn history_averages_over_every_sample() {
         let db = crate::db::Db::open_memory();
-        db.call_blocking(|c| {
+        db.run(async |c| {
             let share = |cores: f64| super::Share { cores, mem_kb: 1024, top: String::new() };
             // Three minutes; the agent only has processes in the first.
-            super::sync::store(c, 0, &[("machine".into(), share(1.0)), ("vinculum".into(), share(3.0))])?;
-            super::sync::store(c, 60_000, &[("machine".into(), share(1.0))])?;
-            super::sync::store(c, 120_000, &[("machine".into(), share(1.0))])?;
-            let h = super::sync::history(c, 0, 180_000)?;
+            super::store(c, 0, &[("machine".into(), share(1.0)), ("vinculum".into(), share(3.0))]).await?;
+            super::store(c, 60_000, &[("machine".into(), share(1.0))]).await?;
+            super::store(c, 120_000, &[("machine".into(), share(1.0))]).await?;
+            let h = super::history(c, 0, 180_000).await?;
             let v = h.iter().find(|r| r.1 == "vinculum").unwrap();
             assert!((v.2 - 1.0).abs() < 1e-9, "3 cores for a third of the bucket: {v:?}");
             Ok(())
         })
+        .await
         .unwrap();
     }
 

@@ -11,8 +11,6 @@ use crate::records::{self, Event, Kind, Query, Record};
 use crate::sql::Conn;
 use crate::util::now_ms;
 
-pub mod sync;
-
 pub struct Waiting {
     /// Open questions, the one to answer first at the front (not the ones agents go ahead on).
     pub questions: Vec<Record>,
@@ -140,8 +138,6 @@ pub fn is_in_chat(q: &Record) -> bool {
     q.data.get("in_chat").and_then(Value::as_bool).unwrap_or(false)
 }
 
-// Its callers move to sqlx with the rest (M25.2); until then they use the twin.
-#[allow(dead_code)]
 async fn blocking_ids(conn: &mut Conn) -> anyhow::Result<Vec<i64>> {
     let rows = q!("SELECT DISTINCT from_id FROM links WHERE relation = 'blocks'")
         .col(conn)
@@ -249,85 +245,90 @@ mod tests {
     use crate::records::NewRecord;
     use serde_json::{Map, json};
 
-    #[test]
-    fn urgent_and_blocking_questions_come_first() {
+    #[tokio::test]
+    async fn urgent_and_blocking_questions_come_first() {
         let db = Db::open_memory();
-        db.call_blocking(|c| {
-            let p = crate::projects::sync::create(c, "v", "V", "t")?.id;
-            let q = |title: &str, urgent: bool| {
+        db.run(async |c| {
+            let p = crate::projects::create(c, "v", "V", "t").await?.id;
+            let q = async |c: &mut crate::sql::Conn, title: &str, urgent: bool| {
                 let mut data = Map::new();
                 if urgent {
                     data.insert("urgent".into(), json!(true));
                 }
-                records::sync::create(
+                records::create(
                     c,
                     p,
                     "v",
                     NewRecord { kind: Some(Kind::Question), title: title.into(), data, ..Default::default() },
                 )
+                .await
             };
-            let _old = q("old", false)?;
-            let blocker = q("blocker", false)?;
-            let urgent = q("urgent", true)?;
-            let task = records::sync::create(
+            let _old = q(c, "old", false).await?;
+            let blocker = q(c, "blocker", false).await?;
+            let urgent = q(c, "urgent", true).await?;
+            let task = records::create(
                 c,
                 p,
                 "v",
                 NewRecord { kind: Some(Kind::Task), title: "t".into(), ..Default::default() },
-            )?;
-            records::sync::link(c, &blocker, &task, "blocks", "v")?;
-            let w = super::sync::load(c)?;
+            )
+            .await?;
+            records::link(c, &blocker, &task, "blocks", "v").await?;
+            let w = super::load(c).await?;
             let order: Vec<_> = w.questions.iter().map(|q| q.title.as_str()).collect();
             assert_eq!(order, ["urgent", "blocker", "old"]);
-            assert_eq!(sync::count(c)?, 3);
-            assert_eq!(sync::blocks(c, &blocker)?, [("t".to_owned(), "/p/v/T-1".to_owned())]);
+            assert_eq!(count(c).await?, 3);
+            assert_eq!(blocks(c, &blocker).await?, [("t".to_owned(), "/p/v/T-1".to_owned())]);
             let _ = urgent;
             Ok(())
         })
+        .await
         .unwrap();
     }
 
-    #[test]
-    fn unread_skips_own_events_and_starts_now() {
+    #[tokio::test]
+    async fn unread_skips_own_events_and_starts_now() {
         let db = Db::open_memory();
-        db.call_blocking(|c| {
-            let p = crate::projects::sync::create(c, "v", "V", "admin")?.id;
-            assert!(sync::unread(c, p, "v")?.is_empty(), "history before the first look isn't unread");
-            records::sync::event(c, Some(p), None, "x", "agent did something", "v")?;
-            let seq = records::sync::event(c, Some(p), None, "question.answered", "Owner answered Q-1", "owner")?;
-            let u = sync::unread(c, p, "v")?;
+        db.run(async |c| {
+            let p = crate::projects::create(c, "v", "V", "admin").await?.id;
+            assert!(unread(c, p, "v").await?.is_empty(), "history before the first look isn't unread");
+            records::event(c, Some(p), None, "x", "agent did something", "v").await?;
+            let seq = records::event(c, Some(p), None, "question.answered", "Owner answered Q-1", "owner").await?;
+            let u = unread(c, p, "v").await?;
             assert_eq!(u.len(), 1);
-            sync::set_cursor(c, p, seq)?;
-            assert!(sync::unread(c, p, "v")?.is_empty());
-            sync::set_cursor(c, p, 1)?;
-            assert_eq!(sync::cursor(c, p)?, seq, "cursors never move back");
+            set_cursor(c, p, seq).await?;
+            assert!(unread(c, p, "v").await?.is_empty());
+            set_cursor(c, p, 1).await?;
+            assert_eq!(cursor(c, p).await?, seq, "cursors never move back");
             Ok(())
         })
+        .await
         .unwrap();
     }
 
-    #[test]
-    fn many_own_events_dont_hide_the_owners() {
+    #[tokio::test]
+    async fn many_own_events_dont_hide_the_owners() {
         let db = Db::open_memory();
-        db.call_blocking(|c| {
-            let p = crate::projects::sync::create(c, "v", "V", "admin")?.id;
-            sync::cursor(c, p)?;
+        db.run(async |c| {
+            let p = crate::projects::create(c, "v", "V", "admin").await?.id;
+            cursor(c, p).await?;
             for i in 0..250 {
-                records::sync::event(c, Some(p), None, "task.created", &format!("own {i}"), "v")?;
+                records::event(c, Some(p), None, "task.created", &format!("own {i}"), "v").await?;
             }
-            records::sync::event(c, Some(p), None, "question.answered", "Owner answered Q-1", "owner")?;
-            let u = sync::unread(c, p, "v")?;
+            records::event(c, Some(p), None, "question.answered", "Owner answered Q-1", "owner").await?;
+            let u = unread(c, p, "v").await?;
             assert_eq!(u.len(), 1);
-            assert_eq!(sync::unread_count(c, p, "v")?, 1);
+            assert_eq!(unread_count(c, p, "v").await?, 1);
             for i in 0..(UNREAD_PAGE + 5) {
-                records::sync::event(c, Some(p), None, "x", &format!("theirs {i}"), "owner")?;
+                records::event(c, Some(p), None, "x", &format!("theirs {i}"), "owner").await?;
             }
-            let page = sync::unread(c, p, "v")?;
+            let page = unread(c, p, "v").await?;
             assert_eq!(page.len() as i64, UNREAD_PAGE);
-            sync::set_cursor(c, p, page.last().unwrap().seq)?;
-            assert_eq!(sync::unread(c, p, "v")?.len(), 6, "the rest stays unread, nothing is skipped");
+            set_cursor(c, p, page.last().unwrap().seq).await?;
+            assert_eq!(unread(c, p, "v").await?.len(), 6, "the rest stays unread, nothing is skipped");
             Ok(())
         })
+        .await
         .unwrap();
     }
 }

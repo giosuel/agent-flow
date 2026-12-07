@@ -9,8 +9,6 @@ use crate::q;
 use crate::sql::{Conn, Row};
 use crate::util::{hash_secret, new_secret, now_ms};
 
-pub mod sync;
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Actor {
     /// A person in a browser. `method` is how the session started: `passkey` or `link`.

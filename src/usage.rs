@@ -21,8 +21,6 @@ use crate::q;
 use crate::sql::{Conn, Row};
 use crate::util::expand_home;
 
-pub mod sync;
-
 #[derive(Deserialize)]
 struct Line {
     #[serde(rename = "type")]
@@ -908,7 +906,6 @@ pub fn short(n: i64) -> String {
 mod tests {
     use super::*;
     use crate::db::Db;
-    use rusqlite::params;
 
     fn call(id: &str, at: &str, session: &str, input: i64) -> String {
         format!(
@@ -916,8 +913,8 @@ mod tests {
         )
     }
 
-    #[test]
-    fn session_links_come_from_remote_control_lines_only() {
+    #[tokio::test]
+    async fn session_links_come_from_remote_control_lines_only() {
         let root = tempfile::tempdir().unwrap();
         let folder = root.path().join("-home-viber-office");
         std::fs::create_dir_all(folder.join("s1/subagents")).unwrap();
@@ -951,30 +948,31 @@ mod tests {
         .unwrap();
 
         let db = Db::open_memory();
-        db.call_blocking(|c| {
-            let p = crate::projects::sync::create(c, "office", "Office", "t")?;
+        db.run(async |c| {
+            let p = crate::projects::create(c, "office", "Office", "t").await?;
             let patch =
                 crate::projects::ProjectPatch { checkout: Some("/home/viber/office".into()), ..Default::default() };
-            crate::projects::sync::update(c, p.id, &patch, "t")?;
+            crate::projects::update(c, p.id, &patch, "t").await?;
             for path in transcripts(root.path()) {
-                let (offset, first_at) = super::sync::file_state(c, &path)?;
+                let (offset, first_at) = super::file_state(c, &path).await?;
                 if let Some(read) = read_new(root.path(), &path, offset, first_at)? {
-                    super::sync::store(c, &read)?;
+                    super::store(c, &read).await?;
                 }
             }
-            let (url, _) = super::sync::session_link(c, p.id)?.unwrap();
+            let (url, _) = super::session_link(c, p.id).await?.unwrap();
             assert_eq!(url, "https://claude.ai/code/session_01New");
-            let calls: i64 = c.query_row("SELECT count(*) FROM usage", [], |r| r.get(0))?;
+            let calls: i64 = q!("SELECT count(*) FROM usage").one(c).await?;
             assert_eq!(calls, 1, "the call that mentions the words still counts");
             Ok(())
         })
+        .await
         .unwrap();
     }
 
     /// M13: cache writes by how long they're kept, and fast mode, make a call's cost; a line
     /// without them counts its writes at the hour's price; a model without a price has no cost.
-    #[test]
-    fn calls_have_a_cost_at_api_prices() {
+    #[tokio::test]
+    async fn calls_have_a_cost_at_api_prices() {
         let root = tempfile::tempdir().unwrap();
         let folder = root.path().join("-home-viber-office");
         std::fs::create_dir_all(&folder).unwrap();
@@ -986,40 +984,45 @@ mod tests {
         let odd = call("m3", "2026-11-11T03:00:00Z", "s1", 1000).replace("claude-opus-5-5", "someone-else-1");
         std::fs::write(folder.join("s1.jsonl"), [split, plain, odd].concat()).unwrap();
         let db = Db::open_memory();
-        db.call_blocking(|c| {
+        db.run(async |c| {
             for path in transcripts(root.path()) {
                 if let Some(read) = read_new(root.path(), &path, 0, None)? {
-                    super::sync::store(c, &read)?;
+                    super::store(c, &read).await?;
                 }
             }
-            fn row(c: &rusqlite::Connection, id: &str) -> (Option<i64>, bool) {
-                c.query_row("SELECT cache_write_1h, fast FROM usage WHERE message_id = ?1", [id], |r| {
-                    Ok((r.get(0)?, r.get(1)?))
-                })
-                .unwrap()
+            async fn row(c: &mut crate::sql::Conn, id: &str) -> (Option<i64>, bool) {
+                q!("SELECT cache_write_1h, fast FROM usage WHERE message_id = ?1", id)
+                    .row(c)
+                    .await
+                    .and_then(|r| -> anyhow::Result<_> {
+                        let r = &r;
+                        Ok((r.get(0)?, r.get(1)?))
+                    })
+                    .unwrap()
             }
-            assert_eq!(row(c, "m1"), (Some(0), true));
-            assert_eq!(row(c, "m2"), (None, false));
-            let rows = super::sync::per_project(c, 0, i64::MAX)?;
+            assert_eq!(row(c, "m1").await, (Some(0), true));
+            assert_eq!(row(c, "m2").await, (None, false));
+            let rows = super::per_project(c, 0, i64::MAX).await?;
             let t = rows[0].2;
             // m1: (1000×4 + 10×20 + 1000×0.2 + 100×5) × 2 = 9800; m2: 4000 + 200 + 200 + 100×8 = 5200.
             assert_eq!((t.cost_micro, t.unpriced, t.calls), (9800 + 5200, 1, 3));
             // flow fills in what older rows lack, once, and only for its own project's calls.
-            let p = crate::projects::sync::create(c, "office", "Office", "t")?;
-            c.execute("UPDATE usage SET project_id = ?1", [p.id])?;
+            let p = crate::projects::create(c, "office", "Office", "t").await?;
+            q!("UPDATE usage SET project_id = ?1", p.id).exec(c).await?;
             let found = splits(&root.path().join("-home-viber-office/s1.jsonl"))?;
             assert_eq!(found, vec![("m1".to_owned(), 0, true)]);
-            assert_eq!(super::sync::fill_split(c, p.id + 1, &[("m2".into(), 40, false)])?, 0, "not another project's");
-            assert_eq!(super::sync::fill_split(c, p.id, &[("m2".into(), 40, false), ("m1".into(), 99, false)])?, 1);
-            assert_eq!(row(c, "m2"), (Some(40), false));
-            assert_eq!(row(c, "m1"), (Some(0), true), "what it had stays");
+            assert_eq!(super::fill_split(c, p.id + 1, &[("m2".into(), 40, false)]).await?, 0, "not another project's");
+            assert_eq!(super::fill_split(c, p.id, &[("m2".into(), 40, false), ("m1".into(), 99, false)]).await?, 1);
+            assert_eq!(row(c, "m2").await, (Some(40), false));
+            assert_eq!(row(c, "m1").await, (Some(0), true), "what it had stays");
             Ok(())
         })
+        .await
         .unwrap();
     }
 
-    #[test]
-    fn transcripts_are_read_once_and_attributed() {
+    #[tokio::test]
+    async fn transcripts_are_read_once_and_attributed() {
         let root = tempfile::tempdir().unwrap();
         let folder = root.path().join("-home-viber-office");
         std::fs::create_dir_all(folder.join("s1/subagents")).unwrap();
@@ -1034,13 +1037,13 @@ mod tests {
         .unwrap();
 
         let db = Db::open_memory();
-        db.call_blocking(move |c| {
-            let p = crate::projects::sync::create(c, "imaginarium", "Imaginarium", "t")?;
+        db.run(async move |c| {
+            let p = crate::projects::create(c, "imaginarium", "Imaginarium", "t").await?;
             let patch =
                 crate::projects::ProjectPatch { checkout: Some("/home/viber/office".into()), ..Default::default() };
-            crate::projects::sync::update(c, p.id, &patch, "t")?;
+            crate::projects::update(c, p.id, &patch, "t").await?;
             // The agent works on T-1 from 00:30, then on T-2 from 02:00.
-            let t1 = crate::records::sync::create(
+            let t1 = crate::records::create(
                 c,
                 p.id,
                 "imaginarium",
@@ -1049,8 +1052,9 @@ mod tests {
                     title: "Tables".into(),
                     ..Default::default()
                 },
-            )?;
-            let t2 = crate::records::sync::create(
+            )
+            .await?;
+            let t2 = crate::records::create(
                 c,
                 p.id,
                 "imaginarium",
@@ -1059,39 +1063,40 @@ mod tests {
                     title: "Print".into(),
                     ..Default::default()
                 },
-            )?;
+            )
+            .await?;
             let at = |s: &str| parse_time(s).unwrap();
-            c.execute("UPDATE events SET at = ?1 WHERE record_id = ?2", params![at("2026-11-11T00:30:00Z"), t1.id])?;
-            c.execute("UPDATE events SET at = ?1 WHERE record_id = ?2", params![at("2026-11-11T02:00:00Z"), t2.id])?;
+            q!("UPDATE events SET at = ?1 WHERE record_id = ?2", at("2026-11-11T00:30:00Z"), t1.id).exec(c).await?;
+            q!("UPDATE events SET at = ?1 WHERE record_id = ?2", at("2026-11-11T02:00:00Z"), t2.id).exec(c).await?;
 
-            let s = super::sync::ingest(c, root.path())?;
+            let s = super::ingest(c, root.path()).await?;
             assert_eq!(s.calls, 2, "m1 once, m2 once");
-            assert_eq!(super::sync::ingest(c, root.path())?, Stats::default(), "nothing new");
+            assert_eq!(super::ingest(c, root.path()).await?, Stats::default(), "nothing new");
             // A line still being written is left for the next round.
             let mut f = std::fs::OpenOptions::new().append(true).open(&main)?;
             use std::io::Write;
             let next = call("m3", "2026-11-11T04:00:00Z", "s1", 9);
             f.write_all(&next.as_bytes()[..40])?;
-            assert_eq!(super::sync::ingest(c, root.path())?.calls, 0);
+            assert_eq!(super::ingest(c, root.path()).await?.calls, 0);
             f.write_all(&next.as_bytes()[40..])?;
-            assert_eq!(super::sync::ingest(c, root.path())?.calls, 1);
+            assert_eq!(super::ingest(c, root.path()).await?.calls, 1);
 
-            let task_of = |id: &str| -> Option<i64> {
-                c.query_row("SELECT task_id FROM usage WHERE message_id = ?1", [id], |r| r.get(0)).unwrap()
+            let task_of = async |c: &mut crate::sql::Conn, id: &str| -> Option<i64> {
+                q!("SELECT task_id FROM usage WHERE message_id = ?1", id).one(c).await.unwrap()
             };
-            assert_eq!(task_of("m1"), Some(t1.id));
-            assert_eq!(task_of("m3"), Some(t2.id), "the session moved on to T-2");
+            assert_eq!(task_of(c, "m1").await, Some(t1.id));
+            assert_eq!(task_of(c, "m3").await, Some(t2.id), "the session moved on to T-2");
             // The subagent's transcript opens with a copy of its parent's 01:00 call; its own first
             // call is at 03:00, when the session was on T-2.
-            assert_eq!(task_of("m2"), Some(t2.id));
+            assert_eq!(task_of(c, "m2").await, Some(t2.id));
 
-            let tasks = super::sync::per_task(c, 0, i64::MAX)?;
+            let tasks = super::per_task(c, 0, i64::MAX).await?;
             let first = tasks.iter().find(|t| t.task_id == Some(t1.id)).unwrap();
             assert_eq!((first.main.calls, first.subagents.calls), (1, 0));
             assert_eq!(first.total().new_tokens(), 5 + 110);
             let second = tasks.iter().find(|t| t.task_id == Some(t2.id)).unwrap();
             assert_eq!((second.main.calls, second.subagents.calls), (1, 1), "m3, and the subagent's m2");
-            let rows = super::sync::per_project(c, 0, i64::MAX)?;
+            let rows = super::per_project(c, 0, i64::MAX).await?;
             assert_eq!(
                 rows,
                 vec![(
@@ -1127,13 +1132,17 @@ mod tests {
                     with_cwd("m6", "s3", "/home/viber/office")
                 ),
             )?;
-            super::sync::ingest(c, root.path())?;
-            let project_of = |id: &str| -> Option<i64> {
-                c.query_row("SELECT project_id FROM usage WHERE message_id = ?1", [id], |r| r.get(0)).unwrap()
+            super::ingest(c, root.path()).await?;
+            let project_of = async |c: &mut crate::sql::Conn, id: &str| -> Option<i64> {
+                q!("SELECT project_id FROM usage WHERE message_id = ?1", id).one(c).await.unwrap()
             };
-            assert_eq!((project_of("m4"), project_of("m5"), project_of("m6")), (Some(p.id), Some(p.id), Some(p.id)));
+            assert_eq!(
+                (project_of(c, "m4").await, project_of(c, "m5").await, project_of(c, "m6").await),
+                (Some(p.id), Some(p.id), Some(p.id))
+            );
             Ok(())
         })
+        .await
         .unwrap();
     }
 

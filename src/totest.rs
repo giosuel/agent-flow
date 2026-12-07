@@ -15,8 +15,6 @@ use crate::records::{self, Kind, NewRecord, Patch, Query, Record};
 use crate::sql::Conn;
 use crate::util::now_ms;
 
-pub mod sync;
-
 pub fn check_category(c: &str) -> anyhow::Result<String> {
     let c = c.split_whitespace().collect::<Vec<_>>().join(" ");
     if c.is_empty() || c.chars().count() > 40 {

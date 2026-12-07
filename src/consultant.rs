@@ -20,8 +20,6 @@ use crate::auth::{self, TokenKind};
 use crate::q;
 use crate::sql::Conn;
 
-pub mod sync;
-
 /// Its tmux session, and the name it has in Remote Control (agents message it by this name).
 pub const TMUX: &str = "agentflow-consultant";
 pub const NAME: &str = "AgentFlow Consultant";
@@ -362,25 +360,26 @@ mod tests {
     use super::*;
     use crate::db::Db;
 
-    #[test]
-    fn one_token_and_a_folder_that_only_allows_agentflow() {
+    #[tokio::test]
+    async fn one_token_and_a_folder_that_only_allows_agentflow() {
         let db = Db::open_memory();
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().to_owned();
-        db.call_blocking(move |c| {
-            let a = super::sync::new_token(c)?;
-            let b = super::sync::new_token(c)?;
-            assert!(auth::sync::token_actor(c, &a, "x")?.is_none(), "the older one is revoked");
-            assert!(auth::sync::token_actor(c, &b, "x")?.is_some());
+        db.run(async move |c| {
+            let a = super::new_token(c).await?;
+            let b = super::new_token(c).await?;
+            assert!(auth::token_actor(c, &a, "x").await?.is_none(), "the older one is revoked");
+            assert!(auth::token_actor(c, &b, "x").await?.is_some());
             let d = write_folder(&data, &b, "https://flow.example", Path::new("/usr/bin/flow"))?;
             let s = std::fs::read_to_string(d.join(".claude/settings.local.json"))?;
             assert!(s.contains("mcp__agentflow") && !s.contains("Bash"), "{s}");
             let m = std::fs::read_to_string(d.join(".mcp.json"))?;
             assert!(m.contains("mcp-headers --token-file") && !m.contains(&b), "the token stays in its file");
-            super::sync::set_on(c, true)?;
-            assert!(super::sync::is_on(c)?);
+            super::set_on(c, true).await?;
+            assert!(super::is_on(c).await?);
             Ok(())
         })
+        .await
         .unwrap();
     }
 

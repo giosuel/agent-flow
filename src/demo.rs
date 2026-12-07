@@ -21,8 +21,6 @@ use crate::records::{self, Kind, NewRecord, Record};
 use crate::sql::Conn;
 use crate::util::now_ms;
 
-pub mod sync;
-
 pub const SLUG: &str = "lumen-demo";
 const NAME: &str = "Lumen (demo)";
 const REPO: &str = "giosuel/lumen-demo";
@@ -528,15 +526,15 @@ fn mock_png(variant: usize) -> Vec<u8> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn makes_a_whole_project_once() {
+    #[tokio::test]
+    async fn makes_a_whole_project_once() {
         let dir = tempfile::tempdir().unwrap();
-        let db = crate::db::Db::open(&dir.path().join("flow.db")).unwrap();
+        let db = crate::db::Db::open(&dir.path().join("flow.db")).await.unwrap();
         let d = dir.path().to_owned();
-        db.call_blocking(move |c| {
-            super::sync::create(c, &d)?;
-            assert!(super::sync::create(c, &d).is_err(), "only once");
-            let all = records::sync::query(c, &records::Query { limit: 0, ..Default::default() })?;
+        db.run(async move |c| {
+            super::create(c, &d).await?;
+            assert!(super::create(c, &d).await.is_err(), "only once");
+            let all = records::query(c, &records::Query { limit: 0, ..Default::default() }).await?;
             for kind in [
                 Kind::Task,
                 Kind::Question,
@@ -553,11 +551,12 @@ mod tests {
             let png = std::fs::read(crate::screenshots::path(&d, SLUG, 1, "png"))?;
             assert_eq!(crate::screenshots::sniff(&png), Some(("image/png", "png")));
             assert_eq!(crate::screenshots::png_size(&png), Some((640, 400)));
-            let waiting = crate::waiting::sync::load(c)?;
+            let waiting = crate::waiting::load(c).await?;
             assert_eq!(waiting.merges.len(), 1, "the stack's first PR can be merged now");
             assert_eq!(waiting.builds.len(), 1);
             Ok(())
         })
+        .await
         .unwrap();
     }
 }

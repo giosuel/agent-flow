@@ -16,8 +16,6 @@ use crate::records::{self, Kind, Patch, Query, Record, event};
 use crate::sql::Conn;
 use crate::util::now_ms;
 
-pub mod sync;
-
 /// Task states that keep a step from concluding: still to do, in progress, or waiting on
 /// something. "review" (its PR is open) doesn't: a step's open PR never holds it.
 pub const OPEN: &[&str] = &["todo", "doing", "blocked"];
@@ -718,7 +716,7 @@ mod tests {
         let t2 = block(c, &t2, "Q-1", "lumen").await?;
         assert_eq!(t2.state, "blocked");
         assert_eq!(blocking_questions(c, t2.id).await?.len(), 1);
-        let w = db.call_blocking(|c| super::sync::where_json(c, p.id))?;
+        let w = db.run(async |c| super::where_json(c, p.id).await).await?;
         assert_eq!(w[0]["step"], "S1");
         assert_eq!(w[0]["blocked"][0]["by"], "Q-1");
         let q = records::answer_question(c, &q, None, "a list", "owner").await?;
@@ -744,20 +742,21 @@ mod tests {
 
     /// One PR per step (D-557): `where` names a step's open PRs, says so when its tasks are spread
     /// over several, and says when more than a step or two of PRs wait for the owner.
-    #[test]
-    fn where_names_a_steps_prs_and_a_deep_stack() {
+    #[tokio::test]
+    async fn where_names_a_steps_prs_and_a_deep_stack() {
         use crate::github::fake::pr;
-        use crate::prs::sync::upsert;
+        use crate::prs::upsert;
         let db = Db::open_memory();
-        db.call_blocking(|c| {
-            let p = projects::sync::create(c, "lumen", "Lumen", "owner")?;
-            let m = projects::sync::add_milestone(
+        db.run(async |c| {
+            let p = projects::create(c, "lumen", "Lumen", "owner").await?;
+            let m = projects::add_milestone(
                 c,
                 p.id,
                 &projects::NewMilestone { name: "M3", title: "Albums", description: "", parent: None, before: None },
                 "lumen",
-            )?;
-            let s1 = projects::sync::add_milestone(
+            )
+            .await?;
+            let s1 = projects::add_milestone(
                 c,
                 p.id,
                 &projects::NewMilestone {
@@ -768,11 +767,12 @@ mod tests {
                     before: None,
                 },
                 "lumen",
-            )?;
-            let task = |title: &str, branch: &str| {
+            )
+            .await?;
+            let task = async |c: &mut crate::sql::Conn, title: &str, branch: &str| {
                 let mut data = Map::new();
                 data.insert("branch".into(), branch.into());
-                records::sync::create(
+                records::create(
                     c,
                     p.id,
                     "lumen",
@@ -784,33 +784,34 @@ mod tests {
                         ..Default::default()
                     },
                 )
+                .await
             };
-            let t1 = task("Albums table", "albums")?;
-            task("Smart albums", "smart-albums")?;
+            let t1 = task(c, "Albums table", "albums").await?;
+            task(c, "Smart albums", "smart-albums").await?;
             let (t1, _) =
-                records::sync::update(c, &t1, "lumen", Patch { state: Some("doing".into()), ..Default::default() })?;
-            crate::steps::sync::task_started(c, &t1, "lumen")?;
+                records::update(c, &t1, "lumen", Patch { state: Some("doing".into()), ..Default::default() }).await?;
+            crate::steps::task_started(c, &t1, "lumen").await?;
             let step = |w: &Value| w.as_array().unwrap().iter().find(|e| e["step"] == "S1").cloned().unwrap();
 
             // The step's one PR is named, without a hint.
-            upsert(c, &p, "o/r", &pr(10, "main", "albums"), "poller")?;
-            let w = super::sync::where_json(c, p.id)?;
+            upsert(c, &p, "o/r", &pr(10, "main", "albums"), "poller").await?;
+            let w = super::where_json(c, p.id).await?;
             assert_eq!(step(&w)["prs"], json!(["#10"]));
             assert!(step(&w).get("hint").is_none());
 
             // A PR per task: the step says it's one PR.
-            upsert(c, &p, "o/r", &pr(11, "albums", "smart-albums"), "poller")?;
-            let w = super::sync::where_json(c, p.id)?;
+            upsert(c, &p, "o/r", &pr(11, "albums", "smart-albums"), "poller").await?;
+            let w = super::where_json(c, p.id).await?;
             assert_eq!(step(&w)["prs"], json!(["#10", "#11"]));
             assert!(step(&w)["hint"].as_str().unwrap().contains("in 2 open PRs: a step is one PR"));
             assert_eq!(w.as_array().unwrap().len(), 1, "two waiting PRs are a step or two");
 
             // A third ready PR is one too many; a draft isn't waiting for the owner.
-            upsert(c, &p, "o/r", &pr(12, "smart-albums", "covers"), "poller")?;
+            upsert(c, &p, "o/r", &pr(12, "smart-albums", "covers"), "poller").await?;
             let mut draft = pr(13, "covers", "faces");
             draft.draft = true;
-            upsert(c, &p, "o/r", &draft, "poller")?;
-            let w = super::sync::where_json(c, p.id)?;
+            upsert(c, &p, "o/r", &draft, "poller").await?;
+            let w = super::where_json(c, p.id).await?;
             let deep = w.as_array().unwrap().iter().find(|e| e.get("prs_waiting").is_some()).cloned().unwrap();
             assert_eq!(deep["prs_waiting"], 3);
             assert!(deep["hint"].as_str().unwrap().starts_with("3 PRs wait for the owner, #10 first"));
@@ -818,13 +819,14 @@ mod tests {
             // Merged PRs leave the step and the count.
             let mut merged = pr(10, "main", "albums");
             merged.state = "merged".into();
-            upsert(c, &p, "o/r", &merged, "poller")?;
-            let w = super::sync::where_json(c, p.id)?;
+            upsert(c, &p, "o/r", &merged, "poller").await?;
+            let w = super::where_json(c, p.id).await?;
             assert_eq!(step(&w)["prs"], json!(["#11"]));
             assert!(step(&w).get("hint").is_none());
             assert!(w.as_array().unwrap().iter().all(|e| e.get("prs_waiting").is_none()));
             Ok(())
         })
+        .await
         .unwrap();
     }
 }

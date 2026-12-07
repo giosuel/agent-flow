@@ -6,22 +6,17 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
-use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
 
 use crate::records::{self, Kind, Record};
 use crate::sql::Conn;
 use crate::util::fmt_utc;
 
-pub mod sync;
-
 /// Exports from the database at `db_path`, opened read-only: the program that runs it never
 /// migrates it, so it can run beside the server, and during an install before the old server stops.
-pub fn export_from(db_path: &Path, dir: &Path) -> anyhow::Result<usize> {
-    let conn =
-        Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
-    conn.busy_timeout(std::time::Duration::from_secs(10))?;
-    sync::export(&conn, dir)
+pub async fn export_from(db_path: &Path, dir: &Path) -> anyhow::Result<usize> {
+    let mut conn = crate::db::connect(db_path, true).await?;
+    export(&mut conn, dir).await
 }
 
 fn record_md(out: &mut String, r: &Record) {
@@ -105,14 +100,14 @@ pub async fn export(conn: &mut Conn, dir: &Path) -> anyhow::Result<usize> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn every_project_becomes_a_markdown_file() {
+    #[tokio::test]
+    async fn every_project_becomes_a_markdown_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("flow.db");
-        let db = crate::db::Db::open(&path).unwrap();
-        db.call_blocking(|c| {
-            let p = crate::projects::sync::create(c, "vinculum", "Vinculum", "t")?;
-            records::sync::create(
+        let db = crate::db::Db::open(&path).await.unwrap();
+        db.run(async |c| {
+            let p = crate::projects::create(c, "vinculum", "Vinculum", "t").await?;
+            records::create(
                 c,
                 p.id,
                 "vinculum",
@@ -122,12 +117,14 @@ mod tests {
                     body: "Fits 11 categories.".into(),
                     ..Default::default()
                 },
-            )?;
+            )
+            .await?;
             Ok(())
         })
+        .await
         .unwrap();
         let out = dir.path().join("export");
-        assert_eq!(export_from(&path, &out).unwrap(), 1);
+        assert_eq!(export_from(&path, &out).await.unwrap(), 1);
         let md = std::fs::read_to_string(out.join("vinculum.md")).unwrap();
         assert!(md.starts_with("# Vinculum") && md.contains("Tabs on the left (current)") && md.contains("Fits 11"));
         assert!(std::fs::read_dir(&out).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().starts_with('.')));

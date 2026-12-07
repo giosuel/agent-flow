@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::auth::TokenKind;
+use crate::q;
 
 mod access;
 mod accounts;
@@ -52,9 +53,9 @@ impl TestServer {
         std::fs::write(handbook.join("MACHINE.md"), "# MACHINE\n\nThe server.\n\n## Ports\n\nUse 10.0.8.1.\n").unwrap();
         {
             let (h, d) = (handbook.clone(), data.path().to_owned());
-            db.call(move |c| {
-                crate::handbook::sync::import(c, &h)?;
-                crate::handbook::sync::mirror(c, &d)
+            db.run(async move |c| {
+                crate::handbook::import(c, &h).await?;
+                crate::handbook::mirror(c, &d).await
             })
             .await
             .unwrap();
@@ -89,13 +90,13 @@ impl TestServer {
     pub async fn token(&self, kind: TokenKind, project: Option<&str>) -> String {
         let project = project.map(str::to_owned);
         self.db
-            .call(move |c| {
+            .run(async move |c| {
                 if let Some(p) = &project
-                    && crate::projects::sync::get(c, p)?.is_none()
+                    && crate::projects::get(c, p).await?.is_none()
                 {
-                    crate::projects::sync::create(c, p, p, "test")?;
+                    crate::projects::create(c, p, p, "test").await?;
                 }
-                Ok(auth::sync::create_token(c, kind, "test", project.as_deref())?.1)
+                Ok(auth::create_token(c, kind, "test", project.as_deref()).await?.1)
             })
             .await
             .unwrap()
@@ -105,15 +106,14 @@ impl TestServer {
     /// The admin, with a profile, made the first time it's asked for.
     pub async fn admin(&self) -> i64 {
         self.db
-            .call(|c| {
-                if let Some(a) = crate::people::sync::admin(c)? {
+            .run(async |c| {
+                if let Some(a) = crate::people::admin(c).await? {
                     return Ok(a.id);
                 }
-                let id = crate::people::sync::create(c, true, None, webauthn_rs::prelude::Uuid::new_v4())?;
-                c.execute(
-                    "UPDATE people SET username = 'giosuel', email = 'me@giosuel.ch', icon = 'owl' WHERE id = ?1",
-                    [id],
-                )?;
+                let id = crate::people::create(c, true, None, webauthn_rs::prelude::Uuid::new_v4()).await?;
+                q!("UPDATE people SET username = 'giosuel', email = 'me@giosuel.ch', icon = 'owl' WHERE id = ?1", id)
+                    .exec(c)
+                    .await?;
                 Ok(id)
             })
             .await
@@ -130,8 +130,8 @@ impl TestServer {
     pub async fn cookie_for(&self, person: i64) -> String {
         let link = self
             .db
-            .call(move |c| {
-                auth::sync::create_login_link(c, auth::purpose::SIGNIN, Some(person), None, auth::LINK_MINUTES)
+            .run(async move |c| {
+                auth::create_login_link(c, auth::purpose::SIGNIN, Some(person), None, auth::LINK_MINUTES).await
             })
             .await
             .unwrap();
@@ -144,10 +144,12 @@ impl TestServer {
 
     pub async fn log_summaries(&self) -> Vec<String> {
         self.db
-            .call(|c| {
-                let mut s = c.prepare("SELECT summary FROM log ORDER BY seq")?;
-                let rows = s.query_map([], |r| r.get::<_, String>(0))?;
-                Ok(rows.collect::<Result<Vec<_>, _>>()?)
+            .run(async |c| {
+                let rows = q!("SELECT summary FROM log ORDER BY seq")
+                    .col::<String>(c)
+                    .await
+                    .map(|v| v.into_iter().map(anyhow::Ok))?;
+                rows.collect::<Result<Vec<_>, _>>()
             })
             .await
             .unwrap()
@@ -232,15 +234,14 @@ async fn wait_for_records(s: &TestServer, slug: &str, numbers: &[i64], state: &s
         let all = s
             .state
             .db
-            .call(move |c| {
-                let p = crate::projects::sync::require(c, &slug)?;
+            .run(async move |c| {
+                let p = crate::projects::require(c, &slug).await?;
                 let mut all = true;
                 for n in numbers {
-                    let st: String = c.query_row(
-                        "SELECT state FROM records WHERE project_id = ?1 AND kind = 'pr' AND number = ?2",
-                        rusqlite::params![p.id, n],
-                        |r| r.get(0),
-                    )?;
+                    let st: String =
+                        q!("SELECT state FROM records WHERE project_id = ?1 AND kind = 'pr' AND number = ?2", p.id, n)
+                            .one(c)
+                            .await?;
                     all &= st == want;
                 }
                 anyhow::Ok(all)
@@ -260,7 +261,7 @@ async fn wait_for_records(s: &TestServer, slug: &str, numbers: &[i64], state: &s
 /// Writes a Log entry by the owner, and returns its seq.
 async fn log_entry(s: &TestServer, action: crate::activity::Action, summary: &str) -> i64 {
     let summary = summary.to_owned();
-    s.db.call(move |c| {
+    s.db.run(async move |c| {
         let owner = crate::auth::Actor::Owner {
             session_id: 1,
             method: "passkey".into(),
@@ -270,8 +271,8 @@ async fn log_entry(s: &TestServer, action: crate::activity::Action, summary: &st
             name: "giosuel".into(),
         };
         let e = crate::activity::Entry::new(&owner, crate::activity::Via::Page, action, summary);
-        crate::activity::sync::write_conn(c, &e)?;
-        crate::logview::sync::latest_seq(c)
+        crate::activity::write_conn(c, &e).await?;
+        crate::logview::latest_seq(c).await
     })
     .await
     .unwrap()

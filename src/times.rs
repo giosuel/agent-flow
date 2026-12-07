@@ -19,8 +19,6 @@ use crate::q;
 use crate::records::{self, Record};
 use crate::sql::{Conn, Row};
 
-pub mod sync;
-
 /// No call from the agent for this long: it's away, and the clock stops. An hour, so waiting on a
 /// subagent counts (Imaginarium's agent, 2026-11-12: "I often wait over 30 minutes").
 pub const AWAY_AFTER: i64 = 60 * 60_000;
@@ -468,55 +466,45 @@ mod tests {
     use super::*;
     use crate::db::Db;
     use crate::records::{Kind, NewRecord};
-    use rusqlite::params;
 
-    #[test]
-    fn overlaps_count_once_and_away_stops_the_clock() {
+    #[tokio::test]
+    async fn overlaps_count_once_and_away_stops_the_clock() {
         let db = Db::open_memory();
-        db.call_blocking(|c| {
-            let p = crate::projects::sync::create(c, "lumen", "Lumen", "owner")?;
-            let new = |t: &str| records::sync::create(c, p.id, "lumen", NewRecord { kind: Some(Kind::Task), title: t.into(), ..Default::default() });
-            let (a, b) = (new("A")?, new("B")?);
+        db.run(async |c| {
+            let p = crate::projects::create(c, "lumen", "Lumen", "owner").await?;
+            let new = async |c: &mut crate::sql::Conn, t: &str| records::create(c, p.id, "lumen", NewRecord { kind: Some(Kind::Task), title: t.into(), ..Default::default() }).await;
+            let (a, b) = (new(c, "A").await?, new(c, "B").await?);
             let min = 60_000;
             // A in doing 0–60 min, B 30–90 min (minutes from t0).
             let t0 = 1_000_000_000_000;
-            let set = |id: i64, rev: i64, at: i64, state: &str| {
-                c.execute(
-                    "INSERT INTO revisions (record_id, rev, at, author, changes, note) VALUES (?1, ?2, ?3, 'lumen', ?4, '')",
-                    params![id, rev, at, serde_json::json!({"state": state}).to_string()],
-                )
+            let set = async |c: &mut crate::sql::Conn, id: i64, rev: i64, at: i64, state: &str| {
+                q!("INSERT INTO revisions (record_id, rev, at, author, changes, note) VALUES (?1, ?2, ?3, 'lumen', ?4, '')", id, rev, at, serde_json::json!({"state": state}).to_string()).exec(c).await
             };
-            set(a.id, 2, t0, "doing")?;
-            set(a.id, 3, t0 + 60 * min, "done")?;
-            set(b.id, 2, t0 + 30 * min, "doing")?;
-            set(b.id, 3, t0 + 90 * min, "done")?;
+            set(c, a.id, 2, t0, "doing").await?;
+            set(c, a.id, 3, t0 + 60 * min, "done").await?;
+            set(c, b.id, 2, t0 + 30 * min, "doing").await?;
+            set(c, b.id, 3, t0 + 90 * min, "done").await?;
             // The agent calls every 10 minutes from 0 to 50, then not until 80.
             for m in [0, 10, 20, 30, 40, 50, 80] {
-                c.execute(
-                    "INSERT INTO log (at, actor_kind, actor, project, via, action, summary) VALUES (?1, 'project', 'lumen', 'lumen', 'mcp', 'write', 'x')",
-                    [t0 + m * min],
-                )?;
+                q!("INSERT INTO log (at, actor_kind, actor, project, via, action, summary) VALUES (?1, 'project', 'lumen', 'lumen', 'mcp', 'write', 'x')", t0 + m * min).exec(c).await?;
             }
-            let (a, b) = (records::sync::get(c, a.id)?, records::sync::get(c, b.id)?);
-            let t = super::sync::times_of(c, "lumen", &[&a, &b], t0 + 200 * min)?;
+            let (a, b) = (records::get(c, a.id).await?, records::get(c, b.id).await?);
+            let t = super::times_of(c, "lumen", &[&a, &b], t0 + 200 * min).await?;
             // Present 0–140: all of 0–90 counts. A alone 0–30, both 30–60, B alone 60–90.
             assert_eq!(t.total_ms, 90 * min);
             assert_eq!(t.share_ms[&a.id], 45 * min);
             assert_eq!(t.share_ms[&b.id], 45 * min);
             // Only the calls up to 10: present until 70, so 70–90 no longer counts…
-            c.execute("DELETE FROM log WHERE at > ?1", [t0 + 10 * min])?;
-            let t = super::sync::times_of(c, "lumen", &[&a, &b], t0 + 200 * min)?;
+            q!("DELETE FROM log WHERE at > ?1", t0 + 10 * min).exec(c).await?;
+            let t = super::times_of(c, "lumen", &[&a, &b], t0 + 200 * min).await?;
             assert_eq!(t.total_ms, 70 * min);
             assert_eq!(t.raw_ms[&b.id], 40 * min);
             // …unless a test it timed ran then.
-            c.execute(
-                "INSERT INTO timings (project_id, what, wall_ms, actor, at) VALUES (?1, 'cargo test', ?2, 'lumen', ?3)",
-                params![p.id, 25 * min, t0 + 95 * min],
-            )?;
-            let t = super::sync::times_of(c, "lumen", &[&a, &b], t0 + 200 * min)?;
+            q!("INSERT INTO timings (project_id, what, wall_ms, actor, at) VALUES (?1, 'cargo test', ?2, 'lumen', ?3)", p.id, 25 * min, t0 + 95 * min).exec(c).await?;
+            let t = super::times_of(c, "lumen", &[&a, &b], t0 + 200 * min).await?;
             assert_eq!(t.total_ms, 90 * min);
             Ok(())
-        })
+        }).await
         .unwrap();
     }
 

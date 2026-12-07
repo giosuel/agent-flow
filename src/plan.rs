@@ -7,8 +7,6 @@ use crate::q;
 use crate::sql::{Conn, Row};
 use serde::{Deserialize, Serialize};
 
-pub mod sync;
-
 /// One window as Claude Code reports it: % used, and when it resets (Unix seconds).
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq)]
 pub struct Window {
@@ -300,29 +298,29 @@ mod tests {
     use super::*;
     use crate::db::Db;
 
-    #[test]
-    fn the_weeks_pace_compares_used_with_the_week_gone_and_says_when_it_runs_out() {
+    #[tokio::test]
+    async fn the_weeks_pace_compares_used_with_the_week_gone_and_says_when_it_runs_out() {
         let db = Db::open_memory();
-        db.call_blocking(|c| {
+        db.run(async |c| {
             let h = 3_600_000_i64;
             let reset = 1_764_600_000_000_i64; // a reset on the minute, in ms
             let start = reset - WEEK;
-            let sample = |at: i64, pct: f64, r: i64| {
+            let sample = async |c: &mut crate::sql::Conn, at: i64, pct: f64, r: i64| {
                 let l =
                     Limits { five_hour: None, seven_day: Some(Window { used_percentage: pct, resets_at: r / 1000 }) };
-                super::sync::store(c, &l, at, None, "")
+                super::store(c, &l, at, None, "").await
             };
-            assert_eq!(super::sync::week_pace(c, start + h)?, None, "no samples");
+            assert_eq!(super::week_pace(c, start + h).await?, None, "no samples");
             // Last week's sample doesn't count; this week: 30% by day 3, then 20 points in the
             // last day (one sample every 10 minutes, kept one every 20).
-            sample(start - h, 90.0, start)?;
-            sample(start + 2 * DAY, 30.0, reset + 1000)?;
+            sample(c, start - h, 90.0, start).await?;
+            sample(c, start + 2 * DAY, 30.0, reset + 1000).await?;
             let now = start + 3 * DAY + 12 * h;
             for k in 0..=24 * 6 {
                 let at = now - DAY + k * 600_000;
-                sample(at, 30.0 + 20.0 * (k as f64 / 144.0), reset)?;
+                sample(c, at, 30.0 + 20.0 * (k as f64 / 144.0), reset).await?;
             }
-            let p = super::sync::week_pace(c, now)?.unwrap();
+            let p = super::week_pace(c, now).await?.unwrap();
             assert_eq!((p.start, p.reset), (start, reset));
             assert!((p.used - 50.0).abs() < 1e-9, "{}", p.used);
             assert!((p.gone - 50.0).abs() < 1e-9, "3.5 of 7 days: {}", p.gone);
@@ -347,57 +345,60 @@ mod tests {
             assert!((p.used_at(start + DAY) - 15.0).abs() < 1e-9, "0% at the start, 30% two days in");
             assert_eq!(p.used_at(now + h), 50.0);
             // Used up: when it reached 100%.
-            sample(now + h, 100.0, reset)?;
-            let p = super::sync::week_pace(c, now + 2 * h)?.unwrap();
+            sample(c, now + h, 100.0, reset).await?;
+            let p = super::week_pace(c, now + 2 * h).await?.unwrap();
             assert_eq!(p.runs_out(5.0), Some(now + h));
             assert_eq!(p.points.iter().filter(|(t, _)| *t >= now).count(), 3, "now, the 100% sample, and now again");
             Ok(())
         })
+        .await
         .unwrap();
         // A young week has no rate yet; a week that's over has no pace.
         let young = Db::open_memory();
         young
-            .call_blocking(|c| {
+            .run(async |c| {
                 let reset = 1_764_600_000_000_i64;
                 let start = reset - WEEK;
                 let l = Limits {
                     five_hour: None,
                     seven_day: Some(Window { used_percentage: 4.0, resets_at: reset / 1000 }),
                 };
-                super::sync::store(c, &l, start + 3_600_000, None, "")?;
-                let p = super::sync::week_pace(c, start + 7_200_000)?.unwrap();
+                super::store(c, &l, start + 3_600_000, None, "").await?;
+                let p = super::week_pace(c, start + 7_200_000).await?.unwrap();
                 assert_eq!((p.day_rate, p.week_rate, p.full_day), (None, None, false));
                 assert_eq!((p.used, p.points.len()), (4.0, 3));
-                assert_eq!(super::sync::week_pace(c, reset + 1)?, None);
+                assert_eq!(super::week_pace(c, reset + 1).await?, None);
                 Ok(())
             })
+            .await
             .unwrap();
     }
 
-    #[test]
-    fn used_up_is_when_a_sample_said_100_not_now() {
+    #[tokio::test]
+    async fn used_up_is_when_a_sample_said_100_not_now() {
         let db = Db::open_memory();
-        db.call_blocking(|c| {
+        db.run(async |c| {
             let reset = 1_764_600_000_000_i64;
             let start = reset - WEEK;
-            let sample = |at: i64, pct: f64| {
+            let sample = async |c: &mut crate::sql::Conn, at: i64, pct: f64| {
                 let l = Limits {
                     five_hour: None,
                     seven_day: Some(Window { used_percentage: pct, resets_at: reset / 1000 }),
                 };
-                super::sync::store(c, &l, at, None, "")
+                super::store(c, &l, at, None, "").await
             };
             let t0 = start + 3 * DAY;
-            sample(t0, 95.0)?;
+            sample(c, t0, 95.0).await?;
             // Under 20 minutes later, so thinning alone would drop it; then nothing (the limit is hit).
-            sample(t0 + 10 * 60_000, 100.0)?;
+            sample(c, t0 + 10 * 60_000, 100.0).await?;
             // The page opened 5 and 6 hours later says the same time.
             for later in [5, 6] {
-                let p = super::sync::week_pace(c, t0 + later * 3_600_000)?.unwrap();
+                let p = super::week_pace(c, t0 + later * 3_600_000).await?.unwrap();
                 assert_eq!(p.runs_out(0.0), Some(t0 + 10 * 60_000), "{later} h later");
             }
             Ok(())
         })
+        .await
         .unwrap();
     }
 
@@ -421,39 +422,39 @@ mod tests {
         assert_eq!(p.runs_out(120.0), Some(now + DAY / 2));
     }
 
-    #[test]
-    fn samples_come_at_most_once_a_minute_and_nonsense_is_dropped() {
+    #[tokio::test]
+    async fn samples_come_at_most_once_a_minute_and_nonsense_is_dropped() {
         let db = Db::open_memory();
-        db.call_blocking(|c| {
+        db.run(async |c| {
             let l: Limits = serde_json::from_str(
                 r#"{"five_hour":{"used_percentage":42,"resets_at":1763419800},"seven_day":{"used_percentage":71.5,"resets_at":1763420400}}"#,
             )?;
-            let first = super::sync::store(c, &l, 1_000_000, None, "viber")?;
+            let first = super::store(c, &l, 1_000_000, None, "viber").await?;
             assert!(first.kept);
             assert_eq!(first.crossed, vec![], "71% isn't past 80%");
-            assert!(!super::sync::store(c, &l, 1_030_000, None, "viber")?.kept, "within the minute");
+            assert!(!super::store(c, &l, 1_030_000, None, "viber").await?.kept, "within the minute");
             let odd = Limits { five_hour: Some(Window { used_percentage: -3.0, resets_at: 1763419800 }), seven_day: None };
-            assert!(!super::sync::store(c, &odd, 1_200_000, None, "viber")?.kept);
-            assert!(super::sync::store(c, &l, 1_100_000, None, "viber")?.kept);
-            let s = super::sync::latest(c)?.unwrap();
+            assert!(!super::store(c, &odd, 1_200_000, None, "viber").await?.kept);
+            assert!(super::store(c, &l, 1_100_000, None, "viber").await?.kept);
+            let s = super::latest(c).await?.unwrap();
             assert_eq!((s.at, s.five_pct, s.five_reset, s.week_pct), (1_100_000, Some(42.0), Some(1_763_419_800_000), Some(71.5)));
-            assert_eq!(super::sync::between(c, 0, 2_000_000)?.len(), 2);
+            assert_eq!(super::between(c, 0, 2_000_000).await?.len(), 2);
             // Windows that are over, newest first, with their peak.
             let w = |pct: f64, reset: i64| Limits { five_hour: Some(Window { used_percentage: pct, resets_at: reset }), seven_day: None };
             let (r1, r2) = (1_763_400_000_i64, 1_763_418_000_i64);
             for (k, (pct, reset)) in [(30.0, r1), (96.0, r1), (40.0, r2), (100.0, r2), (5.0, r2 + 18_000)].iter().enumerate() {
-                let s = super::sync::store(c, &w(*pct, *reset), 2_000_000 + k as i64 * 60_000, None, "")?;
+                let s = super::store(c, &w(*pct, *reset), 2_000_000 + k as i64 * 60_000, None, "").await?;
                 assert!(s.kept);
                 // 96% crosses in the first window, 100% in the second; never twice in one.
                 assert_eq!(!s.crossed.is_empty(), k == 1 || k == 3, "{k}: {s:?}");
             }
-            let p = super::sync::past(c, true, r2 * 1000 + 1, 10)?;
+            let p = super::past(c, true, r2 * 1000 + 1, 10).await?;
             assert_eq!(p.len(), 2, "the one still running isn't over");
             assert_eq!((p[0].end, p[0].peak, p[0].start), (r2 * 1000, 100.0, r2 * 1000 - FIVE_HOURS));
             assert!(p[0].limit_at.is_some() && p[1].limit_at.is_none());
             assert_eq!(median(vec![3.0, 1.0, 2.0, 10.0]), Some(2.5));
             Ok(())
-        })
+        }).await
         .unwrap();
     }
 }

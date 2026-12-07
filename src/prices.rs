@@ -95,34 +95,6 @@ pub fn cost(model: &str, t: &Tokens, fast: bool) -> Option<f64> {
     Some(if fast { dollars * 2.0 } else { dollars })
 }
 
-/// `price_micro(model, input, output, cache_read, cache_write, cache_write_1h, fast)` in SQL: a
-/// call's cost in millionths of a dollar, NULL for a model without a price. Cache writes whose
-/// duration isn't known (`cache_write_1h` NULL) count at the hour's price.
-pub fn register(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
-    use rusqlite::functions::FunctionFlags;
-    conn.create_scalar_function(
-        "price_micro",
-        7,
-        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
-        |ctx| {
-            let model: String = ctx.get(0)?;
-            let cache_write: i64 = ctx.get(4)?;
-            let t = Tokens {
-                input: ctx.get(1)?,
-                output: ctx.get(2)?,
-                cache_read: ctx.get(3)?,
-                cache_write,
-                cache_write_1h: ctx.get::<Option<i64>>(5)?.unwrap_or(cache_write),
-            };
-            let fast: i64 = ctx.get(6)?;
-            Ok(cost(&model, &t, fast != 0).map(|d| (d * 1e6).round() as i64))
-        },
-    )
-}
-
-/// The SQL for a row's cost, for `sum(…)`.
-pub const SQL_COST: &str = "price_micro(model, input, output, cache_read, cache_write, cache_write_1h, fast)";
-
 /// "$1,234", "$12.40", "$0.42": cents only below $100.
 pub fn dollars(v: f64) -> String {
     if v >= 100.0 {

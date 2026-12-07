@@ -16,8 +16,6 @@ use crate::records::{self, Kind, Record};
 use crate::sql::{Conn, Row};
 use crate::util::{expand_home, now_ms};
 
-pub mod sync;
-
 const TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const MAX_OUTPUT: usize = 64 * 1024;
 
@@ -586,7 +584,6 @@ mod tests {
     use super::*;
     use crate::db::Db;
     use crate::github::fake::pr;
-    use rusqlite::Connection;
 
     /// T-164: the time limit of AgentFlow's own command ends what bash started too.
     #[tokio::test]
@@ -613,12 +610,12 @@ mod tests {
         assert!(!alive(), "the sleep bash started outlived the limit");
     }
 
-    #[test]
-    fn a_pushed_tag_closes_its_milestone() {
+    #[tokio::test]
+    async fn a_pushed_tag_closes_its_milestone() {
         let db = Db::open_memory();
-        db.call_blocking(|c| {
-            let p = crate::projects::sync::create(c, "v", "V", "t")?;
-            let m = crate::projects::sync::add_milestone(
+        db.run(async |c| {
+            let p = crate::projects::create(c, "v", "V", "t").await?;
+            let m = crate::projects::add_milestone(
                 c,
                 p.id,
                 &crate::projects::NewMilestone {
@@ -629,10 +626,11 @@ mod tests {
                     before: None,
                 },
                 "v",
-            )?;
+            )
+            .await?;
             let mut data = serde_json::Map::new();
             data.insert("tag".into(), "v0.0.5-m4".into());
-            let rel = records::sync::create(
+            let rel = records::create(
                 c,
                 p.id,
                 "v",
@@ -644,7 +642,8 @@ mod tests {
                     data,
                     ..Default::default()
                 },
-            )?;
+            )
+            .await?;
             let b = NewButton {
                 label: "Push tag v0.0.5-m4",
                 kind: ButtonKind::Tag,
@@ -652,55 +651,61 @@ mod tests {
                 workdir: "",
                 requires: &[],
             };
-            let id = sync::add(c, &rel, &b, "v")?;
-            let row = sync::get(c, id)?.unwrap();
-            sync::finish(c, &row, &RunResult { ok: true, exit_code: Some(0), output: String::new() }, "giosuel")?;
-            let m = crate::projects::sync::get_milestone(c, m.id)?;
+            let id = add(c, &rel, &b, "v").await?;
+            let row = get(c, id).await?.unwrap();
+            finish(c, &row, &RunResult { ok: true, exit_code: Some(0), output: String::new() }, "giosuel").await?;
+            let m = crate::projects::get_milestone(c, m.id).await?;
             assert_eq!((m.state.as_str(), m.tag.as_str()), ("closed", "v0.0.5-m4"));
-            assert_eq!(records::sync::get(c, rel.id)?.state, "tagged");
+            assert_eq!(records::get(c, rel.id).await?.state, "tagged");
             // The poller saw the tag first and marked the release: a press that finishes after
             // it records its result and leaves the release alone.
-            let revs = records::sync::revisions(c, rel.id)?.len();
-            sync::finish(c, &row, &RunResult { ok: true, exit_code: Some(0), output: String::new() }, "giosuel")?;
-            assert_eq!(records::sync::revisions(c, rel.id)?.len(), revs);
+            let revs = records::revisions(c, rel.id).await?.len();
+            finish(c, &row, &RunResult { ok: true, exit_code: Some(0), output: String::new() }, "giosuel").await?;
+            assert_eq!(records::revisions(c, rel.id).await?.len(), revs);
             // And all of `finish` is one unit: inside a write that fails, nothing of it stays.
-            c.execute("UPDATE actions SET state = 'running' WHERE id = ?1", [id])?;
-            let undone: anyhow::Result<()> = crate::db::atomic(c, |c| {
-                sync::finish(c, &row, &RunResult { ok: false, exit_code: Some(1), output: String::new() }, "giosuel")?;
+            q!("UPDATE actions SET state = 'running' WHERE id = ?1", id).exec(c).await?;
+            let undone: anyhow::Result<()> = async {
+                let mut tx = crate::sql::tx(c).await?;
+                finish(&mut tx, &row, &RunResult { ok: false, exit_code: Some(1), output: String::new() }, "giosuel")
+                    .await?;
                 anyhow::bail!("the connection went away")
-            });
+            }
+            .await;
             assert!(undone.is_err());
-            assert_eq!(sync::get(c, id)?.unwrap().state, "running");
+            assert_eq!(get(c, id).await?.unwrap().state, "running");
             Ok(())
         })
+        .await
         .unwrap();
     }
 
     /// A project with repository o/r and its PR #48, with a Merge button of AgentFlow's own as
     /// it made them before PRs were merged on GitHub (D-294).
-    fn project_with_pr(c: &Connection) -> anyhow::Result<(Record, ActionRow)> {
-        let p = crate::projects::sync::create(c, "v", "V", "t")?;
+    async fn project_with_pr(c: &mut crate::sql::Conn) -> anyhow::Result<(Record, ActionRow)> {
+        let p = crate::projects::create(c, "v", "V", "t").await?;
         let patch = crate::projects::ProjectPatch { repo: Some("o/r".into()), ..Default::default() };
-        crate::projects::sync::update(c, p.id, &patch, "t")?;
-        let p = crate::projects::sync::get_by_id(c, p.id)?;
-        let (r, _) = crate::prs::sync::upsert(c, &p, "o/r", &pr(48, "main", "b48"), "poller")?;
+        crate::projects::update(c, p.id, &patch, "t").await?;
+        let p = crate::projects::get_by_id(c, p.id).await?;
+        let (r, _) = crate::prs::upsert(c, &p, "o/r", &pr(48, "main", "b48"), "poller").await?;
         let command = crate::prs::merge_command("o/r", 48, "merge");
         let b = NewButton { label: "Merge", kind: ButtonKind::Merge, command: &command, workdir: "", requires: &[] };
-        let own = sync::get(c, sync::add(c, &r, &b, "agentflow")?)?.context("the PR's own Merge button")?;
+        let id = add(c, &r, &b, "agentflow").await?;
+        let own = get(c, id).await?.context("the PR's own Merge button")?;
         Ok((r, own))
     }
 
-    #[test]
-    fn the_servers_token_stays_out_of_hands() {
+    #[tokio::test]
+    async fn the_servers_token_stays_out_of_hands() {
         let db = Db::open_memory();
-        db.call_blocking(|c| {
-            let (_, own) = project_with_pr(c)?;
-            assert!(sync::own_command(c, &own)?);
+        db.run(async |c| {
+            let (_, own) = project_with_pr(c).await?;
+            assert!(own_command(c, &own).await?);
             // What goes over the socket to the agents' user has no place for a token.
             let job = serde_json::to_string(&hands_job(&own))?;
             assert!(!job.contains("\"env\"") && !job.contains("GH_TOKEN"), "{job}");
             Ok(())
         })
+        .await
         .unwrap();
     }
 
@@ -712,44 +717,46 @@ mod tests {
         assert!(out.stdout.starts_with("t0k in "), "{}", out.stdout);
     }
 
-    #[test]
-    fn only_agentflows_own_commands_get_the_token() {
+    #[tokio::test]
+    async fn only_agentflows_own_commands_get_the_token() {
         let db = Db::open_memory();
-        db.call_blocking(|c| {
-            let (r, own) = project_with_pr(c)?;
+        db.run(async |c| {
+            let (r, own) = project_with_pr(c).await?;
             assert_eq!(own.command, crate::prs::merge_command("o/r", 48, "merge"));
-            assert!(sync::own_command(c, &own)?, "AgentFlow's Merge button for this PR");
+            assert!(own_command(c, &own).await?, "AgentFlow's Merge button for this PR");
             // An agent's button with the same shape, for another repository or another PR.
-            let agents = |kind, command: &str| -> anyhow::Result<ActionRow> {
+            let agents = async |c: &mut crate::sql::Conn, kind, command: &str| -> anyhow::Result<ActionRow> {
                 let b = NewButton { label: "Merge", kind, command, workdir: "", requires: &[] };
-                Ok(sync::get(c, sync::add(c, &r, &b, "v")?)?.unwrap())
+                let id = add(c, &r, &b, "v").await?;
+                Ok(get(c, id).await?.unwrap())
             };
             // Only a claimed button knows it: the page's rows never say "server".
             let (id, hash) = (own.id, own.hash());
-            assert!(!own.server && super::sync::claim(c, id, &hash)?.server);
+            assert!(!own.server && super::claim(c, id, &hash).await?.server);
             for (kind, command) in [
                 (ButtonKind::Merge, crate::prs::merge_command("o/other", 7, "merge")),
                 (ButtonKind::Merge, crate::prs::merge_command("o/r", 7, "merge")),
                 (ButtonKind::Other, crate::prs::merge_command("o/r", 48, "merge")),
                 (ButtonKind::Other, crate::prs::tag_command("o/r", "v1", "v1")),
             ] {
-                let a = agents(kind, &command)?;
+                let a = agents(c, kind, &command).await?;
                 assert!(crate::prs::is_server_command(&a.command));
-                assert!(!sync::own_command(c, &a)?, "{kind:?} {command}");
+                assert!(!own_command(c, &a).await?, "{kind:?} {command}");
             }
             Ok(())
         })
+        .await
         .unwrap();
     }
 
     /// D-263: the confirmation says a command runs; AgentFlow's own say what they do, in words read
     /// from the command, and anything else is shown whole as the command.
-    #[test]
-    fn the_confirmation_says_what_runs() {
+    #[tokio::test]
+    async fn the_confirmation_says_what_runs() {
         let db = Db::open_memory();
-        db.call_blocking(|c| {
-            let (r, own) = project_with_pr(c)?;
-            let m = sync::confirm(c, &own)?;
+        db.run(async |c| {
+            let (r, own) = project_with_pr(c).await?;
+            let m = confirm(c, &own).await?;
             assert_eq!(m.title, "Merge #48?");
             assert!(m.lead.contains("#48 in o/r merges with a merge commit"), "{}", m.lead);
             assert!(m.lead.contains("the same command for every PR"), "{}", m.lead);
@@ -758,7 +765,7 @@ mod tests {
             // A release's Push tag: the agent's message, the command folded.
             let mut data = serde_json::Map::new();
             data.insert("tag".into(), "v0.4.1".into());
-            let rel = records::sync::create(
+            let rel = records::create(
                 c,
                 r.project_id,
                 "v",
@@ -769,7 +776,8 @@ mod tests {
                     data,
                     ..Default::default()
                 },
-            )?;
+            )
+            .await?;
             let message = "Lituus 0.4.1: fixes\n\n- Every dropdown shows what's applied.";
             let command = crate::prs::tag_command("o/r", "v0.4.1", message);
             let tag = NewButton {
@@ -779,8 +787,9 @@ mod tests {
                 workdir: "",
                 requires: &[],
             };
-            let tag = sync::get(c, sync::add(c, &rel, &tag, "v")?)?.unwrap();
-            let t = sync::confirm(c, &tag)?;
+            let id = add(c, &rel, &tag, "v").await?;
+            let tag = get(c, id).await?.unwrap();
+            let t = confirm(c, &tag).await?;
             assert_eq!(t.title, "Push tag v0.4.1?");
             assert!(
                 t.lead.contains("main in o/r is tagged v0.4.1") && t.lead.contains("only the message is the agent")
@@ -800,14 +809,16 @@ mod tests {
             let elsewhere =
                 NewButton { label: "Merge", kind: ButtonKind::Merge, command: &other, workdir: "", requires: &[] };
             for (b, title) in [(theirs, "Run \"Deploy docs\"?"), (elsewhere, "Run \"Merge\"?")] {
-                let a = sync::get(c, sync::add(c, &r, &b, "v")?)?.unwrap();
-                let x = sync::confirm(c, &a)?;
+                let id = add(c, &r, &b, "v").await?;
+                let a = get(c, id).await?.unwrap();
+                let x = confirm(c, &a).await?;
                 assert_eq!(x.title, title);
                 assert!(x.block_is_command && x.block == a.command && x.command.is_empty());
                 assert!(x.lead.contains("a command that v wrote, with bash in"), "{}", x.lead);
             }
             Ok(())
         })
+        .await
         .unwrap();
     }
 
@@ -830,17 +841,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let workdir = dir.path().display().to_string();
         let (a, task) = db
-            .call(move |c| {
-                let p = crate::projects::sync::create(c, "v", "V", "t")?;
-                let (r, _) = crate::prs::sync::upsert(c, &p, "o/r", &pr(48, "main", "b48"), "poller")?;
-                let task = records::sync::create(
+            .run(async move |c| {
+                let p = crate::projects::create(c, "v", "V", "t").await?;
+                let (r, _) = crate::prs::upsert(c, &p, "o/r", &pr(48, "main", "b48"), "poller").await?;
+                let task = records::create(
                     c,
                     p.id,
                     "v",
                     records::NewRecord { kind: Some(Kind::Task), title: "t".into(), ..Default::default() },
-                )?;
+                )
+                .await?;
                 assert!(
-                    sync::add(
+                    add(
                         c,
                         &task,
                         &NewButton {
@@ -852,11 +864,12 @@ mod tests {
                         },
                         "v"
                     )
+                    .await
                     .is_err(),
                     "only PRs and releases"
                 );
                 assert!(
-                    sync::add(
+                    add(
                         c,
                         &r,
                         &NewButton {
@@ -868,11 +881,12 @@ mod tests {
                         },
                         "v"
                     )
+                    .await
                     .is_err(),
                     "unknown requirement"
                 );
                 assert!(
-                    sync::add(
+                    add(
                         c,
                         &r,
                         &NewButton {
@@ -884,11 +898,12 @@ mod tests {
                         },
                         "v"
                     )
+                    .await
                     .is_err(),
                     "bidi override"
                 );
                 assert!(
-                    sync::add(
+                    add(
                         c,
                         &r,
                         &NewButton {
@@ -900,10 +915,11 @@ mod tests {
                         },
                         "v"
                     )
+                    .await
                     .is_err(),
                     "zero-width"
                 );
-                let id = sync::add(
+                let id = add(
                     c,
                     &r,
                     &NewButton {
@@ -914,34 +930,35 @@ mod tests {
                         requires: &["T-1".into()],
                     },
                     "v",
-                )?;
-                Ok((sync::get(c, id)?.unwrap(), task))
+                )
+                .await?;
+                Ok((get(c, id).await?.unwrap(), task))
             })
             .await
             .unwrap();
 
         // Not ready (agent, task) → can't claim; a wrong hash never can.
         let (id, hash) = (a.id, a.hash());
-        let err = db.call(move |c| super::sync::claim(c, id, &hash)).await.unwrap_err().to_string();
+        let err = db.run(async move |c| super::claim(c, id, &hash).await).await.unwrap_err().to_string();
         assert!(err.contains("unlocks once T-1 is done"), "{err}");
-        db.call(move |c| {
-            records::sync::update(c, &task, "v", records::Patch { state: Some("done".into()), ..Default::default() })?;
+        db.run(async move |c| {
+            records::update(c, &task, "v", records::Patch { state: Some("done".into()), ..Default::default() }).await?;
             Ok(())
         })
         .await
         .unwrap();
-        assert!(db.call(move |c| super::sync::claim(c, id, "0000")).await.is_err());
+        assert!(db.run(async move |c| super::claim(c, id, "0000").await).await.is_err());
 
         let hash = a.hash();
-        let claimed = db.call(move |c| super::sync::claim(c, id, &hash)).await.unwrap();
+        let claimed = db.run(async move |c| super::claim(c, id, &hash).await).await.unwrap();
         let hash = a.hash();
-        assert!(db.call(move |c| super::sync::claim(c, id, &hash)).await.is_err(), "pressed twice");
+        assert!(db.run(async move |c| super::claim(c, id, &hash).await).await.is_err(), "pressed twice");
         let result = execute(&claimed).await;
         assert!(result.ok);
         assert!(result.output.contains("merged") && result.output.contains("warn"));
         assert!(result.output.contains(&*dir.path().display().to_string()), "runs in its folder");
-        db.call(move |c| sync::finish(c, &claimed, &result, "giosuel")).await.unwrap();
-        let done = db.call(move |c| sync::get(c, id)).await.unwrap().unwrap();
+        db.run(async move |c| finish(c, &claimed, &result, "giosuel").await).await.unwrap();
+        let done = db.run(async move |c| get(c, id).await).await.unwrap().unwrap();
         assert_eq!((done.state.as_str(), done.exit_code), ("done", Some(0)));
     }
 

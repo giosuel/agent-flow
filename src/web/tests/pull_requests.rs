@@ -1,6 +1,7 @@
 //! Pull requests, tags, buttons and contributions.
 
 use super::*;
+use crate::q;
 
 /// PRs are merged on GitHub (the owner, 2026-11-26, Q-37, D-294): the Pull requests tab lists them
 /// read-only in merge order, with the next release and the repository's tags beside them; agents
@@ -293,7 +294,9 @@ async fn a_tag_pushed_by_hand_marks_its_release_tagged() {
     // release when it finishes. The poller doesn't call it "pushed outside AgentFlow".
     s.github.tags.lock().unwrap().insert(("giosuel/vinculum".into(), "v0.0.10-m4".into()));
     let set = |state: &'static str| {
-        s.state.db.call(move |c| Ok(c.execute("UPDATE actions SET state = ?1 WHERE id = ?2", (state, button))?))
+        s.state
+            .db
+            .run(async move |c| Ok(q!("UPDATE actions SET state = ?1 WHERE id = ?2", state, button).exec(c).await?))
     };
     set("running").await.unwrap();
     crate::poller::check_pushed_tags(&s.state).await.unwrap();
@@ -305,7 +308,7 @@ async fn a_tag_pushed_by_hand_marks_its_release_tagged() {
     assert_eq!(got["state"], "tagged", "{got}");
     let (_, m) = call("get_milestone", json!({"milestone": "M4"})).await;
     assert_eq!(m["state"], "closed", "{m}");
-    let row = s.state.db.call(move |c| crate::actions::sync::get(c, button)).await.unwrap().unwrap();
+    let row = s.state.db.run(async move |c| crate::actions::get(c, button).await).await.unwrap().unwrap();
     assert_eq!(row.state, "withdrawn");
 }
 
@@ -368,7 +371,7 @@ async fn a_new_repository_doesnt_take_over_the_old_ones_prs() {
     s.github.set("giosuel/lituus", other);
     s.github.set("giosuel/lituus", pr(13, "main", "b13"));
     crate::poller::poll_once(&s.state).await.unwrap();
-    let get = |id: &'static str| s.state.db.call(move |c| crate::records::sync::find_str(c, id, None));
+    let get = |id: &'static str| s.state.db.run(async move |c| crate::records::find_str(c, id, None).await);
     let (twelve, thirteen) = (get("vinculum/PR-12").await.unwrap(), get("vinculum/PR-13").await.unwrap());
     assert_eq!((twelve.title.as_str(), twelve.str("repo")), ("PR 12", "giosuel/vinculum"));
     assert_eq!(thirteen.str("repo"), "giosuel/lituus", "the round went on");
@@ -481,7 +484,7 @@ async fn drafts_for_other_repositories_go_out_only_when_the_owner_sends_them() {
     // Nothing went out; the owner has something waiting.
     assert!(s.poster.posted.lock().unwrap().is_empty());
     assert_eq!(git_in(&fork, &["for-each-ref"]), "", "nothing pushed");
-    let count = s.db.call(|c| crate::waiting::sync::count(c)).await.unwrap();
+    let count = s.db.run(async |c| crate::waiting::count(c).await).await.unwrap();
     assert_eq!(count, 1);
 
     // The page shows what AgentFlow read from the bundle, and the checks.
@@ -542,10 +545,10 @@ async fn drafts_for_other_repositories_go_out_only_when_the_owner_sends_them() {
     let ts = mcp_session(&s, &agent).await;
     let (_, news) = mcp_tool(&s, &agent, &ts, "since_last_check", json!({})).await;
     assert!(news.to_string().contains("add a test"), "{news}");
-    assert_eq!(s.db.call(|c| crate::waiting::sync::count(c)).await.unwrap(), 0, "back with the agent");
+    assert_eq!(s.db.run(async |c| crate::waiting::count(c).await).await.unwrap(), 0, "back with the agent");
     let r =
-        s.db.call(|c| {
-            Ok(crate::records::sync::try_find(c, &crate::records::RecordRef::parse("imaginarium/C-1")?, None)?.unwrap())
+        s.db.run(async |c| {
+            Ok(crate::records::try_find(c, &crate::records::RecordRef::parse("imaginarium/C-1")?, None).await?.unwrap())
         })
         .await
         .unwrap();
@@ -582,8 +585,8 @@ async fn drafts_for_other_repositories_go_out_only_when_the_owner_sends_them() {
         p => panic!("{p:?}"),
     }
     let r =
-        s.db.call(|c| {
-            Ok(crate::records::sync::try_find(c, &crate::records::RecordRef::parse("imaginarium/C-1")?, None)?.unwrap())
+        s.db.run(async |c| {
+            Ok(crate::records::try_find(c, &crate::records::RecordRef::parse("imaginarium/C-1")?, None).await?.unwrap())
         })
         .await
         .unwrap();
@@ -662,9 +665,9 @@ async fn a_new_version_of_an_interrupted_draft_has_no_restart_note() {
     let (ok, r) = mcp_tool(&s, &agent, &ts, "draft_contribution", draft.clone()).await;
     assert!(ok, "{r}");
     // AgentFlow restarted while it was being sent: back with the owner, with the note.
-    s.db.call(|c| {
-        c.execute("UPDATE records SET state = 'approved' WHERE kind = 'contribution'", [])?;
-        assert_eq!(crate::outgoing::sync::recover_interrupted(c)?, 1);
+    s.db.run(async |c| {
+        q!("UPDATE records SET state = 'approved' WHERE kind = 'contribution'").exec(c).await?;
+        assert_eq!(crate::outgoing::recover_interrupted(c).await?, 1);
         Ok(())
     })
     .await
@@ -741,7 +744,7 @@ async fn a_send_finishes_when_the_browser_goes_away() {
     // GitHub answers: the issue is open there, and the draft and the Log say so.
     gate.add_permits(1);
     let state = || async {
-        s.db.call(|c| Ok(crate::records::sync::find_str(c, "imaginarium/C-1", None)?.state)).await.unwrap()
+        s.db.run(async |c| Ok(crate::records::find_str(c, "imaginarium/C-1", None).await?.state)).await.unwrap()
     };
     let logged = || async { s.log_summaries().await.iter().any(|l| l.starts_with("sent C-1: https://github.com/")) };
     for _ in 0..100 {

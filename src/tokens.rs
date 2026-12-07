@@ -9,8 +9,6 @@ use crate::auth::{self, TokenKind};
 use crate::q;
 use crate::sql::Conn;
 
-pub mod sync;
-
 /// The file a project's or the consultant's token lives in.
 pub fn token_path(dir: &Path, project: Option<&str>, name: &str) -> PathBuf {
     let stem = match project {
@@ -162,107 +160,106 @@ mod tests {
     use super::*;
     use crate::db::Db;
 
-    #[test]
-    fn rotate_writes_the_file_and_revokes() {
+    #[tokio::test]
+    async fn rotate_writes_the_file_and_revokes() {
         let dir = tempfile::tempdir().unwrap();
         let db = Db::open_memory();
-        db.call_blocking(|c| {
-            c.execute("INSERT INTO projects (slug, name, created_at) VALUES ('vinculum', 'Vinculum', 0)", [])?;
+        db.run(async |c| {
+            q!("INSERT INTO projects (slug, name, created_at) VALUES ('vinculum', 'Vinculum', 0)").exec(c).await?;
             let (old, old_secret) =
-                auth::sync::create_token(c, TokenKind::Project, "Vinculum agent", Some("vinculum"))?;
+                auth::create_token(c, TokenKind::Project, "Vinculum agent", Some("vinculum")).await?;
             write_token_file_here(&dir.path().join("vinculum.token"), &old_secret)?;
-            let (new, path) = sync::rotate(c, old, dir.path(), &auth::Actor::System("test"))?;
+            let (new, path) = rotate(c, old, dir.path(), &auth::Actor::System("test")).await?;
             assert_ne!(old, new);
             assert_eq!(path, dir.path().join("vinculum.token"));
             let secret = std::fs::read_to_string(&path)?.trim().to_owned();
-            assert!(auth::sync::token_actor(c, &old_secret, "x")?.is_none());
-            assert_eq!(auth::sync::token_actor(c, &secret, "x")?.unwrap().project(), Some("vinculum"));
+            assert!(auth::token_actor(c, &old_secret, "x").await?.is_none());
+            assert_eq!(auth::token_actor(c, &secret, "x").await?.unwrap().project(), Some("vinculum"));
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(std::fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
 
-            let (dev, _) = auth::sync::create_token(c, TokenKind::Device, "laptop", None)?;
-            assert!(sync::rotate(c, dev, dir.path(), &auth::Actor::System("test")).is_err());
-            let (adm, adm_secret) = auth::sync::create_token(c, TokenKind::Admin, "Viber Consultant", None)?;
+            let (dev, _) = auth::create_token(c, TokenKind::Device, "laptop", None).await?;
+            assert!(rotate(c, dev, dir.path(), &auth::Actor::System("test")).await.is_err());
+            let (adm, adm_secret) = auth::create_token(c, TokenKind::Admin, "Viber Consultant", None).await?;
             assert!(
-                sync::rotate(c, adm, dir.path(), &auth::Actor::System("test")).is_err(),
+                rotate(c, adm, dir.path(), &auth::Actor::System("test")).await.is_err(),
                 "an admin token without its file here"
             );
             write_token_file_here(&dir.path().join("viber-consultant.token"), &adm_secret)?;
             assert_eq!(
-                sync::rotate(c, adm, dir.path(), &auth::Actor::System("test"))?.1,
+                rotate(c, adm, dir.path(), &auth::Actor::System("test")).await?.1,
                 dir.path().join("viber-consultant.token")
             );
             Ok(())
         })
+        .await
         .unwrap();
     }
 
-    #[test]
-    fn rotate_only_where_the_file_is_the_holders() {
+    #[tokio::test]
+    async fn rotate_only_where_the_file_is_the_holders() {
         let dir = tempfile::tempdir().unwrap();
         let db = Db::open_memory();
-        db.call_blocking(|c| {
+        db.run(async |c| {
             // A builder keeps its token on its own machine.
-            let (b, b_secret) = auth::sync::create_token(c, TokenKind::Builder, "headquarters", None)?;
-            assert!(sync::rotate(c, b, dir.path(), &auth::Actor::System("test")).is_err(), "a builder's token");
-            assert!(auth::sync::token_actor(c, &b_secret, "x")?.is_some(), "the builder's token still works");
+            let (b, b_secret) = auth::create_token(c, TokenKind::Builder, "headquarters", None).await?;
+            assert!(rotate(c, b, dir.path(), &auth::Actor::System("test")).await.is_err(), "a builder's token");
+            assert!(auth::token_actor(c, &b_secret, "x").await?.is_some(), "the builder's token still works");
             assert!(!dir.path().join("headquarters.token").exists());
             // So does a project set up on another machine.
-            c.execute(
-                "INSERT INTO projects (slug, name, machine, created_at) VALUES ('faraway', 'Faraway', 'not-this-host', 0)",
-                [],
-            )?;
-            let (p, p_secret) = auth::sync::create_token(c, TokenKind::Project, "Faraway agent", Some("faraway"))?;
-            assert!(sync::rotate(c, p, dir.path(), &auth::Actor::System("test")).is_err(), "a project on another machine");
-            assert!(auth::sync::token_actor(c, &p_secret, "x")?.is_some());
+            q!("INSERT INTO projects (slug, name, machine, created_at) VALUES ('faraway', 'Faraway', 'not-this-host', 0)").exec(c).await?;
+            let (p, p_secret) = auth::create_token(c, TokenKind::Project, "Faraway agent", Some("faraway")).await?;
+            assert!(rotate(c, p, dir.path(), &auth::Actor::System("test")).await.is_err(), "a project on another machine");
+            assert!(auth::token_actor(c, &p_secret, "x").await?.is_some());
             assert!(!dir.path().join("faraway.token").exists());
             // An admin token named like a project would overwrite that project's file.
-            let (a, _) = auth::sync::create_token(c, TokenKind::Admin, "Faraway", None)?;
-            assert!(sync::rotate(c, a, dir.path(), &auth::Actor::System("test")).is_err(), "an admin token named like a project");
+            let (a, _) = auth::create_token(c, TokenKind::Admin, "Faraway", None).await?;
+            assert!(rotate(c, a, dir.path(), &auth::Actor::System("test")).await.is_err(), "an admin token named like a project");
             assert!(!dir.path().join("faraway.token").exists());
             Ok(())
-        })
+        }).await
         .unwrap();
     }
 
     /// T-190: a project has one token per machine but one `machine`, the last one set up.
-    #[test]
-    fn rotate_is_decided_per_token() {
+    #[tokio::test]
+    async fn rotate_is_decided_per_token() {
         let dir = tempfile::tempdir().unwrap();
         let db = Db::open_memory();
-        db.call_blocking(|c| {
+        db.run(async |c| {
             let here = crate::machine::hostname();
-            c.execute("INSERT INTO projects (slug, name, created_at) VALUES ('lituus', 'Lituus', 0)", [])?;
-            let id: i64 = c.query_row("SELECT id FROM projects WHERE slug = 'lituus'", [], |r| r.get(0))?;
+            q!("INSERT INTO projects (slug, name, created_at) VALUES ('lituus', 'Lituus', 0)").exec(c).await?;
+            let id: i64 = q!("SELECT id FROM projects WHERE slug = 'lituus'").one(c).await?;
             // Set up here, then on mothman (its own token, as redeem_setup_code names it), then
             // here again: `machine` is this host once more.
-            let (local, local_secret) = auth::sync::create_token(c, TokenKind::Project, "Lituus", Some("lituus"))?;
+            let (local, local_secret) = auth::create_token(c, TokenKind::Project, "Lituus", Some("lituus")).await?;
             write_token_file_here(&dir.path().join("lituus.token"), &local_secret)?;
             let (far, far_secret) =
-                auth::sync::create_token(c, TokenKind::Project, "Lituus on viber@mothman", Some("lituus"))?;
-            crate::onboard::sync::mark_set_up(c, id, "/home/viber/lituus", "viber@mothman")?;
-            crate::onboard::sync::mark_set_up(c, id, "/home/viber/lituus", &format!("viber@{here}"))?;
+                auth::create_token(c, TokenKind::Project, "Lituus on viber@mothman", Some("lituus")).await?;
+            crate::onboard::mark_set_up(c, id, "/home/viber/lituus", "viber@mothman").await?;
+            crate::onboard::mark_set_up(c, id, "/home/viber/lituus", &format!("viber@{here}")).await?;
             // Rotating mothman's token here would overwrite the local agent's file and cut mothman
             // off.
             assert!(
-                sync::rotate(c, far, dir.path(), &auth::Actor::System("test")).is_err(),
+                rotate(c, far, dir.path(), &auth::Actor::System("test")).await.is_err(),
                 "mothman's token was rotated here"
             );
-            assert!(auth::sync::token_actor(c, &far_secret, "x")?.is_some());
+            assert!(auth::token_actor(c, &far_secret, "x").await?.is_some());
             assert_eq!(std::fs::read_to_string(dir.path().join("lituus.token"))?.trim(), local_secret);
             assert_eq!(
-                sync::rotatable(c, dir.path())?,
+                rotatable(c, dir.path()).await?,
                 std::collections::HashSet::from([local]),
                 "Settings offers the local one"
             );
             // The label is free text ("e.g. giosuel.ch"); the token's file is here all the same.
-            c.execute("UPDATE projects SET machine = 'giosuel.ch' WHERE id = ?1", [id])?;
+            q!("UPDATE projects SET machine = 'giosuel.ch' WHERE id = ?1", id).exec(c).await?;
             assert!(
-                sync::rotate(c, local, dir.path(), &auth::Actor::System("test")).is_ok(),
+                rotate(c, local, dir.path(), &auth::Actor::System("test")).await.is_ok(),
                 "the token's file is in this machine's token folder"
             );
             Ok(())
         })
+        .await
         .unwrap();
     }
 }

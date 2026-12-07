@@ -32,8 +32,6 @@ use crate::q;
 use crate::sql::{Conn, Row};
 use crate::util::now_ms;
 
-pub mod sync;
-
 // ---------------------------------------------------------------------------------------------
 // Scripts
 
@@ -2475,11 +2473,11 @@ mod tests {
 
     /// 02-4: what the scheduler decided before it asked the builder doesn't undo a cancel since.
     /// T-166: a job that's over here but not yet stopped on its builder keeps its slot.
-    #[test]
-    fn a_cancel_stands_and_a_job_to_stop_keeps_its_slot() {
+    #[tokio::test]
+    async fn a_cancel_stands_and_a_job_to_stop_keeps_its_slot() {
         let db = crate::db::Db::open_memory();
-        db.call_blocking(|c| {
-            let p = crate::projects::sync::create(c, "p", "P", "t")?;
+        db.run(async |c| {
+            let p = crate::projects::create(c, "p", "P", "t").await?;
             let server = BuildServer {
                 name: "hq".into(),
                 root: "agentflow".into(),
@@ -2487,7 +2485,7 @@ mod tests {
                 slots: 1,
                 ..Default::default()
             };
-            sync::add_daemon(c, &server)?;
+            add_daemon(c, &server).await?;
             let new = || NewJob {
                 name: "Tests".into(),
                 server: "hq".into(),
@@ -2497,23 +2495,25 @@ mod tests {
                 setup: true,
                 ..Default::default()
             };
-            let first = sync::create(c, &new())?;
+            let first = create(c, &new()).await?;
             // Cancelled while the scheduler asked the builder: neither its new wait reason nor
             // "frozen" or "thawed" brings it back.
-            c.execute("UPDATE remote_jobs SET state = 'cancelled', reason = 'cancelled by p' WHERE id = ?1", [first])?;
-            assert!(!sync::move_state(c, first, "queued", "queued", "waiting for 4 free threads")?);
-            assert!(!sync::move_state(c, first, "running", "paused", FROZEN_FOR_MEMORY)?);
-            assert!(!sync::move_state(c, first, "paused", "running", "")?);
-            let j = sync::get(c, first)?.unwrap();
+            q!("UPDATE remote_jobs SET state = 'cancelled', reason = 'cancelled by p' WHERE id = ?1", first)
+                .exec(c)
+                .await?;
+            assert!(!move_state(c, first, "queued", "queued", "waiting for 4 free threads").await?);
+            assert!(!move_state(c, first, "running", "paused", FROZEN_FOR_MEMORY).await?);
+            assert!(!move_state(c, first, "paused", "running", "").await?);
+            let j = get(c, first).await?.unwrap();
             assert_eq!((j.state.as_str(), j.reason.as_str()), ("cancelled", "cancelled by p"));
-            let second = sync::create(c, &new())?;
-            assert!(sync::move_state(c, second, "queued", "queued", "waiting for 4 free threads")?);
+            let second = create(c, &new()).await?;
+            assert!(move_state(c, second, "queued", "queued", "waiting for 4 free threads").await?);
 
             // Its unit couldn't be stopped: it holds the slot, so the project's next job waits.
-            assert!(sync::held(c, "hq", &[])?.is_empty());
-            sync::set_stop_pending(c, first, true)?;
-            assert_eq!(sync::to_stop(c, "hq")?, [first]);
-            let busy = sync::held(c, "hq", &[])?;
+            assert!(held(c, "hq", &[]).await?.is_empty());
+            set_stop_pending(c, first, true).await?;
+            assert_eq!(to_stop(c, "hq").await?, [first]);
+            let busy = held(c, "hq", &[]).await?;
             assert_eq!(busy.iter().map(|j| j.id).collect::<Vec<_>>(), [first]);
             let live = ServerLive {
                 probe: Probe {
@@ -2525,15 +2525,16 @@ mod tests {
                 },
                 ..Default::default()
             };
-            let next = sync::get(c, second)?.unwrap();
+            let next = get(c, second).await?.unwrap();
             assert!(wait_reason(&server, &live, &next, &busy).unwrap().contains("this project"));
             // Stopped there: the slot is free.
-            sync::set_stop_pending(c, first, false)?;
-            assert_eq!(wait_reason(&server, &live, &next, &sync::held(c, "hq", &[])?), None);
+            set_stop_pending(c, first, false).await?;
+            assert_eq!(wait_reason(&server, &live, &next, &held(c, "hq", &[]).await?), None);
             // So does one whose task here is still at it (copying its files).
-            assert_eq!(sync::held(c, "hq", &[first])?.len(), 1);
+            assert_eq!(held(c, "hq", &[first]).await?.len(), 1);
             Ok(())
         })
+        .await
         .unwrap();
     }
 

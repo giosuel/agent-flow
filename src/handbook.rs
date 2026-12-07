@@ -19,8 +19,6 @@ use crate::q;
 use crate::sql::Conn;
 use crate::util::now_ms;
 
-pub mod sync;
-
 /// One text file can't be bigger than this.
 pub const MAX_FILE: usize = 512 * 1024;
 /// A binary file (an image) can't be bigger than this.
@@ -183,12 +181,6 @@ pub enum SaveError {
 
 impl From<sqlx::Error> for SaveError {
     fn from(e: sqlx::Error) -> Self {
-        SaveError::Other(e.into())
-    }
-}
-
-impl From<rusqlite::Error> for SaveError {
-    fn from(e: rusqlite::Error) -> Self {
         SaveError::Other(e.into())
     }
 }
@@ -474,10 +466,10 @@ mod tests {
         assert!(is_page("OWNER.md") && !is_page("templates/x.md") && !is_page("x.sh"));
     }
 
-    #[test]
-    fn saves_are_revisions_and_refuse_stale_edits_and_files_are_written_out() {
+    #[tokio::test]
+    async fn saves_are_revisions_and_refuse_stale_edits_and_files_are_written_out() {
         let db = crate::db::Db::open_memory();
-        db.call_blocking(|c| {
+        db.run(async |c| {
             // Imported once from a checkout: text files, dot files and .git left out.
             let src = tempfile::tempdir()?;
             std::fs::write(src.path().join("MACHINE.md"), TEXT)?;
@@ -487,48 +479,42 @@ mod tests {
             std::fs::write(src.path().join(".git/config"), "x")?;
             std::fs::write(src.path().join(".env"), "x")?;
             std::fs::write(src.path().join("logo.png"), [0x89, b'P', b'N', b'G', 0xff, 0x00])?;
-            assert_eq!(super::sync::import(c, src.path())?, 3);
-            assert!(super::sync::read(c, "logo.png").is_err(), "binary files aren't pages");
-            assert_eq!(super::sync::import(c, src.path())?, 0, "only once");
-            assert_eq!(super::sync::pages(c)?, ["MACHINE.md"]);
-            let g = super::sync::read(c, "MACHINE.md")?;
+            assert_eq!(super::import(c, src.path()).await?, 3);
+            assert!(super::read(c, "logo.png").await.is_err(), "binary files aren't pages");
+            assert_eq!(super::import(c, src.path()).await?, 0, "only once");
+            assert_eq!(super::pages(c).await?, ["MACHINE.md"]);
+            let g = super::read(c, "MACHINE.md").await?;
             let new = replace_section(&g, 2, "## Ports\n\nUse 10.0.8.1 or 127.0.0.1.")?;
-            assert_eq!(super::sync::save(c, "MACHINE.md", &g.version(), &new, "owner", "Ports").unwrap(), 2);
+            assert_eq!(super::save(c, "MACHINE.md", &g.version(), &new, "owner", "Ports").await.unwrap(), 2);
             assert!(matches!(
-                super::sync::save(c, "MACHINE.md", &g.version(), TEXT, "owner", "x"),
+                super::save(c, "MACHINE.md", &g.version(), TEXT, "owner", "x").await,
                 Err(SaveError::Stale)
             ));
-            let now = super::sync::read(c, "MACHINE.md")?;
+            let now = super::read(c, "MACHINE.md").await?;
             assert!(matches!(
-                super::sync::save(c, "MACHINE.md", &now.version(), &new, "owner", "x"),
+                super::save(c, "MACHINE.md", &now.version(), &new, "owner", "x").await,
                 Err(SaveError::Unchanged)
             ));
-            assert_eq!(super::sync::revisions(c, "MACHINE.md", 10)?.len(), 2);
-            assert_eq!(super::sync::revision_text(c, "MACHINE.md", 1)?.as_deref(), Some(TEXT));
+            assert_eq!(super::revisions(c, "MACHINE.md", 10).await?.len(), 2);
+            assert_eq!(super::revision_text(c, "MACHINE.md", 1).await?.as_deref(), Some(TEXT));
             // Written out; a removed file goes from the folder too.
             let out = tempfile::tempdir()?;
-            let (v, files) = super::sync::bundle(c)?;
+            let (v, files) = super::bundle(c).await?;
             write_out(out.path(), &v, &files)?;
             assert!(std::fs::read_to_string(out.path().join("MACHINE.md"))?.contains("127.0.0.1"));
             assert!(out.path().join("templates/w/run.sh").exists());
             assert_eq!(std::fs::read(out.path().join("logo.png"))?, [0x89, b'P', b'N', b'G', 0xff, 0x00]);
             std::fs::write(out.path().join("mine.txt"), "kept")?;
-            super::sync::save(
-                c,
-                "templates/w/run.sh",
-                &super::sync::read(c, "templates/w/run.sh")?.version(),
-                "",
-                "consultant",
-                "removed",
-            )
-            .unwrap();
-            let (v2, files) = super::sync::bundle(c)?;
+            let version = super::read(c, "templates/w/run.sh").await?.version();
+            super::save(c, "templates/w/run.sh", &version, "", "consultant", "removed").await.unwrap();
+            let (v2, files) = super::bundle(c).await?;
             assert_ne!(v, v2);
             write_out(out.path(), &v2, &files)?;
             assert!(!out.path().join("templates/w/run.sh").exists() && out.path().join("mine.txt").exists());
             assert_eq!(std::fs::read_to_string(out.path().join(".version"))?, v2);
             Ok(())
         })
+        .await
         .unwrap();
     }
 }

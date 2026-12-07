@@ -11,8 +11,6 @@ use crate::q;
 use crate::sql::{self, Arg, Conn, Q, Row};
 use crate::util::now_ms;
 
-pub mod sync;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
@@ -1276,7 +1274,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn parallel_creates_take_their_own_numbers() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
-        let db = Db::open(&dir.path().join("flow.db"))?;
+        let db = Db::open(&dir.path().join("flow.db")).await?;
         let p = setup(&mut *db.conn().await?).await;
         let workers: Vec<_> = (0..4)
             .map(|w| {
@@ -1369,7 +1367,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn updates_at_once_each_get_their_revision() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
-        let db = Db::open(&dir.path().join("flow.db"))?;
+        let db = Db::open(&dir.path().join("flow.db")).await?;
         let t = {
             let mut c = db.conn().await?;
             let p = setup(&mut c).await;

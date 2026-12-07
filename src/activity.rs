@@ -9,8 +9,6 @@ use crate::q;
 use crate::sql::Conn;
 use crate::util::now_ms;
 
-pub mod sync;
-
 /// How the action reached AgentFlow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Via {

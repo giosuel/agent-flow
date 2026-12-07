@@ -1,6 +1,7 @@
 //! Machines, builders and jobs.
 
 use super::*;
+use crate::q;
 
 #[tokio::test]
 async fn jobs_run_on_a_builder_and_bring_back_what_was_asked() {
@@ -24,8 +25,8 @@ async fn jobs_run_on_a_builder_and_bring_back_what_was_asked() {
     write("systemctl", SYSTEMCTL);
     write("nvidia-smi", "#!/bin/sh\nexit 1\n");
     let secret =
-        s.db.call(move |c| {
-            let tx = c.transaction()?;
+        s.db.run(async move |c| {
+            let mut tx = crate::sql::tx(c).await?;
             let b = crate::config::BuildServer {
                 name: name.into(),
                 min_threads: 0.0,
@@ -33,9 +34,9 @@ async fn jobs_run_on_a_builder_and_bring_back_what_was_asked() {
                 reserve_memory_gb: 0.0,
                 ..Default::default()
             };
-            crate::remote::sync::add_daemon(&tx, &b)?;
-            let (_, secret) = crate::auth::sync::create_token(&tx, TokenKind::Builder, name, None)?;
-            tx.commit()?;
+            crate::remote::add_daemon(&mut tx, &b).await?;
+            let (_, secret) = crate::auth::create_token(&mut tx, TokenKind::Builder, name, None).await?;
+            tx.commit().await?;
             Ok(secret)
         })
         .await
@@ -111,13 +112,16 @@ async fn jobs_run_on_a_builder_and_bring_back_what_was_asked() {
     assert_eq!(v["none_picked"], true, "{v}");
     assert!(v["online"].as_array().unwrap().iter().any(|n| n == name), "{v}");
     let hint =
-        s.db.call(|c| crate::remote::sync::build_hint(c, crate::projects::sync::get(c, "imaginarium")?.unwrap().id))
-            .await
-            .unwrap();
+        s.db.run(async |c| {
+            let id = crate::projects::get(c, "imaginarium").await?.unwrap().id;
+            crate::remote::build_hint(c, id).await
+        })
+        .await
+        .unwrap();
     assert!(hint["how"].as_str().unwrap().contains("--server"), "{hint}");
-    s.db.call(|c| {
-        let p = crate::projects::sync::get(c, "imaginarium")?.unwrap();
-        crate::remote::sync::set_project_server(c, p.id, name)
+    s.db.run(async |c| {
+        let p = crate::projects::get(c, "imaginarium").await?.unwrap();
+        crate::remote::set_project_server(c, p.id, name).await
     })
     .await
     .unwrap();
@@ -211,7 +215,7 @@ async fn jobs_run_on_a_builder_and_bring_back_what_was_asked() {
     );
     assert!(page.contains(r#"<span class="cv-n">1</span>"#), "{page}");
     // flow remote fetches what came back.
-    let job = s.db.call(move |c| crate::remote::sync::get(c, id)).await.unwrap().unwrap();
+    let job = s.db.run(async move |c| crate::remote::get(c, id).await).await.unwrap().unwrap();
     let (base, t2, w2) = (s.base.clone(), agent.clone(), work.clone());
     tokio::task::spawn_blocking(move || {
         let client = crate::cli::Client::with_token(&base, &t2);
@@ -225,9 +229,17 @@ async fn jobs_run_on_a_builder_and_bring_back_what_was_asked() {
     // The Log has the job's own entry with its lines worth seeing, the warning among them; the
     // lines themselves are in the job's file only (T-180).
     let rows: Vec<(String, String, String)> =
-        s.db.call(|c| {
-            let mut st = c.prepare("SELECT action, severity, summary FROM log WHERE via = 'build' ORDER BY seq")?;
-            let r = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_, _>>()?;
+        s.db.run(async |c| {
+            let r = q!("SELECT action, severity, summary FROM log WHERE via = 'build' ORDER BY seq")
+                .rows(c)
+                .await
+                .map(|v| {
+                    v.into_iter().map(|r| -> anyhow::Result<_> {
+                        let r = &r;
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                    })
+                })?
+                .collect::<Result<_, _>>()?;
             Ok(r)
         })
         .await
@@ -235,11 +247,9 @@ async fn jobs_run_on_a_builder_and_bring_back_what_was_asked() {
     assert!(rows.iter().all(|(a, _, _)| a != "output"), "{rows:?}");
     assert!(rows.iter().any(|(a, _, t)| a == "run" && t.contains(" · ok · ")), "{rows:?}");
     let detail: String =
-        s.db.call(|c| {
-            Ok(c.query_row("SELECT detail FROM log WHERE via = 'build' AND detail IS NOT NULL", [], |r| r.get(0))?)
-        })
-        .await
-        .unwrap();
+        s.db.run(async |c| Ok(q!("SELECT detail FROM log WHERE via = 'build' AND detail IS NOT NULL").one(c).await?))
+            .await
+            .unwrap();
     let lines: Vec<String> = serde_json::from_str::<Value>(&detail).unwrap()["lines"]
         .as_array()
         .unwrap()
@@ -262,7 +272,7 @@ async fn jobs_run_on_a_builder_and_bring_back_what_was_asked() {
     let res = start(work.clone(), agent.clone()).await;
     let id2 = res.json::<Value>().await.unwrap()["id"].as_i64().unwrap();
     for _ in 0..200 {
-        let j = s.db.call(move |c| crate::remote::sync::get(c, id2)).await.unwrap().unwrap();
+        let j = s.db.run(async move |c| crate::remote::get(c, id2).await).await.unwrap().unwrap();
         if j.is_finished() {
             assert_eq!(j.state, "done", "{}", j.reason);
             assert_eq!(
@@ -300,11 +310,11 @@ async fn machines_are_an_overview_and_a_page_each() {
     // The jobs go back 29 minutes: just after midnight some would be yesterday's, and the overview
     // counts today's. Start them half an hour into the day at the earliest.
     let now = crate::util::now_ms().max(crate::tz::Tz::default().day_start(crate::util::now_ms()) + 31 * 60_000);
-    s.db.call(move |c| {
+    s.db.run(async move |c| {
         for name in ["hq", "box-2"] {
-            crate::remote::sync::add_daemon(c, &crate::config::BuildServer { name: name.into(), ..Default::default() })?;
+            crate::remote::add_daemon(c, &crate::config::BuildServer { name: name.into(), ..Default::default() }).await?;
         }
-        let pid = crate::projects::sync::get(c, "vinculum")?.unwrap().id;
+        let pid = crate::projects::get(c, "vinculum").await?.unwrap().id;
         // 25 jobs on hq, the oldest first: every fifth failed, the newest still waiting.
         for i in 1..=25i64 {
             let state = if i == 25 {
@@ -314,18 +324,8 @@ async fn machines_are_an_overview_and_a_page_each() {
             } else {
                 "done"
             };
-            c.execute(
-                "INSERT INTO remote_jobs (server, project_id, actor, dir, command, state, reason, created_at, started_at, finished_at, name)
-                 VALUES ('hq', ?1, 'vinculum', '/w', '[\"cargo\",\"test\"]', ?2, ?3, ?4, ?4, ?5, ?6)",
-                rusqlite::params![
-                    pid,
-                    state,
-                    if state == "failed" { "exit code 101" } else { "" },
-                    now - (30 - i) * 60_000,
-                    if state == "queued" { None } else { Some(now - (30 - i) * 60_000 + 30_000) },
-                    format!("Job number {i}")
-                ],
-            )?;
+            q!("INSERT INTO remote_jobs (server, project_id, actor, dir, command, state, reason, created_at, started_at, finished_at, name)
+                 VALUES ('hq', ?1, 'vinculum', '/w', '[\"cargo\",\"test\"]', ?2, ?3, ?4, ?4, ?5, ?6)", pid, state, if state == "failed" { "exit code 101" } else { "" }, now - (30 - i) * 60_000, if state == "queued" { None } else { Some(now - (30 - i) * 60_000 + 30_000) }, format!("Job number {i}")).exec(c).await?;
         }
         Ok(())
     })
@@ -333,9 +333,12 @@ async fn machines_are_an_overview_and_a_page_each() {
     .unwrap();
     crate::remote::reload(&s.state).await;
     let ids: Vec<i64> =
-        s.db.call(|c| {
-            let mut st = c.prepare("SELECT id FROM remote_jobs ORDER BY id")?;
-            let r = st.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+        s.db.run(async |c| {
+            let r = q!("SELECT id FROM remote_jobs ORDER BY id")
+                .col(c)
+                .await
+                .map(|v| v.into_iter().map(anyhow::Ok))?
+                .collect::<Result<_, _>>()?;
             Ok(r)
         })
         .await
@@ -490,13 +493,10 @@ async fn builders_are_taken_over_and_picked_per_project() {
     };
     // A former SSH builder: no token yet, so the card says to run flow builder add on it, and
     // flow builder add takes it over; one with a token can't be taken.
-    s.db.call(|c| {
-        c.execute(
-            "INSERT INTO build_servers (name, ssh, key_file, root, min_threads, min_memory_gb, reserve_memory_gb, keep_days, created_at, kind)
-             VALUES ('hq', 'builder@10.0.8.2', '', 'agentflow', 8, 16, 8, 14, 1, 'ssh')",
-            [],
-        )?;
-        c.execute_batch(include_str!("../../../migrations/024_no_ssh_builders.sql"))?;
+    s.db.run(async |c| {
+        q!("INSERT INTO build_servers (name, ssh, key_file, root, min_threads, min_memory_gb, reserve_memory_gb, keep_days, created_at, kind)
+             VALUES ('hq', 'builder@10.0.8.2', '', 'agentflow', 8, 16, 8, 14, 1, 'ssh')").exec(c).await?;
+        q!(include_str!("../../../migrations/024_no_ssh_builders.sql")).exec(c).await?;
         Ok(())
     })
     .await
@@ -506,13 +506,13 @@ async fn builders_are_taken_over_and_picked_per_project() {
         s.http.get(s.url("/settings?s=builders")).header(COOKIE, &cookie).send().await.unwrap().text().await.unwrap();
     assert!(page.contains("waiting for flow builder add") && !page.contains("builder@10.0.8.2"), "no SSH left");
     assert!(!page.contains("Add a build server"), "no SSH form");
-    s.db.call(|c| {
+    s.db.run(async |c| {
         // "HQ" from flow builder add takes over "hq", whatever the case.
-        assert_eq!(crate::remote::sync::same_name(c, "HQ")?.as_deref(), Some("hq"));
+        assert_eq!(crate::remote::same_name(c, "HQ").await?.as_deref(), Some("hq"));
         let b = crate::config::BuildServer { name: "hq".into(), ..Default::default() };
-        crate::remote::sync::add_daemon(c, &b)?;
-        crate::auth::sync::create_token(c, TokenKind::Builder, "hq", None)?;
-        assert!(crate::remote::sync::add_daemon(c, &b).is_err(), "taken once it has a token");
+        crate::remote::add_daemon(c, &b).await?;
+        crate::auth::create_token(c, TokenKind::Builder, "hq", None).await?;
+        assert!(crate::remote::add_daemon(c, &b).await.is_err(), "taken once it has a token");
         Ok(())
     })
     .await
@@ -539,9 +539,12 @@ async fn builders_are_taken_over_and_picked_per_project() {
     ];
     assert!(post("/p/vinculum/settings", form).await.contains("settings=saved"));
     let pick =
-        s.db.call(|c| crate::remote::sync::project_server(c, crate::projects::sync::get(c, "vinculum")?.unwrap().id))
-            .await
-            .unwrap();
+        s.db.run(async |c| {
+            let id = crate::projects::get(c, "vinculum").await?.unwrap().id;
+            crate::remote::project_server(c, id).await
+        })
+        .await
+        .unwrap();
     assert_eq!(pick.as_deref(), Some("hq"));
     let page =
         s.http.get(s.url("/settings?s=builders")).header(COOKIE, &cookie).send().await.unwrap().text().await.unwrap();
@@ -563,11 +566,14 @@ async fn builders_are_taken_over_and_picked_per_project() {
     assert_eq!(crate::remote::servers(&s.state)[0].min_threads, 4.0);
     assert!(post("/settings/build-servers/hq/remove", vec![]).await.contains("bs=removed"));
     assert!(crate::remote::servers(&s.state).is_empty());
-    assert!(!s.db.call(|c| crate::remote::sync::has_token(c, "hq")).await.unwrap(), "its token is revoked");
+    assert!(!s.db.run(async |c| crate::remote::has_token(c, "hq").await).await.unwrap(), "its token is revoked");
     let pick =
-        s.db.call(|c| crate::remote::sync::project_server(c, crate::projects::sync::get(c, "vinculum")?.unwrap().id))
-            .await
-            .unwrap();
+        s.db.run(async |c| {
+            let id = crate::projects::get(c, "vinculum").await?.unwrap().id;
+            crate::remote::project_server(c, id).await
+        })
+        .await
+        .unwrap();
     assert_eq!(pick, None);
 }
 
@@ -583,17 +589,14 @@ async fn job_output_is_one_file_kept_a_month() {
     let (now, day) = (crate::util::now_ms(), 86_400_000);
     // A job that ended 40 days ago, one that ended yesterday, one that has run for 40 days.
     let ids: Vec<i64> =
-        s.db.call(move |c| {
-            crate::remote::sync::add_daemon(c, &crate::config::BuildServer { name: "hq-out".into(), ..Default::default() })?;
-            let pid = crate::projects::sync::get(c, "vinculum")?.unwrap().id;
+        s.db.run(async move |c| {
+            crate::remote::add_daemon(c, &crate::config::BuildServer { name: "hq-out".into(), ..Default::default() }).await?;
+            let pid = crate::projects::get(c, "vinculum").await?.unwrap().id;
             let mut ids = Vec::new();
             for (state, ended) in [("done", Some(now - 40 * day)), ("failed", Some(now - day)), ("running", None)] {
-                c.execute(
-                    "INSERT INTO remote_jobs (server, project_id, actor, dir, command, state, reason, created_at, started_at, finished_at, name, lines)
-                     VALUES ('hq-out', ?1, 'vinculum', '/w', '[\"cargo\",\"test\"]', ?2, '', ?3, ?3, ?4, 'Tests', 60000)",
-                    rusqlite::params![pid, state, now - 41 * day, ended],
-                )?;
-                ids.push(c.last_insert_rowid());
+                let new_id = q!("INSERT INTO remote_jobs (server, project_id, actor, dir, command, state, reason, created_at, started_at, finished_at, name, lines)
+                     VALUES ('hq-out', ?1, 'vinculum', '/w', '[\"cargo\",\"test\"]', ?2, '', ?3, ?3, ?4, 'Tests', 60000)", pid, state, now - 41 * day, ended).insert(c).await?;
+                ids.push(new_id);
             }
             // Single lines in the Log, as jobs wrote them before: one old, one recent.
             for at in [now - 40 * day, now - day] {
@@ -603,8 +606,8 @@ async fn job_output_is_one_file_kept_a_month() {
                     crate::activity::Action::Output,
                     format!("a line at {at}"),
                 );
-                let seq = crate::activity::sync::write_conn(c, &e)?;
-                c.execute("UPDATE log SET at = ?1 WHERE seq = ?2", [at, seq])?;
+                let seq = crate::activity::write_conn(c, &e).await?;
+                q!("UPDATE log SET at = ?1 WHERE seq = ?2", at, seq).exec(c).await?;
             }
             Ok(ids)
         })
@@ -657,14 +660,17 @@ async fn job_output_is_one_file_kept_a_month() {
 
     // The cleanup: the job that ended 40 days ago loses its output; the others keep theirs.
     let d2 = data.clone();
-    let removed = s.db.call(move |c| crate::remote::sync::remove_old_output(c, &d2, now)).await.unwrap();
+    let removed = s.db.run(async move |c| crate::remote::remove_old_output(c, &d2, now).await).await.unwrap();
     assert_eq!(removed, 1);
     let kept: Vec<bool> = ids.iter().map(|id| crate::remote::log_path(&data, *id).exists()).collect();
     assert_eq!(kept, [false, true, true], "a running job's file stays whatever its age");
     let lines: Vec<String> =
-        s.db.call(|c| {
-            let mut st = c.prepare("SELECT summary FROM log WHERE action = 'output'")?;
-            let r = st.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+        s.db.run(async |c| {
+            let r = q!("SELECT summary FROM log WHERE action = 'output'")
+                .col(c)
+                .await
+                .map(|v| v.into_iter().map(anyhow::Ok))?
+                .collect::<Result<_, _>>()?;
             Ok(r)
         })
         .await
@@ -693,20 +699,22 @@ async fn only_a_jobs_own_poll_keeps_it_alive() {
     let other = s.token(TokenKind::Project, Some("imaginarium")).await;
     let now = crate::util::now_ms();
     let ids: Vec<i64> =
-        s.db.call(move |c| {
-            crate::remote::sync::add_daemon(
-                c,
-                &crate::config::BuildServer { name: "hq-poll".into(), ..Default::default() },
-            )?;
-            let pid = crate::projects::sync::get(c, "vinculum")?.unwrap().id;
+        s.db.run(async move |c| {
+            crate::remote::add_daemon(c, &crate::config::BuildServer { name: "hq-poll".into(), ..Default::default() })
+                .await?;
+            let pid = crate::projects::get(c, "vinculum").await?.unwrap().id;
             let mut ids = Vec::new();
             for state in ["running", "done"] {
-                c.execute(
+                let new_id = q!(
                     "INSERT INTO remote_jobs (server, project_id, actor, dir, command, state, reason, created_at, name)
                      VALUES ('hq-poll', ?1, 'vinculum', '/w', '[\"cargo\",\"test\"]', ?2, '', ?3, 'Tests')",
-                    rusqlite::params![pid, state, now],
-                )?;
-                ids.push(c.last_insert_rowid());
+                    pid,
+                    state,
+                    now
+                )
+                .insert(c)
+                .await?;
+                ids.push(new_id);
             }
             Ok(ids)
         })
@@ -740,19 +748,19 @@ async fn blob_uploads_keep_the_free_space_floor() {
     assert_eq!(res.json::<Value>().await.unwrap()["error"], "the server's disk is nearly full; not storing it");
     // A builder's result for one of its jobs.
     let (secret, id) =
-        s.db.call(move |c| {
-            crate::remote::sync::add_daemon(
-                c,
-                &crate::config::BuildServer { name: "hq-full".into(), ..Default::default() },
-            )?;
-            let (_, secret) = crate::auth::sync::create_token(c, TokenKind::Builder, "hq-full", None)?;
-            let pid = crate::projects::sync::get(c, "vinculum")?.unwrap().id;
-            c.execute(
+        s.db.run(async move |c| {
+            crate::remote::add_daemon(c, &crate::config::BuildServer { name: "hq-full".into(), ..Default::default() })
+                .await?;
+            let (_, secret) = crate::auth::create_token(c, TokenKind::Builder, "hq-full", None).await?;
+            let pid = crate::projects::get(c, "vinculum").await?.unwrap().id;
+            let new_id = q!(
                 "INSERT INTO remote_jobs (server, project_id, actor, dir, command, state, reason, created_at, name)
                  VALUES ('hq-full', ?1, 'vinculum', '/w', '[\"cargo\",\"build\"]', 'running', '', 0, 'Build')",
-                [pid],
-            )?;
-            Ok((secret, c.last_insert_rowid()))
+                pid
+            )
+            .insert(c)
+            .await?;
+            Ok((secret, new_id))
         })
         .await
         .unwrap();
@@ -830,8 +838,8 @@ async fn builder_home(
     write("systemctl", SYSTEMCTL);
     write("nvidia-smi", "#!/bin/sh\nexit 1\n");
     let secret =
-        s.db.call(move |c| {
-            let tx = c.transaction()?;
+        s.db.run(async move |c| {
+            let mut tx = crate::sql::tx(c).await?;
             let b = crate::config::BuildServer {
                 name: name.into(),
                 min_threads: 0.0,
@@ -839,11 +847,11 @@ async fn builder_home(
                 reserve_memory_gb: 0.0,
                 ..Default::default()
             };
-            crate::remote::sync::add_daemon(&tx, &b)?;
-            let (_, secret) = crate::auth::sync::create_token(&tx, TokenKind::Builder, name, None)?;
-            let p = crate::projects::sync::get(&tx, project)?.unwrap();
-            crate::remote::sync::set_project_server(&tx, p.id, name)?;
-            tx.commit()?;
+            crate::remote::add_daemon(&mut tx, &b).await?;
+            let (_, secret) = crate::auth::create_token(&mut tx, TokenKind::Builder, name, None).await?;
+            let p = crate::projects::get(&mut tx, project).await?.unwrap();
+            crate::remote::set_project_server(&mut tx, p.id, name).await?;
+            tx.commit().await?;
             Ok(secret)
         })
         .await
@@ -903,10 +911,13 @@ async fn job_output(s: &TestServer, agent: &str, id: i64) -> (String, Value) {
 
 /// A job's state, and whether its unit on the builder has yet to be stopped.
 async fn stop_pending(s: &TestServer, id: i64) -> (String, bool) {
-    s.db.call(move |c| {
-        Ok(c.query_row("SELECT state, stop_pending FROM remote_jobs WHERE id = ?1", [id], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })?)
+    s.db.run(async move |c| {
+        q!("SELECT state, stop_pending FROM remote_jobs WHERE id = ?1", id).row(c).await.and_then(
+            |r| -> anyhow::Result<_> {
+                let r = &r;
+                Ok((r.get(0)?, r.get(1)?))
+            },
+        )
     })
     .await
     .unwrap()
@@ -1016,7 +1027,7 @@ async fn a_job_isnt_started_under_a_drop_in_for_its_unit() {
     assert!(text.contains("not started: a systemd drop-in on hq-dropin applies to job units"), "{text}");
     assert!(text.contains("af-job-.service.d/x.conf"), "{text}");
     let reason: String =
-        s.db.call(move |c| Ok(c.query_row("SELECT reason FROM remote_jobs WHERE id = ?1", [id], |r| r.get(0))?))
+        s.db.run(async move |c| Ok(q!("SELECT reason FROM remote_jobs WHERE id = ?1", id).one(c).await?))
             .await
             .unwrap();
     assert!(reason.starts_with("a systemd drop-in on hq-dropin applies to job units"), "{reason}");
@@ -1065,7 +1076,7 @@ async fn a_job_cancelled_while_copying_doesnt_run() {
     let id = res.json::<Value>().await.unwrap()["id"].as_i64().unwrap();
     // The moment it's copying: cancel, as Ctrl-C in flow remote does.
     for _ in 0..30_000 {
-        let j = s.db.call(move |c| crate::remote::sync::get(c, id)).await.unwrap().unwrap();
+        let j = s.db.run(async move |c| crate::remote::get(c, id).await).await.unwrap().unwrap();
         if j.state == "running" {
             assert_eq!(j.reason, "copying the changes", "the copy was over already: nothing to check");
             break;
@@ -1073,7 +1084,7 @@ async fn a_job_cancelled_while_copying_doesnt_run() {
         tokio::time::sleep(std::time::Duration::from_millis(1)).await;
     }
     crate::remote::cancel(&s.state, id, "imaginarium").await.unwrap();
-    let j = s.db.call(move |c| crate::remote::sync::get(c, id)).await.unwrap().unwrap();
+    let j = s.db.run(async move |c| crate::remote::get(c, id).await).await.unwrap().unwrap();
     assert_eq!((j.state.as_str(), j.reason.as_str()), ("cancelled", "cancelled by imaginarium"));
     // Its task winds up: the copy ends, the command never starts, and the Log has its end.
     let mut text = String::new();
@@ -1087,7 +1098,7 @@ async fn a_job_cancelled_while_copying_doesnt_run() {
     assert!(text.lines().any(|l| l.ends_with(" cancelled")), "{text}");
     assert!(!text.contains("echo ran"), "its command was never started:\n{text}");
     assert!(!home.join("ran").exists(), "the cancelled job's command ran on the builder anyway:\n{text}");
-    let j = s.db.call(move |c| crate::remote::sync::get(c, id)).await.unwrap().unwrap();
+    let j = s.db.run(async move |c| crate::remote::get(c, id).await).await.unwrap().unwrap();
     assert_eq!((j.state.as_str(), j.reason.as_str()), ("cancelled", "cancelled by imaginarium"), "it stays so");
 }
 
@@ -1131,7 +1142,7 @@ async fn a_job_cancelled_while_its_builder_is_away_is_stopped_when_its_back() {
     assert!(systemctl_asked(&home, "stop", id) > 0, "the builder is back, and nothing stopped the job's unit there");
     let mut state = String::new();
     for _ in 0..300 {
-        let j = s.db.call(move |c| crate::remote::sync::get(c, next)).await.unwrap().unwrap();
+        let j = s.db.run(async move |c| crate::remote::get(c, next).await).await.unwrap().unwrap();
         state = j.state.clone();
         if j.is_finished() {
             break;
@@ -1163,9 +1174,9 @@ async fn a_job_whose_end_was_missed_in_a_restart_ends() {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     let id =
-        s.db.call(move |c| {
-            let p = crate::projects::sync::get(c, "imaginarium")?.unwrap();
-            let id = crate::remote::sync::create(
+        s.db.run(async move |c| {
+            let p = crate::projects::get(c, "imaginarium").await?.unwrap();
+            let id = crate::remote::create(
                 c,
                 &crate::remote::NewJob {
                     name: "Ran through a restart".into(),
@@ -1176,11 +1187,8 @@ async fn a_job_whose_end_was_missed_in_a_restart_ends() {
                     setup: true,
                     ..Default::default()
                 },
-            )?;
-            c.execute(
-                "UPDATE remote_jobs SET state = 'running', reason = '', started_at = created_at, req_id = 4242 WHERE id = ?1",
-                [id],
-            )?;
+            ).await?;
+            q!("UPDATE remote_jobs SET state = 'running', reason = '', started_at = created_at, req_id = 4242 WHERE id = ?1", id).exec(c).await?;
             Ok(id)
         })
         .await
@@ -1192,7 +1200,7 @@ async fn a_job_whose_end_was_missed_in_a_restart_ends() {
     crate::remote::spawn(s.state.clone());
     let mut job = None;
     for _ in 0..200 {
-        let j = s.db.call(move |c| crate::remote::sync::get(c, id)).await.unwrap().unwrap();
+        let j = s.db.run(async move |c| crate::remote::get(c, id).await).await.unwrap().unwrap();
         if j.is_finished() {
             job = Some(j);
             break;
@@ -1236,9 +1244,9 @@ async fn pausing_builds_survives_a_restart() {
 
     // A job frozen by the pause; after Resume it's memory it waits for, until it's thawed.
     let id =
-        s.db.call(move |c| {
-            let p = crate::projects::sync::get(c, "imaginarium")?.unwrap();
-            let id = crate::remote::sync::create(
+        s.db.run(async move |c| {
+            let p = crate::projects::get(c, "imaginarium").await?.unwrap();
+            let id = crate::remote::create(
                 c,
                 &crate::remote::NewJob {
                     name: "Frozen".into(),
@@ -1249,8 +1257,11 @@ async fn pausing_builds_survives_a_restart() {
                     setup: true,
                     ..Default::default()
                 },
-            )?;
-            c.execute("UPDATE remote_jobs SET state = 'paused', reason = 'builds are paused' WHERE id = ?1", [id])?;
+            )
+            .await?;
+            q!("UPDATE remote_jobs SET state = 'paused', reason = 'builds are paused' WHERE id = ?1", id)
+                .exec(c)
+                .await?;
             Ok(id)
         })
         .await
@@ -1260,7 +1271,7 @@ async fn pausing_builds_survives_a_restart() {
     s.state.remote.lock().unwrap().servers.clear();
     crate::remote::load_paused(&s.state).await;
     assert!(!paused(), "and resumed after one");
-    let j = s.db.call(move |c| crate::remote::sync::get(c, id)).await.unwrap().unwrap();
+    let j = s.db.run(async move |c| crate::remote::get(c, id).await).await.unwrap().unwrap();
     assert_eq!((j.state.as_str(), j.reason.as_str()), ("paused", "memory is short: you're using it"));
 }
 
@@ -1317,12 +1328,8 @@ async fn a_job_is_its_own_timing_on_what_it_names() {
         for _ in 0..50 {
             row = s
                 .db
-                .call(move |c| {
-                    Ok(c.query_row(
-                        "SELECT t.what, t.place, r.number FROM timings t JOIN records r ON r.id = t.record_id WHERE t.job_id = ?1",
-                        [id],
-                        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)),
-                    )
+                .run(async move |c| {
+                    Ok(q!("SELECT t.what, t.place, r.number FROM timings t JOIN records r ON r.id = t.record_id WHERE t.job_id = ?1", id).row(c).await.and_then(|r| -> anyhow::Result<_> { let r = &r; Ok((r.get::<String>(0)?, r.get::<String>(1)?, r.get::<i64>(2)?)) })
                     .ok())
                 })
                 .await

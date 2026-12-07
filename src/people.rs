@@ -12,8 +12,6 @@ use crate::sql::Conn;
 use crate::sql::Row;
 use crate::util::now_ms;
 
-pub mod sync;
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Person {
     pub id: i64,
@@ -452,42 +450,43 @@ mod tests {
 
     /// Setting the admin up again cuts off what they approved, like removing someone does (the
     /// second review); tokens nobody approved in a browser stay.
-    #[test]
-    fn the_admin_set_up_again_loses_the_tokens_they_approved() {
-        use super::sync::{create, reset_admin, tokens_to_cut};
+    #[tokio::test]
+    async fn the_admin_set_up_again_loses_the_tokens_they_approved() {
+        use super::{create, reset_admin, tokens_to_cut};
         use crate::auth::TokenKind;
-        use crate::auth::sync::{create_token, create_token_by, token_actor};
+        use crate::auth::{create_token, create_token_by, token_actor};
         let db = Db::open_memory();
-        db.call_blocking(|c| {
-            let a = create(c, true, None, Uuid::new_v4())?;
-            c.execute("INSERT INTO projects (slug, name, created_at) VALUES ('lituus', 'Lituus', 0)", [])?;
-            let (_, machine) = create_token_by(c, TokenKind::Device, "viber@mothman", None, Some(a))?;
-            let (_, agent) = create_token_by(c, TokenKind::Project, "Lituus", Some("lituus"), Some(a))?;
-            let (_, old) = create_token(c, TokenKind::Device, "viber@old", None)?;
-            let cut: Vec<String> = tokens_to_cut(c, a)?.iter().map(|t| t.whose()).collect();
+        db.run(async |c| {
+            let a = create(c, true, None, Uuid::new_v4()).await?;
+            q!("INSERT INTO projects (slug, name, created_at) VALUES ('lituus', 'Lituus', 0)").exec(c).await?;
+            let (_, machine) = create_token_by(c, TokenKind::Device, "viber@mothman", None, Some(a)).await?;
+            let (_, agent) = create_token_by(c, TokenKind::Project, "Lituus", Some("lituus"), Some(a)).await?;
+            let (_, old) = create_token(c, TokenKind::Device, "viber@old", None).await?;
+            let cut: Vec<String> = tokens_to_cut(c, a).await?.iter().map(|t| t.whose()).collect();
             assert_eq!(cut, vec!["the machine viber@mothman", "the project lituus"]);
             // A request waiting from the machine they connected is void too.
             let (_, poll) =
-                crate::approvals::sync::create(c, "connect", &serde_json::json!({}), "m", "viber@mothman", None)?;
+                crate::approvals::create(c, "connect", &serde_json::json!({}), "m", "viber@mothman", None).await?;
             // Results the terminal hasn't fetched yet: a token goes, a project added stays done.
             let unfetched =
-                |c: &rusqlite::Connection, action: &str, args: serde_json::Value| -> anyhow::Result<String> {
-                    let (code, poll) = crate::approvals::sync::create(c, action, &args, "m", "viber@old", None)?;
-                    let ap = crate::approvals::sync::decide(c, &code, true, Some(a))?;
-                    crate::approvals::sync::finish(c, ap.id, &Ok(serde_json::json!({"made": "x"})))?;
+                async |c: &mut crate::sql::Conn, action: &str, args: serde_json::Value| -> anyhow::Result<String> {
+                    let (code, poll) = crate::approvals::create(c, action, &args, "m", "viber@old", None).await?;
+                    let ap = crate::approvals::decide(c, &code, true, Some(a)).await?;
+                    crate::approvals::finish(c, ap.id, &Ok(serde_json::json!({"made": "x"}))).await?;
                     Ok(poll)
                 };
-            let token = unfetched(c, "token_create", serde_json::json!({"kind": "admin", "name": "helper"}))?;
-            let added = unfetched(c, "project_add", serde_json::json!({"slug": "newp", "name": "New"}))?;
-            reset_admin(c, a)?;
-            assert_eq!(crate::approvals::sync::poll(c, &token)?.unwrap()["state"], "failed");
-            assert_eq!(crate::approvals::sync::poll(c, &added)?.unwrap()["result"]["made"], "x", "done, and said so");
-            assert!(token_actor(c, &machine, "x")?.is_none() && token_actor(c, &agent, "x")?.is_none());
-            assert!(token_actor(c, &old, "x")?.is_some(), "from before approvers were kept");
-            assert_eq!(crate::approvals::sync::poll(c, &poll)?.unwrap()["state"], "denied");
-            assert!(tokens_to_cut(c, a)?.is_empty());
+            let token = unfetched(c, "token_create", serde_json::json!({"kind": "admin", "name": "helper"})).await?;
+            let added = unfetched(c, "project_add", serde_json::json!({"slug": "newp", "name": "New"})).await?;
+            reset_admin(c, a).await?;
+            assert_eq!(crate::approvals::poll(c, &token).await?.unwrap()["state"], "failed");
+            assert_eq!(crate::approvals::poll(c, &added).await?.unwrap()["result"]["made"], "x", "done, and said so");
+            assert!(token_actor(c, &machine, "x").await?.is_none() && token_actor(c, &agent, "x").await?.is_none());
+            assert!(token_actor(c, &old, "x").await?.is_some(), "from before approvers were kept");
+            assert_eq!(crate::approvals::poll(c, &poll).await?.unwrap()["state"], "denied");
+            assert!(tokens_to_cut(c, a).await?.is_empty());
             Ok(())
         })
+        .await
         .unwrap();
     }
 }

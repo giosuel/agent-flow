@@ -11,8 +11,6 @@ use crate::q;
 use crate::records::{self, Kind, NewRecord, Patch, Query, Record};
 use crate::sql::Conn;
 
-pub mod sync;
-
 /// The name GitHub's changes are recorded under, in revisions and events alike.
 pub const GITHUB: &str = "github";
 
@@ -696,7 +694,6 @@ pub async fn import(
 mod tests {
     use super::*;
     use crate::db::Db;
-    use rusqlite::Connection;
 
     #[test]
     fn only_agentflows_own_commands_get_the_token() {
@@ -755,15 +752,15 @@ mod tests {
     }
     use crate::github::fake::pr;
 
-    #[test]
-    fn a_pr_on_a_side_branch_isnt_mergeable() {
+    #[tokio::test]
+    async fn a_pr_on_a_side_branch_isnt_mergeable() {
         let db = Db::open_memory();
-        db.call_blocking(|c| {
-            let p = crate::projects::sync::create(c, "v", "V", "t")?;
-            super::sync::upsert(c, &p, "o/r", &pr(60, "some-branch", "b60"), "poller")?;
-            super::sync::upsert(c, &p, "o/r", &pr(61, "main", "b61"), "poller")?;
-            super::sync::upsert(c, &p, "o/r", &pr(62, "b61", "b62"), "poller")?;
-            let order = super::sync::merge_order(c, p.id)?;
+        db.run(async |c| {
+            let p = crate::projects::create(c, "v", "V", "t").await?;
+            super::upsert(c, &p, "o/r", &pr(60, "some-branch", "b60"), "poller").await?;
+            super::upsert(c, &p, "o/r", &pr(61, "main", "b61"), "poller").await?;
+            super::upsert(c, &p, "o/r", &pr(62, "b61", "b62"), "poller").await?;
+            let order = super::merge_order(c, p.id).await?;
             let of = |n: i64| order.iter().find(|o| o.record.number == n).unwrap();
             assert_eq!(
                 ready_in_order(of(60)).unwrap_err(),
@@ -773,81 +770,88 @@ mod tests {
             assert!(ready_in_order(of(62)).is_ok(), "stacked on an open PR: its turn comes after #61");
             Ok(())
         })
+        .await
         .unwrap();
     }
 
     /// A fork's branches aren't this repository's (T-169): a PR from someone's fork, even from
     /// their main, is the base of no other PR.
-    #[test]
-    fn a_fork_pr_is_the_base_of_no_other_pr() {
+    #[tokio::test]
+    async fn a_fork_pr_is_the_base_of_no_other_pr() {
         let db = Db::open_memory();
-        db.call_blocking(|c| {
-            let p = crate::projects::sync::create(c, "v", "V", "t")?;
+        db.run(async |c| {
+            let p = crate::projects::create(c, "v", "V", "t").await?;
             let mut from_main = pr(5, "main", "main");
             from_main.fork = true;
             let mut patch = pr(6, "main", "patch-1");
             patch.fork = true;
             // #9 is from before the fork flag: a head called main is still no base.
             for info in [from_main, patch, pr(7, "main", "b7"), pr(8, "patch-1", "b8"), pr(9, "main", "main")] {
-                super::sync::upsert(c, &p, "o/r", &info, "poller")?;
+                super::upsert(c, &p, "o/r", &info, "poller").await?;
             }
-            let order = super::sync::merge_order(c, p.id)?;
+            let order = super::merge_order(c, p.id).await?;
             let after = |n: i64| order.iter().find(|o| o.record.number == n).unwrap().after;
             assert_eq!((after(7), after(8)), (None, None), "#7 is based on main, #8 on a branch of this repository");
-            assert_eq!(records::sync::find_str(c, "v/PR-5", None)?.data["fork"], true);
+            assert_eq!(records::find_str(c, "v/PR-5", None).await?.data["fork"], true);
             Ok(())
         })
+        .await
         .unwrap();
     }
 
     /// A PR left on a merged PR's branch would merge into that branch, not main: GitHub moves it
     /// onto main only when the branch is deleted, which merging on GitHub doesn't do by itself
     /// (03-3, T-171). It isn't ready, and its agent hears to retarget it.
-    #[test]
-    fn a_pr_left_on_a_merged_branch_is_not_ready() {
+    #[tokio::test]
+    async fn a_pr_left_on_a_merged_branch_is_not_ready() {
         let db = Db::open_memory();
-        db.call_blocking(|c| {
-            let p = crate::projects::sync::create(c, "v", "V", "t")?;
-            super::sync::upsert(c, &p, "o/r", &pr(10, "main", "b10"), "poller")?;
-            super::sync::upsert(c, &p, "o/r", &pr(11, "b10", "b11"), "poller")?;
+        db.run(async |c| {
+            let p = crate::projects::create(c, "v", "V", "t").await?;
+            super::upsert(c, &p, "o/r", &pr(10, "main", "b10"), "poller").await?;
+            super::upsert(c, &p, "o/r", &pr(11, "b10", "b11"), "poller").await?;
             let mut merged = pr(10, "main", "b10");
             merged.state = "merged".into();
-            super::sync::upsert(c, &p, "o/r", &merged, "poller")?; // b10 wasn't deleted: #11 is still based on it
-            let eleven = |c: &Connection| -> anyhow::Result<Ordered> {
-                Ok(super::sync::merge_order(c, p.id)?.into_iter().find(|o| o.record.number == 11).unwrap())
+            super::upsert(c, &p, "o/r", &merged, "poller").await?; // b10 wasn't deleted: #11 is still based on it
+            let eleven = async |c: &mut crate::sql::Conn| -> anyhow::Result<Ordered> {
+                Ok(super::merge_order(c, p.id).await?.into_iter().find(|o| o.record.number == 11).unwrap())
             };
-            assert_eq!(ready_in_order(&eleven(c)?).unwrap_err(), "based on b10 (merged in #10): retarget it to main");
-            let events = records::sync::recent_events(c, Some(p.id), 10)?;
+            assert_eq!(
+                ready_in_order(&eleven(c).await?).unwrap_err(),
+                "based on b10 (merged in #10): retarget it to main"
+            );
+            let events = records::recent_events(c, Some(p.id), 10).await?;
             assert!(
                 events.iter().any(|e| e.kind == "pr.retarget" && e.summary.contains("`gh pr edit 11 --base main`")),
                 "{events:?}"
             );
             // Retargeted on GitHub: its turn.
-            super::sync::upsert(c, &p, "o/r", &pr(11, "main", "b11"), "poller")?;
-            assert!(ready_in_order(&eleven(c)?).is_ok());
+            super::upsert(c, &p, "o/r", &pr(11, "main", "b11"), "poller").await?;
+            assert!(ready_in_order(&eleven(c).await?).is_ok());
             Ok(())
         })
+        .await
         .unwrap();
     }
 
     /// A PR that conflicts or fails CI already when AgentFlow first sees it (the poller finds an
     /// agent's PR minutes after it was opened) is news for its agent, once (03-5). A draft's and an
     /// imported PR's aren't.
-    #[test]
-    fn a_pr_with_problems_from_the_start_reaches_the_agent() {
+    #[tokio::test]
+    async fn a_pr_with_problems_from_the_start_reaches_the_agent() {
         let db = Db::open_memory();
-        db.call_blocking(|c| {
-            let p = crate::projects::sync::create(c, "v", "V", "t")?;
+        db.run(async |c| {
+            let p = crate::projects::create(c, "v", "V", "t").await?;
             let troubled = |n: i64, draft: bool| {
                 let mut info = pr(n, "main", &format!("b{n}"));
                 (info.mergeable, info.ci, info.draft) = ("conflicting".into(), "failing".into(), draft);
                 info
             };
-            super::sync::upsert(c, &p, "o/r", &troubled(48, false), "poller")?;
-            super::sync::upsert(c, &p, "o/r", &troubled(48, false), "poller")?;
-            super::sync::upsert(c, &p, "o/r", &troubled(49, true), "poller")?;
-            super::sync::upsert(c, &p, "o/r", &troubled(50, false), "import")?;
-            let mut told: Vec<String> = records::sync::recent_events(c, Some(p.id), 20)?
+            super::upsert(c, &p, "o/r", &troubled(48, false), "poller").await?;
+            super::upsert(c, &p, "o/r", &troubled(48, false), "poller").await?;
+            super::upsert(c, &p, "o/r", &troubled(49, true), "poller").await?;
+            super::upsert(c, &p, "o/r", &troubled(50, false), "import").await?;
+            let mut told: Vec<String> = records::recent_events(c, Some(p.id), 20)
+                .await?
                 .into_iter()
                 .filter(|e| ["pr.ci_failed", "pr.conflicting"].contains(&e.kind.as_str()))
                 .map(|e| e.summary)
@@ -856,58 +860,61 @@ mod tests {
             assert_eq!(told, ["#48 has conflicts with main: merge main into it", "CI failing on #48"]);
             Ok(())
         })
+        .await
         .unwrap();
     }
 
     /// GitHub says "unknown" while it works out conflicts again, after every merge to main: the PR
     /// keeps what GitHub said last, so one that still conflicts isn't "ready to merge" for a round,
     /// and its agent isn't told again (03-8).
-    #[test]
-    fn a_conflict_stays_while_github_checks_again() {
+    #[tokio::test]
+    async fn a_conflict_stays_while_github_checks_again() {
         let db = Db::open_memory();
-        db.call_blocking(|c| {
-            let p = crate::projects::sync::create(c, "v", "V", "t")?;
+        db.run(async |c| {
+            let p = crate::projects::create(c, "v", "V", "t").await?;
             let at = |mergeable: &str| {
                 let mut info = pr(48, "main", "b48");
                 info.mergeable = mergeable.into();
                 info
             };
-            super::sync::upsert(c, &p, "o/r", &at("conflicting"), "poller")?;
-            let (r, res) = super::sync::upsert(c, &p, "o/r", &at("unknown"), "poller")?;
+            super::upsert(c, &p, "o/r", &at("conflicting"), "poller").await?;
+            let (r, res) = super::upsert(c, &p, "o/r", &at("unknown"), "poller").await?;
             assert!(!res.became_mergeable && merge_ready(&r).is_err(), "{:?}", r.data);
-            let (_, res) = super::sync::upsert(c, &p, "o/r", &at("conflicting"), "poller")?;
+            let (_, res) = super::upsert(c, &p, "o/r", &at("conflicting"), "poller").await?;
             assert!(!res.conflicted, "told once");
             // Resolved: GitHub says so, and it's ready.
-            let (_, res) = super::sync::upsert(c, &p, "o/r", &at("mergeable"), "poller")?;
+            let (_, res) = super::upsert(c, &p, "o/r", &at("mergeable"), "poller").await?;
             assert!(res.became_mergeable);
             Ok(())
         })
+        .await
         .unwrap();
     }
 
     /// PR numbers are per repository (T-157): after the project moved, the new repository's #12 is
     /// another PR, and the old record keeps its state and history. A repository renamed on GitHub
     /// keeps its PRs: the same branch with the same title (or commit) is the same PR.
-    #[test]
-    fn a_pr_of_another_repository_doesnt_overwrite_the_record() {
+    #[tokio::test]
+    async fn a_pr_of_another_repository_doesnt_overwrite_the_record() {
         let db = Db::open_memory();
-        db.call_blocking(|c| {
-            let p = crate::projects::sync::create(c, "v", "V", "t")?;
+        db.run(async |c| {
+            let p = crate::projects::create(c, "v", "V", "t").await?;
             let mut old = pr(12, "main", "undo");
             (old.title, old.state) = ("Undo".into(), "merged".into());
-            let (was, _) = super::sync::upsert(c, &p, "giosuel/old", &old, "poller")?;
+            let (was, _) = super::upsert(c, &p, "giosuel/old", &old, "poller").await?;
             let mut new = pr(12, "main", "redo");
             new.title = "Redo".into();
-            let err = super::sync::upsert(c, &p, "giosuel/new", &new, "poller").unwrap_err().to_string();
+            let err = super::upsert(c, &p, "giosuel/new", &new, "poller").await.unwrap_err().to_string();
             assert!(err.contains("giosuel/new#12 isn't followed"), "{err}");
-            let now = records::sync::get(c, was.id)?;
+            let now = records::get(c, was.id).await?;
             assert_eq!((now.title.as_str(), now.state.as_str(), now.str("repo")), ("Undo", "merged", "giosuel/old"));
 
-            super::sync::upsert(c, &p, "giosuel/old", &pr(13, "main", "b13"), "poller")?;
-            let (renamed, _) = super::sync::upsert(c, &p, "giosuel/new", &pr(13, "main", "b13"), "poller")?;
+            super::upsert(c, &p, "giosuel/old", &pr(13, "main", "b13"), "poller").await?;
+            let (renamed, _) = super::upsert(c, &p, "giosuel/new", &pr(13, "main", "b13"), "poller").await?;
             assert_eq!(renamed.str("repo"), "giosuel/new");
             Ok(())
         })
+        .await
         .unwrap();
     }
 
@@ -929,16 +936,16 @@ mod tests {
         }
     }
 
-    #[test]
-    fn prs_are_merged_on_github_and_conflicts_reach_the_agent() {
+    #[tokio::test]
+    async fn prs_are_merged_on_github_and_conflicts_reach_the_agent() {
         let db = Db::open_memory();
-        db.call_blocking(|c| {
-            let p = crate::projects::sync::create(c, "v", "V", "t")?;
+        db.run(async |c| {
+            let p = crate::projects::create(c, "v", "V", "t").await?;
             let patch = crate::projects::ProjectPatch { repo: Some("o/r".into()), ..Default::default() };
-            crate::projects::sync::update(c, p.id, &patch, "owner")?;
-            let p = crate::projects::sync::get_by_id(c, p.id)?;
-            let (r, _) = super::sync::upsert(c, &p, "o/r", &pr(48, "main", "b48"), "poller")?;
-            assert!(crate::actions::sync::for_record(c, r.id)?.is_empty(), "no Merge button (Q-37)");
+            crate::projects::update(c, p.id, &patch, "owner").await?;
+            let p = crate::projects::get_by_id(c, p.id).await?;
+            let (r, _) = super::upsert(c, &p, "o/r", &pr(48, "main", "b48"), "poller").await?;
+            assert!(crate::actions::for_record(c, r.id).await?.is_empty(), "no Merge button (Q-37)");
             // One from before is withdrawn when the PR syncs.
             let old = crate::actions::NewButton {
                 label: "Merge",
@@ -947,16 +954,16 @@ mod tests {
                 workdir: "",
                 requires: &[],
             };
-            crate::actions::sync::add(c, &r, &old, "agentflow")?;
+            crate::actions::add(c, &r, &old, "agentflow").await?;
             let mut conflicting = pr(48, "main", "b48");
             conflicting.mergeable = "conflicting".into();
-            let (_, done) = super::sync::upsert(c, &p, "o/r", &conflicting, "poller")?;
-            assert!(crate::actions::sync::for_record(c, r.id)?.is_empty(), "withdrawn");
+            let (_, done) = super::upsert(c, &p, "o/r", &conflicting, "poller").await?;
+            assert!(crate::actions::for_record(c, r.id).await?.is_empty(), "withdrawn");
             // GitHub calling it conflicting tells the agent once.
             assert!(done.conflicted);
-            let (_, again) = super::sync::upsert(c, &p, "o/r", &conflicting, "poller")?;
+            let (_, again) = super::upsert(c, &p, "o/r", &conflicting, "poller").await?;
             assert!(!again.conflicted, "once");
-            let events = records::sync::recent_events(c, Some(p.id), 10)?;
+            let events = records::recent_events(c, Some(p.id), 10).await?;
             assert!(
                 events
                     .iter()
@@ -966,49 +973,51 @@ mod tests {
             );
             Ok(())
         })
+        .await
         .unwrap();
     }
 
-    #[test]
-    fn sync_and_merge_order() {
+    #[tokio::test]
+    async fn sync_and_merge_order() {
         let db = Db::open_memory();
-        db.call_blocking(|c| {
-            let p = crate::projects::sync::create(c, "v", "V", "t")?;
+        db.run(async |c| {
+            let p = crate::projects::create(c, "v", "V", "t").await?;
             // A stack 48 ← 49 ← 50, and an independent 51 on main.
             for (n, base, head) in [(49, "b48", "b49"), (48, "main", "b48"), (50, "b49", "b50"), (51, "main", "b51")] {
-                let (r, res) = super::sync::upsert(c, &p, "o/r", &pr(n, base, head), "poller")?;
+                let (r, res) = super::upsert(c, &p, "o/r", &pr(n, base, head), "poller").await?;
                 assert!(res.created);
                 assert_eq!(r.ref_id, format!("v/PR-{n}"));
             }
             let order: Vec<(i64, Option<i64>)> =
-                super::sync::merge_order(c, p.id)?.iter().map(|o| (o.record.number, o.after)).collect();
+                super::merge_order(c, p.id).await?.iter().map(|o| (o.record.number, o.after)).collect();
             assert_eq!(order, [(48, None), (49, Some(48)), (50, Some(49)), (51, None)]);
 
             // Ready once it isn't a draft on GitHub (the only say in it, D-233); then CI and conflicts decide.
-            let r48 = records::sync::find_str(c, "v/PR-48", None)?;
+            let r48 = records::find_str(c, "v/PR-48", None).await?;
             assert!(merge_ready(&r48).is_ok());
             let mut draft = pr(48, "main", "b48");
             draft.draft = true;
-            let (r48, _) = super::sync::upsert(c, &p, "o/r", &draft, "poller")?;
+            let (r48, _) = super::upsert(c, &p, "o/r", &draft, "poller").await?;
             assert_eq!(merge_ready(&r48).unwrap_err(), "still a draft");
-            let (r48, _) = super::sync::upsert(c, &p, "o/r", &pr(48, "main", "b48"), "poller")?;
+            let (r48, _) = super::upsert(c, &p, "o/r", &pr(48, "main", "b48"), "poller").await?;
             assert!(merge_ready(&r48).is_ok());
             let mut failing = pr(48, "main", "b48");
             failing.ci = "failing".into();
-            let (r48, res) = super::sync::upsert(c, &p, "o/r", &failing, "poller")?;
+            let (r48, res) = super::upsert(c, &p, "o/r", &failing, "poller").await?;
             assert!(res.ci_failed);
             assert_eq!(merge_ready(&r48).unwrap_err(), "CI failing");
-            let (_, res) = super::sync::upsert(c, &p, "o/r", &pr(48, "main", "b48"), "poller")?;
+            let (_, res) = super::upsert(c, &p, "o/r", &pr(48, "main", "b48"), "poller").await?;
             assert!(res.became_mergeable && !res.ci_failed);
 
             let mut merged = pr(48, "main", "b48");
             merged.state = "merged".into();
-            let (r, res) = super::sync::upsert(c, &p, "o/r", &merged, "poller")?;
+            let (r, res) = super::upsert(c, &p, "o/r", &merged, "poller").await?;
             assert!(res.merged && r.state == "merged");
-            let order: Vec<i64> = super::sync::merge_order(c, p.id)?.iter().map(|o| o.record.number).collect();
+            let order: Vec<i64> = super::merge_order(c, p.id).await?.iter().map(|o| o.record.number).collect();
             assert_eq!(order, [49, 50, 51]);
             Ok(())
         })
+        .await
         .unwrap();
     }
 }

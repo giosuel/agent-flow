@@ -9,8 +9,6 @@ use crate::plan::{FIVE_HOURS, Past, WEEK};
 use crate::sql::Conn;
 use crate::usage::{self, Tokens};
 
-pub mod sync;
-
 /// How big 100% of a window is: dollars at API prices, new tokens, and what that rests on. The
 /// median per 1% of finished windows used at least 10%; else this window so far, from 5% on.
 pub fn estimate(past: &[(Past, Tokens)], so_far: &Tokens, pct: f64, five: bool) -> Option<(f64, f64, String)> {

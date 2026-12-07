@@ -26,8 +26,6 @@ use crate::q;
 use crate::records::{self, Kind, NewRecord, Patch, Record, RecordRef};
 use crate::sql::Conn;
 
-pub mod sync;
-
 /// The biggest bundle of commits an agent can send.
 pub const MAX_BUNDLE: usize = 20 * 1024 * 1024;
 /// The biggest diff shown for review; a bigger change is too big to review here.
@@ -1489,11 +1487,11 @@ mod tests {
 
     /// `submit` plans, imports the commits (which takes a while), then writes: a draft the owner
     /// sent, dropped or sent back in between isn't put back to "shown".
-    #[test]
-    fn a_new_version_is_refused_when_the_draft_moved_on_meanwhile() {
+    #[tokio::test]
+    async fn a_new_version_is_refused_when_the_draft_moved_on_meanwhile() {
         let db = crate::db::Db::open_memory();
-        db.call_blocking(|c| {
-            let p = crate::projects::sync::create(c, "imaginarium", "Imaginarium", "t")?;
+        db.run(async |c| {
+            let p = crate::projects::create(c, "imaginarium", "Imaginarium", "t").await?;
             let mut data = Map::new();
             data.insert("type".into(), "issue".into());
             data.insert("repo".into(), "loro-dev/loro".into());
@@ -1505,41 +1503,42 @@ mod tests {
                 data,
                 ..Default::default()
             };
-            let planned = records::sync::create(c, p.id, "imaginarium", new)?;
-            assert!(still_as_planned(&planned, &records::sync::get(c, planned.id)?, DraftType::Issue).is_ok());
-            let set = |state: &str, data: Map<String, Value>| {
+            let planned = records::create(c, p.id, "imaginarium", new).await?;
+            assert!(still_as_planned(&planned, &records::get(c, planned.id).await?, DraftType::Issue).is_ok());
+            let set = async |c: &mut crate::sql::Conn, state: &str, data: Map<String, Value>| {
                 let patch = Patch { state: Some(state.into()), data, quiet: true, ..Default::default() };
-                anyhow::Ok(records::sync::update(c, &planned, "owner", patch)?.0)
+                anyhow::Ok(records::update(c, &planned, "owner", patch).await?.0)
             };
             // The owner pressed Send; then it's sent.
             for state in ["approved", "sent", "dropped"] {
-                let now = set(state, Map::new())?;
+                let now = set(c, state, Map::new()).await?;
                 let refused = still_as_planned(&planned, &now, DraftType::Issue).unwrap_err().to_string();
                 assert!(refused.contains("the owner acted on it meanwhile"), "{refused}");
             }
             // Sent back with a note is fine for a new version, another version in between isn't.
-            let now = set("draft", Map::new())?;
+            let now = set(c, "draft", Map::new()).await?;
             assert!(still_as_planned(&planned, &now, DraftType::Issue).is_ok());
             let mut v2 = Map::new();
             v2.insert("version".into(), 2.into());
-            assert!(still_as_planned(&planned, &set("shown", v2)?, DraftType::Issue).is_err());
+            assert!(still_as_planned(&planned, &set(c, "shown", v2).await?, DraftType::Issue).is_err());
 
             // A comment for one that's sent: its reply is what may not have moved.
-            let sent = set("sent", Map::new())?;
+            let sent = set(c, "sent", Map::new()).await?;
             assert!(still_as_planned(&sent, &sent, DraftType::Comment).is_ok());
             let mut reply = Map::new();
             reply
                 .insert("reply".into(), json!({"type": "comment", "body": "Thanks", "state": "sending", "version": 1}));
-            let sending = set("sent", reply)?;
+            let sending = set(c, "sent", reply).await?;
             assert!(still_as_planned(&sent, &sending, DraftType::Comment).is_err());
             // The watcher's counters and a merge don't stand in a comment's way.
             let mut counts = Map::new();
             counts.insert("comments".into(), 3.into());
-            let merged = set("merged", counts)?;
+            let merged = set(c, "merged", counts).await?;
             assert!(still_as_planned(&sending, &merged, DraftType::Comment).is_ok());
             assert!(still_as_planned(&sending, &merged, DraftType::Commits).is_err(), "commits need an open PR");
             Ok(())
         })
+        .await
         .unwrap();
     }
 
@@ -1621,12 +1620,12 @@ mod tests {
     /// AgentFlow stopped while two drafts were being sent: both go back to the owner, whose page
     /// says to look on GitHub first, and the agent hears it (T-172). Before, they stayed "being
     /// sent" for good, with no button left.
-    #[test]
-    fn drafts_being_sent_at_a_restart_go_back_to_the_owner() {
+    #[tokio::test]
+    async fn drafts_being_sent_at_a_restart_go_back_to_the_owner() {
         let db = crate::db::Db::open_memory();
-        db.call_blocking(|c| {
-            let p = crate::projects::sync::create(c, "imaginarium", "Imaginarium", "t")?;
-            let make = |title: &str, state: &str, data: Value| {
+        db.run(async |c| {
+            let p = crate::projects::create(c, "imaginarium", "Imaginarium", "t").await?;
+            let make = async |c: &mut crate::sql::Conn, title: &str, state: &str, data: Value| {
                 let data = data.as_object().cloned().unwrap_or_default();
                 let new = NewRecord {
                     kind: Some(Kind::Contribution),
@@ -1635,52 +1634,48 @@ mod tests {
                     data,
                     ..Default::default()
                 };
-                records::sync::create(c, p.id, "imaginarium", new)
+                records::create(c, p.id, "imaginarium", new).await
             };
-            let issue = make("Slow redo", "approved", json!({"type": "issue", "repo": "loro-dev/loro", "version": 1}))?;
+            let issue = make(c, "Slow redo", "approved", json!({"type": "issue", "repo": "loro-dev/loro", "version": 1})).await?;
             let url = "https://github.com/loro-dev/loro/issues/1255";
             let reply = json!({"type": "comment", "body": "Still on 1.17.", "state": "sending", "version": 1});
-            let sent = make(
+            let sent = make(c,
                 "loro-dev/loro#1255: Undo",
                 "sent",
                 json!({"type": "issue", "repo": "loro-dev/loro", "number": 1255, "url": url, "reply": reply}),
-            )?;
-            let waiting = make("Fast undo", "shown", json!({"type": "issue", "repo": "loro-dev/loro", "version": 1}))?;
+            ).await?;
+            let waiting = make(c, "Fast undo", "shown", json!({"type": "issue", "repo": "loro-dev/loro", "version": 1})).await?;
 
-            assert_eq!(super::sync::recover_interrupted(c)?, 2);
+            assert_eq!(super::recover_interrupted(c).await?, 2);
             for (id, link) in [(issue.id, "https://github.com/loro-dev/loro/issues"), (sent.id, url)] {
-                let r = records::sync::get(c, id)?;
+                let r = records::get(c, id).await?;
                 let p = pending(&r).unwrap();
                 assert_eq!(p.state, "shown", "{}", r.short_id());
-                let warned = super::sync::checks(c, &r, &p)?
+                let warned = super::checks(c, &r, &p).await?
                     .into_iter()
                     .find(|k| k.text.starts_with("AgentFlow restarted while this was being sent"))
                     .expect("the page says to look on GitHub first");
                 assert_eq!((warned.ok, warned.link.unwrap().1.as_str()), (false, link));
             }
-            assert_eq!(records::sync::get(c, sent.id)?.state, "sent", "the issue itself was sent long ago");
-            let r = records::sync::get(c, waiting.id)?;
-            assert!(!super::sync::checks(c, &r, &pending(&r).unwrap())?.iter().any(|k| k.text.starts_with("AgentFlow restarted")));
-            let told: i64 = c.query_row(
-                "SELECT count(*) FROM events WHERE kind = 'contribution.failed' AND summary LIKE 'AgentFlow restarted while C-%'",
-                [],
-                |r| r.get(0),
-            )?;
+            assert_eq!(records::get(c, sent.id).await?.state, "sent", "the issue itself was sent long ago");
+            let r = records::get(c, waiting.id).await?;
+            assert!(!super::checks(c, &r, &pending(&r).unwrap()).await?.iter().any(|k| k.text.starts_with("AgentFlow restarted")));
+            let told: i64 = q!("SELECT count(*) FROM events WHERE kind = 'contribution.failed' AND summary LIKE 'AgentFlow restarted while C-%'").one(c).await?;
             assert_eq!(told, 2, "the agent hears it");
-            assert_eq!(super::sync::recover_interrupted(c)?, 0);
+            assert_eq!(super::recover_interrupted(c).await?, 0);
             Ok(())
-        })
+        }).await
         .unwrap();
     }
 
     /// Two presses of Send at once (a double tap, two tabs) each read the draft waiting: only the
     /// first claim takes it, and the second posts nothing (NEW-1). The claim also takes away the
     /// note an interrupted send left.
-    #[test]
-    fn of_two_presses_at_once_only_one_claims_the_draft() {
+    #[tokio::test]
+    async fn of_two_presses_at_once_only_one_claims_the_draft() {
         let db = crate::db::Db::open_memory();
-        db.call_blocking(|c| {
-            let p = crate::projects::sync::create(c, "imaginarium", "Imaginarium", "t")?;
+        db.run(async |c| {
+            let p = crate::projects::create(c, "imaginarium", "Imaginarium", "t").await?;
             let data = json!({"type": "issue", "repo": "loro-dev/loro", "version": 1, "interrupted_at": 1});
             let new = NewRecord {
                 kind: Some(Kind::Contribution),
@@ -1689,11 +1684,11 @@ mod tests {
                 data: data.as_object().cloned().unwrap_or_default(),
                 ..Default::default()
             };
-            let issue = records::sync::create(c, p.id, "imaginarium", new)?;
-            let (first, second) = (records::sync::get(c, issue.id)?, records::sync::get(c, issue.id)?);
-            super::sync::claim(c, &first)?;
-            assert_eq!(super::sync::claim(c, &second).unwrap_err().to_string(), SENDING_ALREADY);
-            let now = records::sync::get(c, issue.id)?;
+            let issue = records::create(c, p.id, "imaginarium", new).await?;
+            let (first, second) = (records::get(c, issue.id).await?, records::get(c, issue.id).await?);
+            super::claim(c, &first).await?;
+            assert_eq!(super::claim(c, &second).await.unwrap_err().to_string(), SENDING_ALREADY);
+            let now = records::get(c, issue.id).await?;
             assert_eq!(now.state, "approved");
             assert!(now.data.get("interrupted_at").is_none(), "{}", now.data);
 
@@ -1703,15 +1698,16 @@ mod tests {
             let mut data = Map::new();
             data.insert("reply".into(), reply);
             let patch = Patch { state: Some("sent".into()), data, quiet: true, ..Default::default() };
-            let sent = records::sync::update(c, &now, "owner", patch)?.0;
+            let sent = records::update(c, &now, "owner", patch).await?.0;
             let (first, second) = (sent.clone(), sent);
-            super::sync::claim(c, &first)?;
-            assert_eq!(super::sync::claim(c, &second).unwrap_err().to_string(), SENDING_ALREADY);
-            let now = records::sync::get(c, issue.id)?;
+            super::claim(c, &first).await?;
+            assert_eq!(super::claim(c, &second).await.unwrap_err().to_string(), SENDING_ALREADY);
+            let now = records::get(c, issue.id).await?;
             assert_eq!((now.state.as_str(), &now.data["reply"]["state"]), ("sent", &json!("sending")));
             assert!(now.data["reply"].get("interrupted_at").is_none(), "{}", now.data);
             Ok(())
         })
+        .await
         .unwrap();
     }
 }

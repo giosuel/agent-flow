@@ -17,8 +17,6 @@ use crate::q;
 use crate::sql::{Conn, Row};
 use crate::util::{hash_secret, new_secret, now_ms};
 
-pub mod sync;
-
 /// How long a request waits for the owner.
 pub const MINUTES: i64 = 10;
 /// At most this many requests wait at once: anyone may ask to connect, so a flood is cut off.
@@ -559,184 +557,186 @@ pub fn describe(a: &Approval) -> String {
 mod tests {
     use super::*;
     use crate::db::Db;
-    use rusqlite::Connection;
 
-    #[test]
-    fn a_connect_goes_from_request_to_token_once() {
+    #[tokio::test]
+    async fn a_connect_goes_from_request_to_token_once() {
         let db = Db::open_memory();
-        db.call_blocking(|c| {
-            let (code, poll) = super::sync::create(c, "connect", &json!({}), "viber@mothman", "", Some("10.0.8.5"))?;
+        db.run(async |c| {
+            let (code, poll) = super::create(c, "connect", &json!({}), "viber@mothman", "", Some("10.0.8.5")).await?;
             assert_eq!(code.len(), 7);
-            assert_eq!(sync::poll(c, &poll)?.unwrap()["state"], "pending");
-            assert!(sync::poll(c, "af_apv_wrong")?.is_none());
-            let a = sync::decide(c, &code.to_lowercase(), true, None)?;
+            assert_eq!(super::poll(c, &poll).await?.unwrap()["state"], "pending");
+            assert!(super::poll(c, "af_apv_wrong").await?.is_none());
+            let a = decide(c, &code.to_lowercase(), true, None).await?;
             // Approved but not done yet: flow keeps waiting instead of getting nothing.
-            assert_eq!(sync::poll(c, &poll)?.unwrap()["state"], "pending");
-            let out = super::sync::execute(c, &a, &Actor::System("test"));
-            sync::finish(c, a.id, &out)?;
-            let got = sync::poll(c, &poll)?.unwrap();
+            assert_eq!(super::poll(c, &poll).await?.unwrap()["state"], "pending");
+            let out = super::execute(c, &a, &Actor::System("test")).await;
+            finish(c, a.id, &out).await?;
+            let got = super::poll(c, &poll).await?.unwrap();
             assert_eq!(got["state"], "approved");
             let token = got["result"]["token"].as_str().unwrap().to_owned();
             assert!(token.starts_with("af_dev_"), "{token}");
-            assert!(auth::sync::token_actor(c, &token, "x")?.is_some());
+            assert!(auth::token_actor(c, &token, "x").await?.is_some());
             // Handed out once: the secret is gone from the database.
-            assert_eq!(sync::poll(c, &poll)?.unwrap()["state"], "done");
-            let left: Option<String> =
-                c.query_row("SELECT result FROM approvals WHERE id = ?1", [a.id], |r| r.get(0))?;
+            assert_eq!(super::poll(c, &poll).await?.unwrap()["state"], "done");
+            let left: Option<String> = q!("SELECT result FROM approvals WHERE id = ?1", a.id).one(c).await?;
             assert!(left.is_none());
-            assert!(sync::decide(c, &code, true, None).is_err(), "decided once");
+            assert!(decide(c, &code, true, None).await.is_err(), "decided once");
             Ok(())
         })
+        .await
         .unwrap();
     }
 
-    #[test]
-    fn requests_are_checked_denied_and_expire() {
+    #[tokio::test]
+    async fn requests_are_checked_denied_and_expire() {
         let db = Db::open_memory();
-        db.call_blocking(|c| {
+        db.run(async |c| {
             assert!(
-                super::sync::create(c, "token_create", &json!({"kind": "project", "project": "nope"}), "m", "d", None)
+                super::create(c, "token_create", &json!({"kind": "project", "project": "nope"}), "m", "d", None)
+                    .await
                     .is_err()
             );
             assert!(
-                super::sync::create(c, "token_create", &json!({"kind": "device", "name": "x"}), "m", "d", None)
+                super::create(c, "token_create", &json!({"kind": "device", "name": "x"}), "m", "d", None)
+                    .await
                     .is_err()
             );
-            assert!(super::sync::create(c, "sudo", &json!({}), "m", "d", None).is_err());
-            assert!(super::sync::create(c, "connect", &json!({}), "", "", None).is_err(), "names the machine");
+            assert!(super::create(c, "sudo", &json!({}), "m", "d", None).await.is_err());
+            assert!(super::create(c, "connect", &json!({}), "", "", None).await.is_err(), "names the machine");
             let (code, poll) =
-                super::sync::create(c, "project_add", &json!({"slug": "newp", "name": "New"}), "viber@pc", "pc", None)?;
-            sync::decide(c, &code, false, None)?;
-            assert_eq!(sync::poll(c, &poll)?.unwrap()["state"], "denied");
-            let (_, poll) = super::sync::create(c, "connect", &json!({}), "viber@pc", "", None)?;
-            c.execute("UPDATE approvals SET expires_at = ?1 WHERE state = 'pending'", [now_ms() - 1])?;
-            assert_eq!(sync::poll(c, &poll)?.unwrap()["state"], "expired");
+                super::create(c, "project_add", &json!({"slug": "newp", "name": "New"}), "viber@pc", "pc", None)
+                    .await?;
+            decide(c, &code, false, None).await?;
+            assert_eq!(super::poll(c, &poll).await?.unwrap()["state"], "denied");
+            let (_, poll) = super::create(c, "connect", &json!({}), "viber@pc", "", None).await?;
+            q!("UPDATE approvals SET expires_at = ?1 WHERE state = 'pending'", now_ms() - 1).exec(c).await?;
+            assert_eq!(super::poll(c, &poll).await?.unwrap()["state"], "expired");
             for i in 0..MAX_PENDING_PER_IP {
-                super::sync::create(c, "connect", &json!({}), &format!("m{i}"), "", Some("10.0.0.1"))?;
+                super::create(c, "connect", &json!({}), &format!("m{i}"), "", Some("10.0.0.1")).await?;
             }
             assert!(
-                super::sync::create(c, "connect", &json!({}), "m", "", Some("10.0.0.1")).is_err(),
+                super::create(c, "connect", &json!({}), "m", "", Some("10.0.0.1")).await.is_err(),
                 "one address is cut off"
             );
             for i in MAX_PENDING_PER_IP..MAX_PENDING {
-                super::sync::create(c, "connect", &json!({}), &format!("m{i}"), "", Some(&format!("10.0.1.{i}")))?;
+                super::create(c, "connect", &json!({}), &format!("m{i}"), "", Some(&format!("10.0.1.{i}"))).await?;
             }
             assert!(
-                super::sync::create(c, "connect", &json!({}), "m", "", Some("10.0.2.1")).is_err(),
+                super::create(c, "connect", &json!({}), "m", "", Some("10.0.2.1")).await.is_err(),
                 "a flood is cut off"
             );
             assert!(
-                super::sync::create(c, "project_add", &json!({"slug": "newp", "name": "New"}), "viber@pc", "pc", None)
+                super::create(c, "project_add", &json!({"slug": "newp", "name": "New"}), "viber@pc", "pc", None)
+                    .await
                     .is_ok(),
                 "the owner still gets through"
             );
             Ok(())
         })
+        .await
         .unwrap();
     }
 
-    #[test]
-    fn token_requests_say_whose_token_it_is() {
+    #[tokio::test]
+    async fn token_requests_say_whose_token_it_is() {
         let db = Db::open_memory();
-        db.call_blocking(|c| {
-            let (adm, _) = auth::sync::create_token(c, TokenKind::Admin, "AgentFlow Consultant", None)?;
-            let (code, _) = super::sync::create(c, "token_rotate", &json!({"id": adm}), "viber@pc", "viber@pc", None)?;
-            let what = describe(&sync::by_code(c, &code)?.unwrap());
+        db.run(async |c| {
+            let (adm, _) = auth::create_token(c, TokenKind::Admin, "AgentFlow Consultant", None).await?;
+            let (code, _) = super::create(c, "token_rotate", &json!({"id": adm}), "viber@pc", "viber@pc", None).await?;
+            let what = describe(&by_code(c, &code).await?.unwrap());
             assert_eq!(
                 what,
                 format!("Replace the admin token \"AgentFlow Consultant\" (id {adm}); the new one goes to viber@pc")
             );
             // T-190: named by the machine that signed in, whatever the request says it is.
             let (code, _) =
-                super::sync::create(c, "token_rotate", &json!({"id": adm}), "viber@giosuelio", "viber@mothman", None)?;
-            let what = describe(&sync::by_code(c, &code)?.unwrap());
+                super::create(c, "token_rotate", &json!({"id": adm}), "viber@giosuelio", "viber@mothman", None).await?;
+            let what = describe(&by_code(c, &code).await?.unwrap());
             assert!(what.ends_with("goes to viber@mothman (it says it's viber@giosuelio)"), "{what}");
-            let (dev, _) = auth::sync::create_token(c, TokenKind::Device, "viber@mothman", None)?;
-            let (code, _) = super::sync::create(c, "token_revoke", &json!({"id": dev}), "viber@pc", "pc", None)?;
-            assert_eq!(sync::pending(c)?[0].code, code);
-            assert_eq!(describe(&sync::pending(c)?[0]), format!("Revoke the machine viber@mothman's token (id {dev})"));
+            let (dev, _) = auth::create_token(c, TokenKind::Device, "viber@mothman", None).await?;
+            let (code, _) = super::create(c, "token_revoke", &json!({"id": dev}), "viber@pc", "pc", None).await?;
+            assert_eq!(pending(c).await?[0].code, code);
+            assert_eq!(describe(&pending(c).await?[0]), format!("Revoke the machine viber@mothman's token (id {dev})"));
             Ok(())
         })
+        .await
         .unwrap();
     }
 
-    #[test]
-    fn arguments_the_action_doesnt_know_are_refused() {
+    #[tokio::test]
+    async fn arguments_the_action_doesnt_know_are_refused() {
         let db = Db::open_memory();
-        db.call_blocking(|c| {
-            let (adm, _) = auth::sync::create_token(c, TokenKind::Admin, "x", None)?;
+        db.run(async |c| {
+            let (adm, _) = auth::create_token(c, TokenKind::Admin, "x", None).await?;
             assert!(
-                super::sync::create(
-                    c,
-                    "token_rotate",
-                    &json!({"id": adm, "note": "your laptop's token"}),
-                    "m",
-                    "d",
-                    None
-                )
-                .is_err()
+                super::create(c, "token_rotate", &json!({"id": adm, "note": "your laptop's token"}), "m", "d", None)
+                    .await
+                    .is_err()
             );
-            assert!(super::sync::create(c, "connect", &json!({"note": "the owner's phone"}), "m", "", None).is_err());
-            assert!(super::sync::create(c, "project_add", &json!(["x"]), "m", "d", None).is_err(), "not an object");
+            assert!(super::create(c, "connect", &json!({"note": "the owner's phone"}), "m", "", None).await.is_err());
+            assert!(super::create(c, "project_add", &json!(["x"]), "m", "d", None).await.is_err(), "not an object");
             // What flow sends still goes through.
             let builder = json!({"name": "testbox", "threads": 16, "memory_gb": 64, "user": "builder"});
-            super::sync::create(c, "builder_create", &builder, "m", "d", None)?;
+            super::create(c, "builder_create", &builder, "m", "d", None).await?;
             let long = json!({"slug": "x", "name": "x".repeat(MAX_ARGS_BYTES)});
-            assert!(super::sync::create(c, "project_add", &long, "m", "d", None).is_err(), "too long");
+            assert!(super::create(c, "project_add", &long, "m", "d", None).await.is_err(), "too long");
             Ok(())
         })
+        .await
         .unwrap();
     }
 
-    #[test]
-    fn old_requests_are_deleted() {
+    #[tokio::test]
+    async fn old_requests_are_deleted() {
         let db = Db::open_memory();
-        db.call_blocking(|c| {
-            let left = |c: &Connection| c.query_row("SELECT count(*) FROM approvals", [], |r| r.get::<_, i64>(0));
-            let (_, poll) = super::sync::create(c, "connect", &json!({}), "m", "", Some("1.2.3.4"))?;
-            let (code, _) = super::sync::create(c, "connect", &json!({}), "m2", "", Some("1.2.3.4"))?;
-            sync::decide(c, &code, false, None)?;
-            c.execute("UPDATE approvals SET expires_at = ?1 WHERE state = 'pending'", [now_ms() - 1])?;
+        db.run(async |c| {
+            let left = async |c: &mut crate::sql::Conn| q!("SELECT count(*) FROM approvals").one::<i64>(c).await;
+            let (_, poll) = super::create(c, "connect", &json!({}), "m", "", Some("1.2.3.4")).await?;
+            let (code, _) = super::create(c, "connect", &json!({}), "m2", "", Some("1.2.3.4")).await?;
+            decide(c, &code, false, None).await?;
+            q!("UPDATE approvals SET expires_at = ?1 WHERE state = 'pending'", now_ms() - 1).exec(c).await?;
             // Expired or decided a moment ago: still there for the terminal that asked.
-            assert_eq!(sync::poll(c, &poll)?.unwrap()["state"], "expired");
-            assert_eq!(left(c)?, 2);
+            assert_eq!(super::poll(c, &poll).await?.unwrap()["state"], "expired");
+            assert_eq!(left(c).await?, 2);
             // A day later they're gone.
-            c.execute("UPDATE approvals SET expires_at = ?1, decided_at = ?1", [now_ms() - KEEP_MS])?;
-            sync::expire(c)?;
-            assert_eq!(left(c)?, 0, "kept for ever");
+            q!("UPDATE approvals SET expires_at = ?1, decided_at = ?1", now_ms() - KEEP_MS).exec(c).await?;
+            expire(c).await?;
+            assert_eq!(left(c).await?, 0, "kept for ever");
             Ok(())
         })
+        .await
         .unwrap();
     }
 
     /// `flow project setup` in a second clone: the repository is another project's. Refused when
     /// asked; and when it was taken only after the request, approving makes nothing, where it
     /// used to leave the project and a token nobody was given.
-    #[test]
-    fn project_setup_with_a_taken_repository_makes_nothing() {
+    #[tokio::test]
+    async fn project_setup_with_a_taken_repository_makes_nothing() {
         let db = Db::open_memory();
-        db.call_blocking(|c| {
+        db.run(async |c| {
             let args = json!({"slug": "vinculum2", "name": "Vinculum 2", "folder": "/home/viber/vinculum2",
                               "repo": "giosuel/vinculum"});
             // Asked while the repository is free; another project takes it before the owner approves.
-            let (code, _) = super::sync::create(c, "project_create", &args, "viber@pc", "pc", None)?;
-            let a = crate::projects::sync::create(c, "vinculum", "Vinculum", "t")?;
+            let (code, _) = super::create(c, "project_create", &args, "viber@pc", "pc", None).await?;
+            let a = crate::projects::create(c, "vinculum", "Vinculum", "t").await?;
             let repo = crate::projects::ProjectPatch { repo: Some("giosuel/vinculum".into()), ..Default::default() };
-            crate::projects::sync::update(c, a.id, &repo, "owner")?;
-            let ap = sync::decide(c, &code, true, None)?;
-            let out = super::sync::execute(c, &ap, &Actor::System("test"));
-            assert!(format!("{:#}", out.unwrap_err()).contains("the repository of the project vinculum"));
-            assert!(crate::projects::sync::get(c, "vinculum2")?.is_none(), "the failed setup left the project behind");
-            let tokens: i64 = c.query_row("SELECT count(*) FROM tokens", [], |r| r.get(0))?;
+            crate::projects::update(c, a.id, &repo, "owner").await?;
+            let ap = decide(c, &code, true, None).await?;
+            let out = super::execute(c, &ap, &Actor::System("test"));
+            assert!(format!("{:#}", out.await.unwrap_err()).contains("the repository of the project vinculum"));
+            assert!(crate::projects::get(c, "vinculum2").await?.is_none(), "the failed setup left the project behind");
+            let tokens: i64 = q!("SELECT count(*) FROM tokens").one(c).await?;
             assert_eq!(tokens, 0, "and a token nobody has");
 
             // Asked now, it's refused right away, whatever the case of the name.
             let args = json!({"slug": "vinculum3", "name": "Vinculum 3", "folder": "/home/viber/vinculum3",
                               "repo": "Giosuel/Vinculum"});
-            let refused = super::sync::create(c, "project_create", &args, "viber@pc", "pc", None).unwrap_err();
+            let refused = super::create(c, "project_create", &args, "viber@pc", "pc", None).await.unwrap_err();
             assert!(format!("{refused:#}").contains("the repository of the project vinculum"), "{refused:#}");
             Ok(())
         })
+        .await
         .unwrap();
     }
 }

@@ -27,8 +27,6 @@ use crate::q;
 use crate::sql::Conn;
 use crate::util::now_ms;
 
-pub mod sync;
-
 /// The kinds of notification, as the owner chose them (2026-11-11): "new question, done with a
 /// build, something to review for me and urgent other calls that the agent thinks is important".
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -559,85 +557,88 @@ mod tests {
         assert_eq!(a.public_key_b64(), b.public_key_b64());
     }
 
-    #[test]
-    fn subscriptions_are_validated() {
+    #[tokio::test]
+    async fn subscriptions_are_validated() {
         let db = Db::open_memory();
         let ua = "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4";
         let sub = |endpoint: &str, p256dh: &str, auth: &str| Subscription {
             endpoint: endpoint.into(),
             keys: SubscriptionKeys { p256dh: p256dh.into(), auth: auth.into() },
         };
-        db.call_blocking(|c| {
-            let me = crate::people::sync::create(c, true, None, webauthn_rs::prelude::Uuid::new_v4())?;
+        db.run(async |c| {
+            let me = crate::people::create(c, true, None, webauthn_rs::prelude::Uuid::new_v4()).await?;
             assert!(
-                super::sync::save_subscription(
-                    c,
-                    &sub("http://web.push.apple.com/1", ua, "BTBZMqHH6r4Tts7J_aSIgg"),
-                    "d",
-                    me
-                )
-                .is_err()
-            );
-            assert!(
-                super::sync::save_subscription(c, &sub("https://127.0.0.1/1", ua, "BTBZMqHH6r4Tts7J_aSIgg"), "d", me)
+                super::save_subscription(c, &sub("http://web.push.apple.com/1", ua, "BTBZMqHH6r4Tts7J_aSIgg"), "d", me)
+                    .await
                     .is_err()
             );
             assert!(
-                super::sync::save_subscription(
+                super::save_subscription(c, &sub("https://127.0.0.1/1", ua, "BTBZMqHH6r4Tts7J_aSIgg"), "d", me)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                super::save_subscription(
                     c,
                     &sub("https://evil.push.apple.com.example/1", ua, "BTBZMqHH6r4Tts7J_aSIgg"),
                     "d",
                     me
                 )
+                .await
                 .is_err()
             );
             assert!(
-                super::sync::save_subscription(
+                super::save_subscription(
                     c,
                     &sub("https://web.push.apple.com/1", "AAAA", "BTBZMqHH6r4Tts7J_aSIgg"),
                     "d",
                     me
                 )
+                .await
                 .is_err()
             );
             assert!(
-                super::sync::save_subscription(c, &sub("https://web.push.apple.com/1", ua, "AAAA"), "d", me).is_err()
+                super::save_subscription(c, &sub("https://web.push.apple.com/1", ua, "AAAA"), "d", me).await.is_err()
             );
-            super::sync::save_subscription(
+            super::save_subscription(
                 c,
                 &sub("https://web.push.apple.com/1", ua, "BTBZMqHH6r4Tts7J_aSIgg"),
                 "iPhone",
                 me,
-            )?;
-            super::sync::save_subscription(
+            )
+            .await?;
+            super::save_subscription(
                 c,
                 &sub("https://web.push.apple.com/1", ua, "BTBZMqHH6r4Tts7J_aSIgg"),
                 "iPhone again",
                 me,
-            )?;
-            assert_eq!(super::sync::devices(c, me)?.len(), 1);
+            )
+            .await?;
+            assert_eq!(super::devices(c, me).await?.len(), 1);
             // The endpoint stays with its person: another can't take it over (the security review).
-            let other = crate::people::sync::create(c, false, Some(me), webauthn_rs::prelude::Uuid::new_v4())?;
+            let other = crate::people::create(c, false, Some(me), webauthn_rs::prelude::Uuid::new_v4()).await?;
             assert!(
-                super::sync::save_subscription(
+                super::save_subscription(
                     c,
                     &sub("https://web.push.apple.com/1", ua, "BTBZMqHH6r4Tts7J_aSIgg"),
                     "x",
                     other
                 )
+                .await
                 .is_err()
             );
-            assert_eq!(super::sync::devices(c, me)?.len(), 1);
-            assert_eq!(super::sync::devices(c, me + 1)?.len(), 0, "another person's list is their own");
-            assert!(super::sync::is_enabled(c, Some(me), Kind::Question)?);
-            super::sync::set_enabled(c, me, Kind::Question, false)?;
-            assert!(!super::sync::is_enabled(c, Some(me), Kind::Question)?);
+            assert_eq!(super::devices(c, me).await?.len(), 1);
+            assert_eq!(super::devices(c, me + 1).await?.len(), 0, "another person's list is their own");
+            assert!(super::is_enabled(c, Some(me), Kind::Question).await?);
+            super::set_enabled(c, me, Kind::Question, false).await?;
+            assert!(!super::is_enabled(c, Some(me), Kind::Question).await?);
             assert!(
-                super::sync::is_enabled(c, Some(me + 1), Kind::Question)?,
+                super::is_enabled(c, Some(me + 1), Kind::Question).await?,
                 "another person's switches are their own"
             );
             Ok(())
         })
+        .await
         .unwrap();
     }
 
@@ -696,16 +697,13 @@ mod tests {
         let auth = [7u8; 16];
         let (p256dh, auth_b64) = (B64.encode(ua_key.public_key().to_sec1_bytes()), B64.encode(auth));
         // Inserted directly: real subscriptions must be https, the stand-in is plain http.
-        db.call_blocking(|c| {
-            assert_eq!(crate::people::sync::create(c, true, None, webauthn_rs::prelude::Uuid::new_v4())?, 1);
+        db.run(async |c| {
+            assert_eq!(crate::people::create(c, true, None, webauthn_rs::prelude::Uuid::new_v4()).await?, 1);
             for id in ["phone", "gone"] {
-                c.execute(
-                    "INSERT INTO push_subscriptions (endpoint, p256dh, auth, device, created_at, person_id) VALUES (?1, ?2, ?3, 'd', 0, 1)",
-                    rusqlite::params![format!("http://{addr}/push/{id}"), p256dh, auth_b64],
-                )?;
+                q!("INSERT INTO push_subscriptions (endpoint, p256dh, auth, device, created_at, person_id) VALUES (?1, ?2, ?3, 'd', 0, 1)", format!("http://{addr}/push/{id}"), p256dh, auth_b64).exec(c).await?;
             }
             Ok(())
-        })
+        }).await
         .unwrap();
 
         let pusher = Pusher::new(db.clone(), Vapid::random(), "mailto:test@example.com");
@@ -723,10 +721,10 @@ mod tests {
             assert_eq!(json["url"], "/q/1");
         }
         // The device the push service no longer knows is forgotten.
-        assert_eq!(db.call_blocking(|c| super::sync::devices(c, 1)).unwrap().len(), 1);
+        assert_eq!(db.run(async |c| super::devices(c, 1).await).await.unwrap().len(), 1);
 
         // Switched off: nothing is sent.
-        db.call_blocking(|c| super::sync::set_enabled(c, 1, Kind::Question, false)).unwrap();
+        db.run(async |c| super::set_enabled(c, 1, Kind::Question, false).await).await.unwrap();
         assert_eq!(pusher.send(Kind::Question, &n).await.unwrap(), 0);
         assert_eq!(seen.lock().unwrap().len(), 1);
         assert_eq!(pusher.send_test(1, &n).await.unwrap(), 1);

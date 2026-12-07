@@ -14,8 +14,6 @@ use crate::records::event;
 use crate::sql::Conn;
 use crate::util::now_ms;
 
-pub mod sync;
-
 /// It's read at the start of every session: about 4,000 tokens at most.
 pub const MAX_BYTES: usize = 16 * 1024;
 
@@ -302,8 +300,8 @@ mod tests {
     use super::*;
     use crate::db::Db;
 
-    #[test]
-    fn sections_edit_and_revisions() {
+    #[tokio::test]
+    async fn sections_edit_and_revisions() {
         let doc = "Intro line.\n\n## How to work\n\n- Conventional Commits\n\n## Roadmap\n\n- M3 now\n";
         let d = edit_section(doc, "roadmap", "- M3 now\n- M4 next").unwrap();
         assert!(d.contains("## Roadmap\n\n- M3 now\n- M4 next") && d.contains("## How to work"), "{d}");
@@ -315,20 +313,21 @@ mod tests {
         assert!(edit_section(&d, "", "x").is_err());
 
         let db = Db::open_memory();
-        db.call_blocking(|c| {
-            let p = crate::projects::sync::create(c, "lumen", "Lumen", "owner")?;
-            assert_eq!(super::sync::get(c, p.id)?.rev, 0);
-            let (d1, changed) = super::sync::set(c, p.id, "## Roadmap\n\n- M3", "lumen", "section Roadmap")?;
+        db.run(async |c| {
+            let p = crate::projects::create(c, "lumen", "Lumen", "owner").await?;
+            assert_eq!(super::get(c, p.id).await?.rev, 0);
+            let (d1, changed) = super::set(c, p.id, "## Roadmap\n\n- M3", "lumen", "section Roadmap").await?;
             assert!(changed && d1.rev == 1);
-            let (_, changed) = super::sync::set(c, p.id, "## Roadmap\n\n- M3\n", "lumen", "same")?;
+            let (_, changed) = super::set(c, p.id, "## Roadmap\n\n- M3\n", "lumen", "same").await?;
             assert!(!changed);
-            let (d2, _) = super::sync::set(c, p.id, "## Roadmap\n\n- M4", "owner", "the whole document")?;
+            let (d2, _) = super::set(c, p.id, "## Roadmap\n\n- M4", "owner", "the whole document").await?;
             assert_eq!(d2.rev, 2);
-            assert_eq!(super::sync::revisions(c, p.id, 10)?.len(), 2);
-            assert_eq!(super::sync::revision_text(c, p.id, 1)?.as_deref(), Some("## Roadmap\n\n- M3\n"));
-            assert!(super::sync::set(c, p.id, &"x".repeat(MAX_BYTES + 1), "lumen", "too much").is_err());
+            assert_eq!(super::revisions(c, p.id, 10).await?.len(), 2);
+            assert_eq!(super::revision_text(c, p.id, 1).await?.as_deref(), Some("## Roadmap\n\n- M3\n"));
+            assert!(super::set(c, p.id, &"x".repeat(MAX_BYTES + 1), "lumen", "too much").await.is_err());
             Ok(())
         })
+        .await
         .unwrap();
     }
 

@@ -15,8 +15,6 @@ use anyhow::{Context, bail};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 
-pub mod sync;
-
 /// Which token.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GitHub {
@@ -169,26 +167,26 @@ mod tests {
     use super::*;
     use crate::db::Db;
 
-    #[test]
-    fn tokens_are_kept_sealed_and_come_back() {
+    #[tokio::test]
+    async fn tokens_are_kept_sealed_and_come_back() {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().to_owned();
         let db = Db::open_memory();
-        db.call_blocking(move |c| {
+        db.run(async move |c| {
             let t = "github_pat_11ABCDEFG0123456789_abcdefghijklmnop";
-            sync::store(c, &data, GitHub::External, t)?;
-            let raw: String =
-                c.query_row("SELECT value FROM settings WHERE key = 'github.token.external'", [], |r| r.get(0))?;
+            store(c, &data, GitHub::External, t).await?;
+            let raw: String = q!("SELECT value FROM settings WHERE key = 'github.token.external'").one(c).await?;
             assert!(!raw.contains("abcdefghijklmnop"), "stored sealed");
-            assert_eq!(sync::load(c, &data, GitHub::External)?.as_deref(), Some(t));
+            assert_eq!(load(c, &data, GitHub::External).await?.as_deref(), Some(t));
             assert_eq!(token(GitHub::External).as_deref(), Some(t));
-            assert!(sync::store(c, &data, GitHub::Own, "no spaces allowed here at all").is_err());
-            sync::remove(c, GitHub::External)?;
-            assert!(sync::load(c, &data, GitHub::External)?.is_none());
+            assert!(store(c, &data, GitHub::Own, "no spaces allowed here at all").await.is_err());
+            remove(c, GitHub::External).await?;
+            assert!(load(c, &data, GitHub::External).await?.is_none());
             assert!(token(GitHub::External).is_none());
             assert_eq!(hint(t), "mnop");
             Ok(())
         })
+        .await
         .unwrap();
     }
 }

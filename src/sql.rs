@@ -152,20 +152,6 @@ impl<T: Clone + Into<Arg>> From<&Option<T>> for Arg {
     }
 }
 
-/// The twins on rusqlite (M25.2) take the same arguments. Goes with rusqlite (T-332).
-impl rusqlite::ToSql for Arg {
-    fn to_sql(&self) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {
-        use rusqlite::types::{ToSqlOutput, Value, ValueRef};
-        Ok(match self {
-            Arg::Null => ToSqlOutput::Owned(Value::Null),
-            Arg::Int(v) => ToSqlOutput::Owned(Value::Integer(*v)),
-            Arg::Real(v) => ToSqlOutput::Owned(Value::Real(*v)),
-            Arg::Text(v) => ToSqlOutput::Borrowed(ValueRef::Text(v.as_bytes())),
-            Arg::Blob(v) => ToSqlOutput::Borrowed(ValueRef::Blob(v)),
-        })
-    }
-}
-
 /// A value `q!` binds by reference, as rusqlite's `params!` did: an argument is never moved into
 /// the statement.
 pub trait ToArg {

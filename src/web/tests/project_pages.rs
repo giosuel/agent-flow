@@ -1,13 +1,14 @@
 //! The pages: the overview, the Dashboard, the bar, the bell and projects.
 
 use super::*;
+use crate::q;
 
 #[tokio::test]
 async fn the_bell_keeps_notifications_and_opening_it_reads_them() {
     let s = TestServer::start().await;
     let cookie = s.owner_cookie().await;
-    s.db.call(|c| {
-        crate::notifications::sync::store(c, "question", "Vinculum asks: one icon?", "", "/p/vinculum/Q-1", None)
+    s.db.run(async |c| {
+        crate::notifications::store(c, "question", "Vinculum asks: one icon?", "", "/p/vinculum/Q-1", None).await
     })
     .await
     .unwrap();
@@ -27,9 +28,9 @@ async fn the_bell_keeps_notifications_and_opening_it_reads_them() {
     // new (04-11).
     let panel = get("/notifications/panel").await;
     let upto = panel.split(r#"data-upto=""#).nth(1).and_then(|r| r.split('"').next()).unwrap().to_owned();
-    s.db.call(move |c| {
-        crate::notifications::sync::store(c, "build", "Lituus 0.4 is ready", "", "/p/lituus", None)?;
-        c.execute("UPDATE notifications SET at = at + 1000 WHERE title = 'Lituus 0.4 is ready'", [])?;
+    s.db.run(async move |c| {
+        crate::notifications::store(c, "build", "Lituus 0.4 is ready", "", "/p/lituus", None).await?;
+        q!("UPDATE notifications SET at = at + 1000 WHERE title = 'Lituus 0.4 is ready'").exec(c).await?;
         Ok(())
     })
     .await
@@ -355,12 +356,12 @@ async fn the_dashboard_has_an_overview_of_the_plan_today_the_machine_and_builds(
     }
     // With a plan sample, the windows show with the mark of their time.
     let now = crate::util::now_ms();
-    s.db.call(move |c| {
+    s.db.run(async move |c| {
         let l = crate::plan::Limits {
             five_hour: Some(crate::plan::Window { used_percentage: 42.0, resets_at: now / 1000 + 3_600 }),
             seven_day: Some(crate::plan::Window { used_percentage: 71.0, resets_at: now / 1000 + 2 * 86_400 }),
         };
-        crate::plan::sync::store(c, &l, now, None, "m")?;
+        crate::plan::store(c, &l, now, None, "m").await?;
         Ok(())
     })
     .await
@@ -380,12 +381,12 @@ async fn the_plan_tile_says_resets_only_with_a_time() {
     let s = TestServer::start().await;
     let cookie = s.owner_cookie().await;
     let now = crate::util::now_ms();
-    s.db.call(move |c| {
+    s.db.run(async move |c| {
         let l = crate::plan::Limits {
             five_hour: Some(crate::plan::Window { used_percentage: 42.0, resets_at: now / 1000 - 3_600 }),
             seven_day: Some(crate::plan::Window { used_percentage: 71.0, resets_at: now / 1000 + 2 * 86_400 }),
         };
-        crate::plan::sync::store(c, &l, now - 2 * 3_600_000, None, "m")?;
+        crate::plan::store(c, &l, now - 2 * 3_600_000, None, "m").await?;
         Ok(())
     })
     .await
@@ -413,7 +414,7 @@ async fn the_dashboards_status_line_and_machine_card_agree() {
     let s = TestServer::start().await;
     let cookie = s.owner_cookie().await;
     let now = crate::util::now_ms();
-    s.db.call(move |c| {
+    s.db.run(async move |c| {
         let t = crate::machine::Totals {
             at: now - 10_000,
             cpu: 57.3,
@@ -422,7 +423,7 @@ async fn the_dashboards_status_line_and_machine_card_agree() {
             tmp_free_gb: 1.0,
             load1: 0.0,
         };
-        crate::machine::sync::store_totals(c, &t)
+        crate::machine::store_totals(c, &t).await
     })
     .await
     .unwrap();
@@ -439,9 +440,9 @@ async fn the_dashboard_counts_online_only_the_agents_it_counts() {
     s.token(TokenKind::Project, Some("imaginarium")).await;
     s.token(TokenKind::Project, Some("vinculum")).await;
     let now = crate::util::now_ms();
-    s.db.call(move |c| {
-        c.execute("UPDATE projects SET agent_seen_at = ?1", [now])?;
-        c.execute("UPDATE projects SET status = 'archived' WHERE slug = 'vinculum'", [])?;
+    s.db.run(async move |c| {
+        q!("UPDATE projects SET agent_seen_at = ?1", now).exec(c).await?;
+        q!("UPDATE projects SET status = 'archived' WHERE slug = 'vinculum'").exec(c).await?;
         Ok(())
     })
     .await
@@ -456,18 +457,12 @@ async fn the_dashboards_activity_outlasts_a_burst_of_other_events() {
     let s = TestServer::start().await;
     let cookie = s.owner_cookie().await;
     s.token(TokenKind::Project, Some("vinculum")).await;
-    s.db.call(|c| {
-        let p: i64 = c.query_row("SELECT id FROM projects WHERE slug = 'vinculum'", [], |r| r.get(0))?;
-        crate::records::sync::event(c, Some(p), None, "task.done", "probe task finished", "vinculum")?;
+    s.db.run(async |c| {
+        let p: i64 = q!("SELECT id FROM projects WHERE slug = 'vinculum'").one(c).await?;
+        crate::records::event(c, Some(p), None, "task.done", "probe task finished", "vinculum").await?;
         for i in 0..80 {
-            crate::records::sync::event(
-                c,
-                Some(p),
-                None,
-                "pr.created",
-                &format!("PR {i} found on GitHub"),
-                "vinculum",
-            )?;
+            crate::records::event(c, Some(p), None, "pr.created", &format!("PR {i} found on GitHub"), "vinculum")
+                .await?;
         }
         Ok(())
     })
@@ -539,7 +534,7 @@ async fn projects_are_archived_and_restored() {
     };
     let waiting = |s: &TestServer| {
         let db = s.state.db.clone();
-        async move { db.call(|c| crate::waiting::sync::count(c)).await.unwrap() }
+        async move { db.run(async |c| crate::waiting::count(c).await).await.unwrap() }
     };
     assert_eq!(waiting(&s).await, 1);
     assert!(set("archived").await.status().is_redirection());
@@ -569,7 +564,7 @@ async fn projects_are_archived_and_restored() {
 async fn the_demo_project_shows_on_every_tab() {
     let s = TestServer::start().await;
     let data = s.state.config.data_dir();
-    s.state.db.call(move |c| crate::demo::sync::create(c, &data)).await.unwrap();
+    s.state.db.run(async move |c| crate::demo::create(c, &data).await).await.unwrap();
     let cookie = s.owner_cookie().await;
     for tab in ["", "/plan", "/plan/none", "?tab=prs", "?tab=builds", "?tab=questions", "?tab=screenshots"] {
         let res = s.http.get(s.url(&format!("/p/lumen-demo{tab}"))).header(COOKIE, &cookie).send().await.unwrap();
@@ -622,7 +617,7 @@ async fn the_owner_edits_a_projects_details() {
     };
     let res = save(vec![]).await;
     assert_eq!(res.headers()[LOCATION], "/p/vinculum/settings?settings=saved");
-    let p = s.state.db.call(|c| crate::projects::sync::require(c, "vinculum")).await.unwrap();
+    let p = s.state.db.run(async |c| crate::projects::require(c, "vinculum").await).await.unwrap();
     assert_eq!((p.name.as_str(), p.repo.as_str()), ("Lituus", "giosuel/vinculum"));
     // Stack and rules live in the project document now; the form doesn't touch them.
     assert!(p.stack.is_empty() && p.pm_rules.is_empty());
@@ -649,7 +644,7 @@ async fn the_owner_edits_a_projects_details() {
         refused(vec![("description", "Typed, not saved"), ("checkout", "~/elsewhere"), ("build_server", "gone")]).await;
     assert!(html.contains("there any more. Nothing was saved."), "{html}");
     assert!(html.contains(r#"value="~/elsewhere""#), "{html}");
-    let p = s.state.db.call(|c| crate::projects::sync::require(c, "vinculum")).await.unwrap();
+    let p = s.state.db.run(async |c| crate::projects::require(c, "vinculum").await).await.unwrap();
     assert_eq!((p.description.as_str(), p.checkout.as_str()), ("Settings app", "~/vinculum"));
     let page = s.http.get(s.url("/p/vinculum/settings")).header(COOKIE, &cookie).send().await.unwrap();
     let html = page.text().await.unwrap();
@@ -668,26 +663,26 @@ async fn record_ids_in_texts_link_to_their_records_and_show_as_mentioned() {
     use crate::records::{self, Kind, NewRecord};
     let s = TestServer::start().await;
     let cookie = s.owner_cookie().await;
-    s.db.call(|c| {
-        let im = crate::projects::sync::create(c, "im", "Imaginarium", "test")?;
-        let li = crate::projects::sync::create(c, "lituus", "Lituus", "test")?;
+    s.db.run(async |c| {
+        let im = crate::projects::create(c, "im", "Imaginarium", "test").await?;
+        let li = crate::projects::create(c, "lituus", "Lituus", "test").await?;
         let new = |kind, title: &str, body: &str| NewRecord {
             kind: Some(kind),
             title: title.into(),
             body: body.into(),
             ..Default::default()
         };
-        records::sync::create(c, im.id, "im", new(Kind::Task, "Draw the tray icon", ""))?;
-        let d1 = records::sync::create(c, im.id, "im", new(Kind::Decision, "Icons with labels", ""))?;
-        records::sync::create(c, li.id, "lituus", new(Kind::Task, "Port the theme", ""))?;
+        records::create(c, im.id, "im", new(Kind::Task, "Draw the tray icon", "")).await?;
+        let d1 = records::create(c, im.id, "im", new(Kind::Decision, "Icons with labels", "")).await?;
+        records::create(c, li.id, "lituus", new(Kind::Task, "Port the theme", "")).await?;
         let text = "See T-1, D-1 and lituus/T-1; not T-9, `T-1` or [T-1](https://example.com).";
-        let note = records::sync::create(c, im.id, "im", new(Kind::Note, "Handover", text))?;
-        records::sync::link(c, &note, &d1, "relates", "im")?;
+        let note = records::create(c, im.id, "im", new(Kind::Note, "Handover", text)).await?;
+        records::link(c, &note, &d1, "relates", "im").await?;
         let mut words = new(Kind::Decision, "Labels everywhere", "Why: D-1.");
         words.data.insert("owner_words".into(), json!("Yes, like T-1 <b>"));
-        records::sync::create(c, im.id, "im", words)?;
-        records::sync::create(c, im.id, "im", new(Kind::Question, "Which icon?", "For T-1."))?;
-        crate::projectdoc::sync::set(c, im.id, "# Imaginarium\n\nStart with T-1 and lituus/T-1.\n", "im", "test")?;
+        records::create(c, im.id, "im", words).await?;
+        records::create(c, im.id, "im", new(Kind::Question, "Which icon?", "For T-1.")).await?;
+        crate::projectdoc::set(c, im.id, "# Imaginarium\n\nStart with T-1 and lituus/T-1.\n", "im", "test").await?;
         Ok(())
     })
     .await

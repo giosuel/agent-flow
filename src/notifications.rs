@@ -10,8 +10,6 @@ use crate::q;
 use crate::sql::Conn;
 use crate::util::now_ms;
 
-pub mod sync;
-
 pub const KEEP_DAYS: i64 = 30;
 
 #[derive(Debug, Clone, Serialize)]
@@ -140,28 +138,30 @@ fn cutoff() -> i64 {
 #[cfg(test)]
 mod tests {
     use crate::db::Db;
+    use crate::q;
 
-    #[test]
-    fn kept_replaced_by_tag_and_read_all_at_once() {
+    #[tokio::test]
+    async fn kept_replaced_by_tag_and_read_all_at_once() {
         let db = Db::open_memory();
-        db.call_blocking(|c| {
-            let me = crate::people::sync::create(c, true, None, webauthn_rs::prelude::Uuid::new_v4())?;
-            let mira = crate::people::sync::create(c, false, Some(me), webauthn_rs::prelude::Uuid::new_v4())?;
-            super::sync::store(c, "question", "Q-1 asked", "", "/p/x/Q-1", Some("q1"))?;
-            super::sync::store(c, "question", "Q-1 asked again", "", "/p/x/Q-1", Some("q1"))?;
-            super::sync::store(c, "build", "Build ready", "", "", None)?;
-            assert_eq!(super::sync::unread(c, me)?, 2, "the tag replaced the unread one");
-            assert_eq!(super::sync::list(c, me, 10)?[1].title, "Q-1 asked again");
-            assert_eq!(super::sync::mark_read(c, me, i64::MAX)?, 2);
-            assert_eq!(super::sync::unread(c, me)?, 0);
-            assert!(super::sync::list(c, me, 10)?.iter().all(|i| !i.unread));
-            assert_eq!(super::sync::unread(c, mira)?, 2, "each reads for themselves");
-            super::sync::store(c, "question", "Q-1 asked a third time", "", "/p/x/Q-1", Some("q1"))?;
-            assert_eq!(super::sync::unread(c, me)?, 1, "read by someone: a new one, not a replacement");
-            c.execute("UPDATE notifications SET at = 0", [])?;
-            assert_eq!(super::sync::purge(c)?, 3);
+        db.run(async |c| {
+            let me = crate::people::create(c, true, None, webauthn_rs::prelude::Uuid::new_v4()).await?;
+            let mira = crate::people::create(c, false, Some(me), webauthn_rs::prelude::Uuid::new_v4()).await?;
+            super::store(c, "question", "Q-1 asked", "", "/p/x/Q-1", Some("q1")).await?;
+            super::store(c, "question", "Q-1 asked again", "", "/p/x/Q-1", Some("q1")).await?;
+            super::store(c, "build", "Build ready", "", "", None).await?;
+            assert_eq!(super::unread(c, me).await?, 2, "the tag replaced the unread one");
+            assert_eq!(super::list(c, me, 10).await?[1].title, "Q-1 asked again");
+            assert_eq!(super::mark_read(c, me, i64::MAX).await?, 2);
+            assert_eq!(super::unread(c, me).await?, 0);
+            assert!(super::list(c, me, 10).await?.iter().all(|i| !i.unread));
+            assert_eq!(super::unread(c, mira).await?, 2, "each reads for themselves");
+            super::store(c, "question", "Q-1 asked a third time", "", "/p/x/Q-1", Some("q1")).await?;
+            assert_eq!(super::unread(c, me).await?, 1, "read by someone: a new one, not a replacement");
+            q!("UPDATE notifications SET at = 0").exec(c).await?;
+            assert_eq!(super::purge(c).await?, 3);
             Ok(())
         })
+        .await
         .unwrap();
     }
 }

@@ -16,8 +16,6 @@ use crate::q;
 use crate::sql::Conn;
 use crate::util::expand_home;
 
-pub mod sync;
-
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct NewProject {
     pub name: String,
@@ -822,8 +820,8 @@ mod tests {
         assert_eq!(lines, ["?? \"my app/main.rs\"", "?? .mcp.json"], "{status}");
     }
 
-    #[test]
-    fn a_project_starts_with_its_folder_token_and_note() {
+    #[tokio::test]
+    async fn a_project_starts_with_its_folder_token_and_note() {
         assert_eq!(slug_for("Speculum Tool!"), "speculum-tool");
         let home = tempfile::tempdir().unwrap();
         let folder = home.path().join("speculum");
@@ -831,9 +829,10 @@ mod tests {
         let db = crate::db::Db::open_memory();
         let f = folder.clone();
         let (id, secret) = db
-            .call_blocking(move |c| {
-                super::sync::create_records(c, &p, Some(&f), Some("box"), true, &crate::auth::Actor::System("test"))
+            .run(async move |c| {
+                super::create_records(c, &p, Some(&f), Some("box"), true, &crate::auth::Actor::System("test")).await
             })
+            .await
             .unwrap();
         let secret = secret.unwrap();
         let p = NewProject { name: "Speculum".into(), slug: "speculum".into(), ..Default::default() };
@@ -858,11 +857,12 @@ mod tests {
             .join(crate::usage::folder_for(&folder.display().to_string()))
             .join("memory/agentflow.md");
         assert!(std::fs::read_to_string(note).unwrap().contains("hello"));
-        db.call_blocking(move |c| {
-            assert_eq!(projects::sync::milestones(c, id)?[0].name, "M0");
-            assert!(projects::sync::get(c, "speculum")?.unwrap().checkout.ends_with("speculum"));
+        db.run(async move |c| {
+            assert_eq!(projects::milestones(c, id).await?[0].name, "M0");
+            assert!(projects::get(c, "speculum").await?.unwrap().checkout.ends_with("speculum"));
             Ok(())
         })
+        .await
         .unwrap();
         // Onboarding an existing repository leaves it alone.
         let again =

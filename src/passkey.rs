@@ -26,8 +26,6 @@ use crate::q;
 use crate::sql::Conn;
 use crate::util::{new_secret, now_ms};
 
-pub mod sync;
-
 /// Ceremonies must finish within this time.
 const CEREMONY_MS: i64 = 5 * 60_000;
 /// At most this many unfinished enrolments at once; when full, the oldest is dropped. Only a

@@ -11,8 +11,6 @@ use std::path::{Path, PathBuf};
 use crate::sql::Conn;
 use anyhow::bail;
 
-pub mod sync;
-
 /// The largest file accepted.
 pub const MAX_BYTES: usize = 25 * 1024 * 1024;
 
