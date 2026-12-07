@@ -122,7 +122,7 @@ async fn create(
         // The project and its setup code together: no project without the code its page shows.
         .write(move |c| {
             crate::projects::check_slug(&p.slug)?;
-            if crate::projects::get(c, &p.slug)?.is_some() {
+            if crate::projects::sync::get(c, &p.slug)?.is_some() {
                 anyhow::bail!("a project {} exists already; pick another name", p.slug);
             }
             let (id, _) = onboard::create_records(c, &p, None, None, false, &by)?;

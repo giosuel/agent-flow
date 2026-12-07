@@ -464,7 +464,7 @@ async fn render_page(
                     ))
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
-            let projects = crate::projects::list(c)?;
+            let projects = crate::projects::sync::list(c)?;
             Ok((passkeys, devices, toggles, tokens, rotatable, sessions, projects))
         })
         .await?;

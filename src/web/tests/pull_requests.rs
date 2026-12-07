@@ -135,7 +135,7 @@ fn a_pr_stacked_on_a_draft_waits_for_it() {
     use crate::github::fake::pr;
     let db = crate::db::Db::open_memory();
     db.call_blocking(|c| {
-        let p = crate::projects::create(c, "v", "V", "t")?;
+        let p = crate::projects::sync::create(c, "v", "V", "t")?;
         let mut draft = pr(10, "main", "b10");
         draft.draft = true;
         let mut failing = pr(20, "main", "b20");
@@ -173,7 +173,7 @@ fn a_pr_left_on_a_merged_branch_has_no_place_in_the_order() {
     use crate::github::fake::pr;
     let db = crate::db::Db::open_memory();
     db.call_blocking(|c| {
-        let p = crate::projects::create(c, "v", "V", "t")?;
+        let p = crate::projects::sync::create(c, "v", "V", "t")?;
         crate::prs::sync(c, &p, "o/r", &pr(10, "main", "b10"), "poller")?;
         crate::prs::sync(c, &p, "o/r", &pr(11, "b10", "b11"), "poller")?;
         crate::prs::sync(c, &p, "o/r", &pr(12, "main", "b12"), "poller")?;
@@ -196,12 +196,12 @@ fn a_draft_made_ready_with_its_problems_is_news() {
     use crate::github::fake::pr;
     let db = crate::db::Db::open_memory();
     db.call_blocking(|c| {
-        let p = crate::projects::create(c, "v", "V", "t")?;
+        let p = crate::projects::sync::create(c, "v", "V", "t")?;
         let mut info = pr(48, "main", "b48");
         (info.ci, info.mergeable, info.draft) = ("failing".into(), "conflicting".into(), true);
         crate::prs::sync(c, &p, "o/r", &info, "poller")?;
         let told = |c: &rusqlite::Connection| -> anyhow::Result<Vec<String>> {
-            Ok(crate::records::recent_events(c, Some(p.id), 20)?
+            Ok(crate::records::sync::recent_events(c, Some(p.id), 20)?
                 .into_iter()
                 .map(|e| e.kind)
                 .filter(|k| ["pr.ci_failed", "pr.conflicting"].contains(&k.as_str()))
@@ -364,7 +364,7 @@ async fn a_new_repository_doesnt_take_over_the_old_ones_prs() {
     s.github.set("giosuel/lituus", other);
     s.github.set("giosuel/lituus", pr(13, "main", "b13"));
     crate::poller::poll_once(&s.state).await.unwrap();
-    let get = |id: &'static str| s.state.db.call(move |c| crate::records::find_str(c, id, None));
+    let get = |id: &'static str| s.state.db.call(move |c| crate::records::sync::find_str(c, id, None));
     let (twelve, thirteen) = (get("vinculum/PR-12").await.unwrap(), get("vinculum/PR-13").await.unwrap());
     assert_eq!((twelve.title.as_str(), twelve.str("repo")), ("PR 12", "giosuel/vinculum"));
     assert_eq!(thirteen.str("repo"), "giosuel/lituus", "the round went on");
@@ -541,7 +541,7 @@ async fn drafts_for_other_repositories_go_out_only_when_the_owner_sends_them() {
     assert_eq!(s.db.call(|c| crate::waiting::count(c)).await.unwrap(), 0, "back with the agent");
     let r =
         s.db.call(|c| {
-            Ok(crate::records::try_find(c, &crate::records::RecordRef::parse("imaginarium/C-1")?, None)?.unwrap())
+            Ok(crate::records::sync::try_find(c, &crate::records::RecordRef::parse("imaginarium/C-1")?, None)?.unwrap())
         })
         .await
         .unwrap();
@@ -579,7 +579,7 @@ async fn drafts_for_other_repositories_go_out_only_when_the_owner_sends_them() {
     }
     let r =
         s.db.call(|c| {
-            Ok(crate::records::try_find(c, &crate::records::RecordRef::parse("imaginarium/C-1")?, None)?.unwrap())
+            Ok(crate::records::sync::try_find(c, &crate::records::RecordRef::parse("imaginarium/C-1")?, None)?.unwrap())
         })
         .await
         .unwrap();
@@ -736,8 +736,9 @@ async fn a_send_finishes_when_the_browser_goes_away() {
 
     // GitHub answers: the issue is open there, and the draft and the Log say so.
     gate.add_permits(1);
-    let state =
-        || async { s.db.call(|c| Ok(crate::records::find_str(c, "imaginarium/C-1", None)?.state)).await.unwrap() };
+    let state = || async {
+        s.db.call(|c| Ok(crate::records::sync::find_str(c, "imaginarium/C-1", None)?.state)).await.unwrap()
+    };
     let logged = || async { s.log_summaries().await.iter().any(|l| l.starts_with("sent C-1: https://github.com/")) };
     for _ in 0..100 {
         if state().await == "sent" && logged().await {

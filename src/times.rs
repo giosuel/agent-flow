@@ -26,7 +26,7 @@ type Span = (i64, i64);
 
 /// When the task was in doing, from its revisions.
 pub fn doing_spans(conn: &Connection, task: &Record, now: i64) -> anyhow::Result<Vec<Span>> {
-    let mut revs = records::revisions(conn, task.id)?;
+    let mut revs = records::sync::revisions(conn, task.id)?;
     revs.sort_by_key(|r| r.rev);
     let mut spans = Vec::new();
     let mut since: Option<i64> = None;
@@ -159,9 +159,9 @@ fn apply_overrides(tasks: &[&Record], out: &mut Times) {
 
 /// The times of one step (or a milestone's own tasks).
 pub fn step_times(conn: &Connection, step_id: i64, now: i64) -> anyhow::Result<(Times, i64)> {
-    let m = projects::get_milestone(conn, step_id)?;
-    let p = projects::get_by_id(conn, m.project_id)?;
-    let tasks = crate::steps::tasks_of(conn, step_id)?;
+    let m = projects::sync::get_milestone(conn, step_id)?;
+    let p = projects::sync::get_by_id(conn, m.project_id)?;
+    let tasks = crate::steps::sync::tasks_of(conn, step_id)?;
     let counted: Vec<&Record> = tasks.iter().filter(|t| t.state != "skipped").collect();
     let est: i64 = counted.iter().map(|t| estimate_min(t)).sum();
     Ok((times_of(conn, &p.slug, &counted, now)?, est))
@@ -233,7 +233,7 @@ pub enum On {
 pub fn resolve_on(conn: &Connection, project_id: i64, slug: &str, on: Option<&str>) -> anyhow::Result<On> {
     if let Some(on) = on.map(str::trim).filter(|o| !o.is_empty()) {
         if let Ok(r) = records::RecordRef::parse(on)
-            && let Some(rec) = records::try_find(conn, &r, Some(slug))?
+            && let Some(rec) = records::sync::try_find(conn, &r, Some(slug))?
         {
             if rec.project_id != project_id {
                 bail!("{} belongs to another project", rec.ref_id);
@@ -242,7 +242,7 @@ pub fn resolve_on(conn: &Connection, project_id: i64, slug: &str, on: Option<&st
         }
         let on = on.trim_start_matches('#');
         if let Ok(n) = on.parse::<i64>()
-            && let Some(rec) = records::try_find(
+            && let Some(rec) = records::sync::try_find(
                 conn,
                 &records::RecordRef { project: Some(slug.into()), kind: records::Kind::Pr, number: n },
                 None,
@@ -250,9 +250,9 @@ pub fn resolve_on(conn: &Connection, project_id: i64, slug: &str, on: Option<&st
         {
             return Ok(On::Record(rec));
         }
-        return Ok(On::Step(projects::find_milestone(conn, project_id, on)?));
+        return Ok(On::Step(projects::sync::find_milestone(conn, project_id, on)?));
     }
-    let doing = records::query(
+    let doing = records::sync::query(
         conn,
         &records::Query {
             project_id: Some(project_id),
@@ -264,7 +264,7 @@ pub fn resolve_on(conn: &Connection, project_id: i64, slug: &str, on: Option<&st
     if doing.len() == 1 {
         return Ok(On::Record(doing.into_iter().next().unwrap()));
     }
-    let active: Vec<projects::Milestone> = projects::milestones(conn, project_id)?
+    let active: Vec<projects::Milestone> = projects::sync::milestones(conn, project_id)?
         .into_iter()
         .filter(|m| m.state == "active" && m.parent_id.is_some())
         .collect();
@@ -464,8 +464,8 @@ mod tests {
     fn overlaps_count_once_and_away_stops_the_clock() {
         let db = Db::open_memory();
         db.call_blocking(|c| {
-            let p = crate::projects::create(c, "lumen", "Lumen", "owner")?;
-            let new = |t: &str| records::create(c, p.id, "lumen", NewRecord { kind: Some(Kind::Task), title: t.into(), ..Default::default() });
+            let p = crate::projects::sync::create(c, "lumen", "Lumen", "owner")?;
+            let new = |t: &str| records::sync::create(c, p.id, "lumen", NewRecord { kind: Some(Kind::Task), title: t.into(), ..Default::default() });
             let (a, b) = (new("A")?, new("B")?);
             let min = 60_000;
             // A in doing 0–60 min, B 30–90 min (minutes from t0).
@@ -487,7 +487,7 @@ mod tests {
                     [t0 + m * min],
                 )?;
             }
-            let (a, b) = (records::get(c, a.id)?, records::get(c, b.id)?);
+            let (a, b) = (records::sync::get(c, a.id)?, records::sync::get(c, b.id)?);
             let t = times_of(c, "lumen", &[&a, &b], t0 + 200 * min)?;
             // Present 0–140: all of 0–90 counts. A alone 0–30, both 30–60, B alone 60–90.
             assert_eq!(t.total_ms, 90 * min);

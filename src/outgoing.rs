@@ -463,7 +463,7 @@ pub async fn submit(
         .call(move |c| {
             let project = crate::mcp::target_project(c, &a, dd.project.as_deref(), true)?;
             let find = |r: &str| -> anyhow::Result<Record> {
-                records::try_find(c, &RecordRef::parse(r.trim())?, Some(&project.slug))?
+                records::sync::try_find(c, &RecordRef::parse(r.trim())?, Some(&project.slug))?
                     .filter(|r| r.project_id == project.id && r.kind == Kind::Contribution)
                     .ok_or_else(|| anyhow::anyhow!("{} has no contribution {}", project.slug, r.trim()))
             };
@@ -547,14 +547,14 @@ pub async fn submit(
                 }
             };
             if !dd.agreed.trim().is_empty() {
-                let ok = records::try_find(c, &RecordRef::parse(dd.agreed.trim())?, Some(&project.slug))?
+                let ok = records::sync::try_find(c, &RecordRef::parse(dd.agreed.trim())?, Some(&project.slug))?
                     .is_some_and(|r| r.kind == Kind::Decision && r.project_id == project.id);
                 if !ok {
                     bail!("{} isn't a decision of {}", dd.agreed.trim(), project.slug);
                 }
             }
             if !dd.task.trim().is_empty() {
-                records::try_find(c, &RecordRef::parse(dd.task.trim())?, Some(&project.slug))?
+                records::sync::try_find(c, &RecordRef::parse(dd.task.trim())?, Some(&project.slug))?
                     .filter(|r| r.project_id == project.id)
                     .ok_or_else(|| anyhow::anyhow!("{} has no record {}", project.slug, dd.task.trim()))?;
             }
@@ -601,7 +601,7 @@ pub async fn submit(
         // here, and a draft the owner sent, dropped or sent back since isn't written over.
         let mut plan = plan;
         if let Some(old) = &plan.record {
-            let now = records::get(c, old.id)?;
+            let now = records::sync::get(c, old.id)?;
             still_as_planned(old, &now, kind)?;
             plan.record = Some(now);
         }
@@ -637,7 +637,7 @@ pub async fn submit(
             }
             match &plan.record {
                 None => {
-                    let r = records::create(
+                    let r = records::sync::create(
                         c,
                         plan.project_id,
                         &author,
@@ -661,7 +661,7 @@ pub async fn submit(
                         quiet: true,
                         ..Default::default()
                     };
-                    let (r, _) = records::update(c, old, &author, patch)?;
+                    let (r, _) = records::sync::update(c, old, &author, patch)?;
                     let what = format!("sent version {} of the draft: {}", plan.version, r.title);
                     (r, what)
                 }
@@ -678,7 +678,7 @@ pub async fn submit(
             let mut patch_data = Map::new();
             patch_data.insert("reply".into(), Value::Object(reply));
             let (r, _) =
-                records::update(c, old, &author, Patch { data: patch_data, quiet: true, ..Default::default() })?;
+                records::sync::update(c, old, &author, Patch { data: patch_data, quiet: true, ..Default::default() })?;
             let what = if plan.version > 1 {
                 format!("sent version {} of the {} draft for {}", plan.version, kind.as_str(), r.title)
             } else {
@@ -692,7 +692,7 @@ pub async fn submit(
         };
         // A new record has its own "created" event already.
         if plan.record.is_some() {
-            records::event(c, Some(r.project_id), Some(r.id), "contribution.drafted", &what, &author)?;
+            records::sync::event(c, Some(r.project_id), Some(r.id), "contribution.drafted", &what, &author)?;
         }
         Ok(r)
     })
@@ -865,7 +865,8 @@ pub fn checks(conn: &Connection, r: &Record, p: &Pending<'_>) -> anyhow::Result<
         let found = if agreed.is_empty() {
             None
         } else {
-            records::try_find(conn, &RecordRef::parse(agreed)?, Some(&r.project))?.filter(|d| d.kind == Kind::Decision)
+            records::sync::try_find(conn, &RecordRef::parse(agreed)?, Some(&r.project))?
+                .filter(|d| d.kind == Kind::Decision)
         };
         out.push(match found {
             Some(d) => Check { ok: true, text: "You agreed to it:".into(), link: Some((d.ref_id.clone(), d.url())) },
@@ -897,7 +898,7 @@ pub fn ask_changes(
     let r = save_edits(conn, r, title, body, by)?;
     let r = set_pending_state(conn, &r, "draft", Some(note), by)?;
     let what = format!("The owner asked for changes to the draft {}: \"{note}\"", r.short_id());
-    records::event(conn, Some(r.project_id), Some(r.id), "contribution.changes", &what, by)?;
+    records::sync::event(conn, Some(r.project_id), Some(r.id), "contribution.changes", &what, by)?;
     Ok(r)
 }
 
@@ -910,8 +911,12 @@ pub fn drop_draft(conn: &Connection, r: &Record, note: &str, by: &str) -> anyhow
     let new_record = p.kind.is_new();
     let note = note.trim();
     let r = if new_record {
-        let (r, _) =
-            records::update(conn, r, by, Patch { state: Some("dropped".into()), quiet: true, ..Default::default() })?;
+        let (r, _) = records::sync::update(
+            conn,
+            r,
+            by,
+            Patch { state: Some("dropped".into()), quiet: true, ..Default::default() },
+        )?;
         r
     } else {
         set_pending_state(conn, r, "dropped", (!note.is_empty()).then_some(note), by)?
@@ -921,7 +926,7 @@ pub fn drop_draft(conn: &Connection, r: &Record, note: &str, by: &str) -> anyhow
     } else {
         format!("The owner dropped the draft {}; nothing was sent: \"{note}\"", r.short_id())
     };
-    records::event(conn, Some(r.project_id), Some(r.id), "contribution.dropped", &what, by)?;
+    records::sync::event(conn, Some(r.project_id), Some(r.id), "contribution.dropped", &what, by)?;
     Ok(r)
 }
 
@@ -933,7 +938,7 @@ fn save_edits(conn: &Connection, r: &Record, title: &str, body: &str, by: &str) 
         if title.trim().is_empty() || title.chars().count() > 256 {
             bail!("the title can't be empty (up to 256 characters)");
         }
-        let (r, _) = records::update(
+        let (r, _) = records::sync::update(
             conn,
             r,
             by,
@@ -948,7 +953,7 @@ fn save_edits(conn: &Connection, r: &Record, title: &str, body: &str, by: &str) 
         reply.insert("body".into(), body.into());
         let mut data = Map::new();
         data.insert("reply".into(), Value::Object(reply));
-        let (r, _) = records::update(conn, r, by, Patch { data, quiet: true, ..Default::default() })?;
+        let (r, _) = records::sync::update(conn, r, by, Patch { data, quiet: true, ..Default::default() })?;
         Ok(r)
     }
 }
@@ -967,7 +972,7 @@ fn set_pending_state(
             data.insert("note".into(), n.into());
         }
         let record_state = if state == "sending" { "approved" } else { state };
-        let (r, _) = records::update(
+        let (r, _) = records::sync::update(
             conn,
             r,
             by,
@@ -982,7 +987,7 @@ fn set_pending_state(
         }
         let mut data = Map::new();
         data.insert("reply".into(), Value::Object(reply));
-        let (r, _) = records::update(conn, r, by, Patch { data, quiet: true, ..Default::default() })?;
+        let (r, _) = records::sync::update(conn, r, by, Patch { data, quiet: true, ..Default::default() })?;
         Ok(r)
     }
 }
@@ -1175,7 +1180,7 @@ pub async fn send(
     let r = db
         .call(move |c| {
             let tx = c.transaction()?;
-            let r = records::get(&tx, record_id)?;
+            let r = records::sync::get(&tx, record_id)?;
             if fingerprint(&r) != fingerprint_seen {
                 bail!("the draft changed since you opened it; look at it again");
             }
@@ -1187,7 +1192,7 @@ pub async fn send(
                 bail!("the draft isn't waiting for you (it's {})", p.state);
             }
             claim(&tx, &r)?;
-            let r = save_edits(&tx, &records::get(&tx, record_id)?, &title, &body, &by1)?;
+            let r = save_edits(&tx, &records::sync::get(&tx, record_id)?, &title, &body, &by1)?;
             tx.commit()?;
             Ok(r)
         })
@@ -1198,7 +1203,7 @@ pub async fn send(
         Ok((url, fork)) => {
             let url2 = url.clone();
             db.call(move |c| {
-                let r = records::get(c, id)?;
+                let r = records::sync::get(c, id)?;
                 finish_sent(c, &r, &url2, fork.as_deref(), &by2)
             })
             .await?;
@@ -1207,9 +1212,9 @@ pub async fn send(
         Err(e) => {
             let msg = format!("{e:#}");
             db.call(move |c| {
-                let r = records::get(c, id)?;
+                let r = records::sync::get(c, id)?;
                 set_pending_state(c, &r, "shown", None, &by2)?;
-                records::event(
+                records::sync::event(
                     c,
                     Some(r.project_id),
                     Some(r.id),
@@ -1269,7 +1274,7 @@ pub fn recover_interrupted(conn: &mut Connection) -> anyhow::Result<usize> {
     };
     let mut n = 0;
     for id in ids {
-        let r = records::get(&tx, id)?;
+        let r = records::sync::get(&tx, id)?;
         let Some(p) = pending(&r).filter(|p| p.state == "sending") else { continue };
         let now = crate::util::now_ms();
         let mut data = Map::new();
@@ -1283,12 +1288,12 @@ pub fn recover_interrupted(conn: &mut Connection) -> anyhow::Result<usize> {
             data.insert("reply".into(), Value::Object(reply));
             None
         };
-        records::update(&tx, &r, "agentflow", Patch { state, data, quiet: true, ..Default::default() })?;
+        records::sync::update(&tx, &r, "agentflow", Patch { state, data, quiet: true, ..Default::default() })?;
         let what = format!(
             "AgentFlow restarted while {} was being sent. It may be on GitHub already: look there before sending it again.",
             r.short_id()
         );
-        records::event(&tx, Some(r.project_id), Some(r.id), "contribution.failed", &what, "github")?;
+        records::sync::event(&tx, Some(r.project_id), Some(r.id), "contribution.failed", &what, "github")?;
         n += 1;
     }
     tx.commit()?;
@@ -1382,7 +1387,7 @@ fn finish_sent(conn: &Connection, r: &Record, url: &str, fork: Option<&str>, by:
             data.insert("fork".into(), f.into());
         }
         let title = format!("{}#{number}: {}", r.str("repo"), r.title);
-        let (r, _) = records::update(
+        let (r, _) = records::sync::update(
             conn,
             r,
             by,
@@ -1404,14 +1409,14 @@ fn finish_sent(conn: &Connection, r: &Record, url: &str, fork: Option<&str>, by:
         let mut data = Map::new();
         data.insert("reply".into(), Value::Object(reply));
         data.insert("replies_sent".into(), Value::Array(sent));
-        let (r, _) = records::update(conn, r, by, Patch { data, quiet: true, ..Default::default() })?;
+        let (r, _) = records::sync::update(conn, r, by, Patch { data, quiet: true, ..Default::default() })?;
         let what = match kind {
             DraftType::Comment => format!("The owner posted the comment on {}: {url}", r.title),
             _ => format!("The owner pushed the new commits to {}: {}", r.title, r.str("url")),
         };
         (r, what)
     };
-    records::event(conn, Some(r.project_id), Some(r.id), "contribution.sent", &what, by)?;
+    records::sync::event(conn, Some(r.project_id), Some(r.id), "contribution.sent", &what, by)?;
     Ok(r)
 }
 
@@ -1477,7 +1482,7 @@ mod tests {
     fn a_new_version_is_refused_when_the_draft_moved_on_meanwhile() {
         let db = crate::db::Db::open_memory();
         db.call_blocking(|c| {
-            let p = crate::projects::create(c, "imaginarium", "Imaginarium", "t")?;
+            let p = crate::projects::sync::create(c, "imaginarium", "Imaginarium", "t")?;
             let mut data = Map::new();
             data.insert("type".into(), "issue".into());
             data.insert("repo".into(), "loro-dev/loro".into());
@@ -1489,11 +1494,11 @@ mod tests {
                 data,
                 ..Default::default()
             };
-            let planned = records::create(c, p.id, "imaginarium", new)?;
-            assert!(still_as_planned(&planned, &records::get(c, planned.id)?, DraftType::Issue).is_ok());
+            let planned = records::sync::create(c, p.id, "imaginarium", new)?;
+            assert!(still_as_planned(&planned, &records::sync::get(c, planned.id)?, DraftType::Issue).is_ok());
             let set = |state: &str, data: Map<String, Value>| {
                 let patch = Patch { state: Some(state.into()), data, quiet: true, ..Default::default() };
-                anyhow::Ok(records::update(c, &planned, "owner", patch)?.0)
+                anyhow::Ok(records::sync::update(c, &planned, "owner", patch)?.0)
             };
             // The owner pressed Send; then it's sent.
             for state in ["approved", "sent", "dropped"] {
@@ -1609,7 +1614,7 @@ mod tests {
     fn drafts_being_sent_at_a_restart_go_back_to_the_owner() {
         let db = crate::db::Db::open_memory();
         db.call_blocking(|c| {
-            let p = crate::projects::create(c, "imaginarium", "Imaginarium", "t")?;
+            let p = crate::projects::sync::create(c, "imaginarium", "Imaginarium", "t")?;
             let make = |title: &str, state: &str, data: Value| {
                 let data = data.as_object().cloned().unwrap_or_default();
                 let new = NewRecord {
@@ -1619,7 +1624,7 @@ mod tests {
                     data,
                     ..Default::default()
                 };
-                records::create(c, p.id, "imaginarium", new)
+                records::sync::create(c, p.id, "imaginarium", new)
             };
             let issue = make("Slow redo", "approved", json!({"type": "issue", "repo": "loro-dev/loro", "version": 1}))?;
             let url = "https://github.com/loro-dev/loro/issues/1255";
@@ -1633,7 +1638,7 @@ mod tests {
 
             assert_eq!(recover_interrupted(c)?, 2);
             for (id, link) in [(issue.id, "https://github.com/loro-dev/loro/issues"), (sent.id, url)] {
-                let r = records::get(c, id)?;
+                let r = records::sync::get(c, id)?;
                 let p = pending(&r).unwrap();
                 assert_eq!(p.state, "shown", "{}", r.short_id());
                 let warned = checks(c, &r, &p)?
@@ -1642,8 +1647,8 @@ mod tests {
                     .expect("the page says to look on GitHub first");
                 assert_eq!((warned.ok, warned.link.unwrap().1.as_str()), (false, link));
             }
-            assert_eq!(records::get(c, sent.id)?.state, "sent", "the issue itself was sent long ago");
-            let r = records::get(c, waiting.id)?;
+            assert_eq!(records::sync::get(c, sent.id)?.state, "sent", "the issue itself was sent long ago");
+            let r = records::sync::get(c, waiting.id)?;
             assert!(!checks(c, &r, &pending(&r).unwrap())?.iter().any(|k| k.text.starts_with("AgentFlow restarted")));
             let told: i64 = c.query_row(
                 "SELECT count(*) FROM events WHERE kind = 'contribution.failed' AND summary LIKE 'AgentFlow restarted while C-%'",
@@ -1664,7 +1669,7 @@ mod tests {
     fn of_two_presses_at_once_only_one_claims_the_draft() {
         let db = crate::db::Db::open_memory();
         db.call_blocking(|c| {
-            let p = crate::projects::create(c, "imaginarium", "Imaginarium", "t")?;
+            let p = crate::projects::sync::create(c, "imaginarium", "Imaginarium", "t")?;
             let data = json!({"type": "issue", "repo": "loro-dev/loro", "version": 1, "interrupted_at": 1});
             let new = NewRecord {
                 kind: Some(Kind::Contribution),
@@ -1673,11 +1678,11 @@ mod tests {
                 data: data.as_object().cloned().unwrap_or_default(),
                 ..Default::default()
             };
-            let issue = records::create(c, p.id, "imaginarium", new)?;
-            let (first, second) = (records::get(c, issue.id)?, records::get(c, issue.id)?);
+            let issue = records::sync::create(c, p.id, "imaginarium", new)?;
+            let (first, second) = (records::sync::get(c, issue.id)?, records::sync::get(c, issue.id)?);
             claim(c, &first)?;
             assert_eq!(claim(c, &second).unwrap_err().to_string(), SENDING_ALREADY);
-            let now = records::get(c, issue.id)?;
+            let now = records::sync::get(c, issue.id)?;
             assert_eq!(now.state, "approved");
             assert!(now.data.get("interrupted_at").is_none(), "{}", now.data);
 
@@ -1687,11 +1692,11 @@ mod tests {
             let mut data = Map::new();
             data.insert("reply".into(), reply);
             let patch = Patch { state: Some("sent".into()), data, quiet: true, ..Default::default() };
-            let sent = records::update(c, &now, "owner", patch)?.0;
+            let sent = records::sync::update(c, &now, "owner", patch)?.0;
             let (first, second) = (sent.clone(), sent);
             claim(c, &first)?;
             assert_eq!(claim(c, &second).unwrap_err().to_string(), SENDING_ALREADY);
-            let now = records::get(c, issue.id)?;
+            let now = records::sync::get(c, issue.id)?;
             assert_eq!((now.state.as_str(), &now.data["reply"]["state"]), ("sent", &json!("sending")));
             assert!(now.data["reply"].get("interrupted_at").is_none(), "{}", now.data);
             Ok(())

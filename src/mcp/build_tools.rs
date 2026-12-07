@@ -78,11 +78,11 @@ impl FlowMcp {
             .db
             .call(move |c| {
                 let project = target_project(c, &a, p.project.as_deref(), false)?;
-                let mut list = records::query(c, &records::Query { project_id: Some(project.id), kinds: vec![Kind::Build], limit: 30, ..Default::default() })?;
+                let mut list = records::sync::query(c, &records::Query { project_id: Some(project.id), kinds: vec![Kind::Build], limit: 30, ..Default::default() })?;
                 list.sort_by_key(|r| std::cmp::Reverse(r.number));
                 let mut out = Vec::new();
                 for r in list {
-                    let feedback: Vec<Value> = records::links_of(c, &r)?
+                    let feedback: Vec<Value> = records::sync::links_of(c, &r)?
                         .into_iter()
                         .filter(|l| l.relation == "feedback_on" && !l.outgoing)
                         .map(|l| json!({"id": l.other.ref_id, "feature": l.other.title, "verdict": l.other.state, "owner_words": l.other.str("owner_words")}))
@@ -129,8 +129,8 @@ impl FlowMcp {
                 if p.withdraw {
                     data.insert("ready_for_feedback".into(), false.into());
                 }
-                let (r, _) = records::update(&tx, &r, &a.name(), records::Patch { state, data, ..Default::default() })?;
-                let name = crate::projects::get_by_id(&tx, r.project_id)?.name;
+                let (r, _) = records::sync::update(&tx, &r, &a.name(), records::Patch { state, data, ..Default::default() })?;
+                let name = crate::projects::sync::get_by_id(&tx, r.project_id)?.name;
                 tx.commit()?;
                 Ok((Outcome::new(json!({"id": r.ref_id, "state": r.state, "ready_for_feedback": r.data.get("ready_for_feedback")}))
                     .summary(format!("build {} updated", r.short_id()))

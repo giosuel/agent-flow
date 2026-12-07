@@ -452,7 +452,7 @@ async fn page(
     let data = state
         .db
         .call(move |c| {
-            let projects = crate::projects::list(c)?;
+            let projects = crate::projects::sync::list(c)?;
             let buckets = usage::buckets(c, &bounds_q)?;
             let per_project = usage::per_project(c, bounds_q[0], bounds_q[bounds_q.len() - 1])?;
             let today_total = usage::per_project(c, today, end)?;
@@ -662,12 +662,12 @@ async fn task_rows(state: &AppState, tz: &Tz, now: i64, days: i64) -> AppResult<
     let (projects, tasks, records) = state
         .db
         .call(move |c| {
-            let projects = crate::projects::list(c)?;
+            let projects = crate::projects::sync::list(c)?;
             let tasks = usage::per_task(c, from, to)?;
             let mut records = Vec::new();
             for t in &tasks {
                 records.push(match t.task_id {
-                    Some(id) => Some(records::get(c, id)?),
+                    Some(id) => Some(records::sync::get(c, id)?),
                     None => None,
                 });
             }

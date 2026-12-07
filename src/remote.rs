@@ -2014,10 +2014,10 @@ async fn finish(state: &crate::web::AppState, job: &Job, st: &str, reason: &str,
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )?;
             if let (Some(started), "done" | "failed") = (started, s.as_str()) {
-                let p = crate::projects::get_by_id(c, project_id)?;
+                let p = crate::projects::sync::get_by_id(c, project_id)?;
                 let on = match (on_record, on_milestone) {
-                    (Some(r), _) => crate::records::get(c, r).map(crate::times::On::Record),
-                    (None, Some(m)) => crate::projects::get_milestone(c, m).map(crate::times::On::Step),
+                    (Some(r), _) => crate::records::sync::get(c, r).map(crate::times::On::Record),
+                    (None, Some(m)) => crate::projects::sync::get_milestone(c, m).map(crate::times::On::Step),
                     (None, None) => crate::times::resolve_on(c, project_id, &p.slug, None),
                 };
                 if let Ok(on) = on {
@@ -2483,7 +2483,7 @@ mod tests {
     fn a_cancel_stands_and_a_job_to_stop_keeps_its_slot() {
         let db = crate::db::Db::open_memory();
         db.call_blocking(|c| {
-            let p = crate::projects::create(c, "p", "P", "t")?;
+            let p = crate::projects::sync::create(c, "p", "P", "t")?;
             let server = BuildServer {
                 name: "hq".into(),
                 root: "agentflow".into(),

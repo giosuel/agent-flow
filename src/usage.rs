@@ -125,7 +125,7 @@ struct Checkouts(Vec<(PathBuf, String, i64)>);
 impl Checkouts {
     fn load(conn: &Connection) -> anyhow::Result<Self> {
         Ok(Self(
-            crate::projects::list(conn)?
+            crate::projects::sync::list(conn)?
                 .into_iter()
                 .filter(|p| !p.checkout.trim().is_empty())
                 .map(|p| (expand_home(p.checkout.trim()), folder_for(&p.checkout), p.id))
@@ -839,10 +839,10 @@ mod tests {
 
         let db = Db::open_memory();
         db.call_blocking(|c| {
-            let p = crate::projects::create(c, "office", "Office", "t")?;
+            let p = crate::projects::sync::create(c, "office", "Office", "t")?;
             let patch =
                 crate::projects::ProjectPatch { checkout: Some("/home/viber/office".into()), ..Default::default() };
-            crate::projects::update(c, p.id, &patch, "t")?;
+            crate::projects::sync::update(c, p.id, &patch, "t")?;
             for path in transcripts(root.path()) {
                 let (offset, first_at) = file_state(c, &path)?;
                 if let Some(read) = read_new(root.path(), &path, offset, first_at)? {
@@ -892,7 +892,7 @@ mod tests {
             // m1: (1000×4 + 10×20 + 1000×0.2 + 100×5) × 2 = 9800; m2: 4000 + 200 + 200 + 100×8 = 5200.
             assert_eq!((t.cost_micro, t.unpriced, t.calls), (9800 + 5200, 1, 3));
             // flow fills in what older rows lack, once, and only for its own project's calls.
-            let p = crate::projects::create(c, "office", "Office", "t")?;
+            let p = crate::projects::sync::create(c, "office", "Office", "t")?;
             c.execute("UPDATE usage SET project_id = ?1", [p.id])?;
             let found = splits(&root.path().join("-home-viber-office/s1.jsonl"))?;
             assert_eq!(found, vec![("m1".to_owned(), 0, true)]);
@@ -922,12 +922,12 @@ mod tests {
 
         let db = Db::open_memory();
         db.call_blocking(move |c| {
-            let p = crate::projects::create(c, "imaginarium", "Imaginarium", "t")?;
+            let p = crate::projects::sync::create(c, "imaginarium", "Imaginarium", "t")?;
             let patch =
                 crate::projects::ProjectPatch { checkout: Some("/home/viber/office".into()), ..Default::default() };
-            crate::projects::update(c, p.id, &patch, "t")?;
+            crate::projects::sync::update(c, p.id, &patch, "t")?;
             // The agent works on T-1 from 00:30, then on T-2 from 02:00.
-            let t1 = crate::records::create(
+            let t1 = crate::records::sync::create(
                 c,
                 p.id,
                 "imaginarium",
@@ -937,7 +937,7 @@ mod tests {
                     ..Default::default()
                 },
             )?;
-            let t2 = crate::records::create(
+            let t2 = crate::records::sync::create(
                 c,
                 p.id,
                 "imaginarium",

@@ -8,7 +8,11 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use webauthn_rs::prelude::Uuid;
 
+use crate::q;
+use crate::sql::Conn;
 use crate::util::now_ms;
+
+pub mod sync;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Person {
@@ -217,17 +221,14 @@ pub fn counts(conn: &Connection, id: i64) -> anyhow::Result<(i64, i64)> {
     Ok((keys, browsers))
 }
 
-/// Whose name this is or was: every username a person ever had stays theirs, renamed or removed
-/// (the second review), since authors are kept as text.
-pub fn name_owner(conn: &Connection, name: &str) -> anyhow::Result<Option<i64>> {
-    Ok(conn
-        .query_row(
-            "SELECT person_id FROM people_names WHERE name = ?1
-             UNION SELECT id FROM people WHERE username = ?1 COLLATE NOCASE LIMIT 1",
-            [name.trim()],
-            |r| r.get(0),
-        )
-        .optional()?)
+pub async fn name_owner(c: &mut Conn, name: &str) -> anyhow::Result<Option<i64>> {
+    q!(
+        "SELECT person_id FROM people_names WHERE name = ?1
+         UNION SELECT id FROM people WHERE username = ?1 COLLATE NOCASE LIMIT 1",
+        name.trim()
+    )
+    .opt_one(c)
+    .await
 }
 
 /// How authors read for the person looking (D-269, D-272): "you" for themselves, a person's
@@ -367,7 +368,7 @@ pub fn set_profile(conn: &Connection, id: i64, username: &str, email: &str, icon
     }
     // A name someone had before (they renamed themselves, or were removed) is on what they did:
     // only they take it again.
-    if name_owner(conn, &username)?.is_some_and(|p| p != id) {
+    if sync::name_owner(conn, &username)?.is_some_and(|p| p != id) {
         bail!("{username:?} was someone's name here before; pick another");
     }
     // A machine, the consultant and a builder write under their token's name, and what they

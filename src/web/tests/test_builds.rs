@@ -298,7 +298,7 @@ async fn older_builds_move_over_with_their_number_and_date() {
         s.http.get(s.url("/api/builds/imaginarium")).bearer_auth(&device).send().await.unwrap().json().await.unwrap();
     let numbers: Vec<i64> = list["builds"].as_array().unwrap().iter().map(|b| b["number"].as_i64().unwrap()).collect();
     assert_eq!(numbers, [63, 5]);
-    let old = s.state.db.call(|c| crate::records::find_str(c, "imaginarium/B-5", None)).await.unwrap();
+    let old = s.state.db.call(|c| crate::records::sync::find_str(c, "imaginarium/B-5", None)).await.unwrap();
     assert_eq!(old.created_at, 1_793_010_480_000, "2026-10-26 10:28 UTC");
     let res: Value = post("commit=a1b2c3d&branch=main".into()).await.unwrap().json().await.unwrap();
     assert_eq!(res["number"], 64, "{res}");

@@ -25,7 +25,7 @@ pub const MAX_WATCHED: usize = 50;
 
 /// Refuses a new one when the project watches MAX_WATCHED already.
 pub fn check_room(conn: &Connection, project_id: i64) -> anyhow::Result<()> {
-    let open = records::query(
+    let open = records::sync::query(
         conn,
         &Query {
             project_id: Some(project_id),
@@ -51,7 +51,7 @@ pub fn track(
     info: &ItemInfo,
     author: &str,
 ) -> anyhow::Result<Record> {
-    let existing = records::query(
+    let existing = records::sync::query(
         conn,
         &Query { project_id: Some(project_id), kinds: vec![Kind::Contribution], ..Default::default() },
     )?
@@ -75,7 +75,7 @@ pub fn track(
         data.insert("reviews".into(), info.reviews.into());
         data.insert("review_comments".into(), info.review_comments.into());
         let state = finished_state(&info.state).unwrap_or(WATCHING);
-        let (r, _) = records::update(
+        let (r, _) = records::sync::update(
             conn,
             &d,
             author,
@@ -99,7 +99,7 @@ pub fn track(
     data.insert("reviews".into(), info.reviews.into());
     data.insert("review_comments".into(), info.review_comments.into());
     let state = finished_state(&info.state).unwrap_or(WATCHING);
-    records::create(
+    records::sync::create(
         conn,
         project_id,
         author,
@@ -117,7 +117,7 @@ pub fn track(
 fn unsent_draft(conn: &Connection, project_id: i64, repo: &str, info: &ItemInfo) -> anyhow::Result<Option<Record>> {
     let kind = if info.is_pr { "pr" } else { "issue" };
     let title = info.title.trim();
-    Ok(records::query(
+    Ok(records::sync::query(
         conn,
         &Query {
             project_id: Some(project_id),
@@ -168,7 +168,7 @@ pub fn update(conn: &Connection, r: &Record, info: &ItemInfo) -> anyhow::Result<
     for (key, now, ..) in counts {
         data.insert(key.into(), now.into());
     }
-    let (r, _) = records::update(
+    let (r, _) = records::sync::update(
         conn,
         r,
         "github",
@@ -179,13 +179,13 @@ pub fn update(conn: &Connection, r: &Record, info: &ItemInfo) -> anyhow::Result<
         return Ok(None);
     }
     let what = format!("{}: {} ({})", r.title, news.join(", "), r.str("url"));
-    records::event(conn, Some(r.project_id), Some(r.id), "contribution.updated", &what, "github")?;
+    records::sync::event(conn, Some(r.project_id), Some(r.id), "contribution.updated", &what, "github")?;
     Ok(Some(what))
 }
 
 /// Contributions still worth watching: not merged or closed.
 pub fn watched(conn: &Connection) -> anyhow::Result<Vec<Record>> {
-    records::query(
+    records::sync::query(
         conn,
         &Query { kinds: vec![Kind::Contribution], states: vec![WATCHING.into()], ..Default::default() },
     )
@@ -211,7 +211,7 @@ mod tests {
     fn reviews_and_code_comments_count_too() {
         let db = Db::open_memory();
         db.call_blocking(|c| {
-            let p = crate::projects::create(c, "imaginarium", "Imaginarium", "t")?;
+            let p = crate::projects::sync::create(c, "imaginarium", "Imaginarium", "t")?;
             let pr = |reviews, review_comments| ItemInfo {
                 title: "Fix the parser".into(),
                 url: "https://github.com/ophymx/formulary/pull/4".into(),
@@ -224,14 +224,14 @@ mod tests {
             let r = track(c, p.id, "ophymx/formulary", 4, &pr(0, 0), "consultant")?;
             let news = update(c, &r, &pr(1, 3))?.unwrap();
             assert!(news.contains("1 new review") && news.contains("3 new comments on the code"), "{news}");
-            let r = records::get(c, r.id)?;
+            let r = records::sync::get(c, r.id)?;
             assert_eq!(update(c, &r, &pr(1, 3))?, None, "nothing new");
             // A record from before reviews were counted takes today's numbers without news.
             let mut data = Map::new();
             data.insert("reviews".into(), Value::Null);
-            let (old, _) = records::update(c, &r, "t", Patch { data, quiet: true, ..Default::default() })?;
+            let (old, _) = records::sync::update(c, &r, "t", Patch { data, quiet: true, ..Default::default() })?;
             assert_eq!(update(c, &old, &pr(2, 3))?, None);
-            assert_eq!(records::get(c, r.id)?.data.get("reviews").and_then(Value::as_i64), Some(2));
+            assert_eq!(records::sync::get(c, r.id)?.data.get("reviews").and_then(Value::as_i64), Some(2));
             Ok(())
         })
         .unwrap();
@@ -241,12 +241,12 @@ mod tests {
     fn a_draft_sent_another_way_becomes_the_watched_record() {
         let db = Db::open_memory();
         db.call_blocking(|c| {
-            let p = crate::projects::create(c, "imaginarium", "Imaginarium", "t")?;
+            let p = crate::projects::sync::create(c, "imaginarium", "Imaginarium", "t")?;
             let mut data = Map::new();
             data.insert("repo".into(), "bjornharrtell/plantuml-rs".into());
             data.insert("type".into(), "pr".into());
             data.insert("branch".into(), "optional-graphviz".into());
-            let draft = records::create(
+            let draft = records::sync::create(
                 c,
                 p.id,
                 "imaginarium",
@@ -285,13 +285,13 @@ mod tests {
     fn watching_reports_comments_and_closes() {
         let db = Db::open_memory();
         db.call_blocking(|c| {
-            let p = crate::projects::create(c, "imaginarium", "Imaginarium", "t")?;
+            let p = crate::projects::sync::create(c, "imaginarium", "Imaginarium", "t")?;
             let r = track(c, p.id, "loro-dev/loro", 1255, &item("open", 0), "consultant")?;
             assert_eq!(track(c, p.id, "loro-dev/loro", 1255, &item("open", 0), "consultant")?.id, r.id, "once");
             assert_eq!(update(c, &r, &item("open", 0))?, None);
             let news = update(c, &r, &item("open", 2))?.unwrap();
             assert!(news.contains("2 new comments"), "{news}");
-            let r = records::get(c, r.id)?;
+            let r = records::sync::get(c, r.id)?;
             let news = update(c, &r, &item("closed", 2))?.unwrap();
             assert!(news.contains("now closed"));
             assert!(watched(c)?.is_empty());
@@ -313,7 +313,7 @@ mod tests {
     fn the_watcher_keeps_a_reply_drafted_while_it_asked_github() {
         let db = Db::open_memory();
         db.call_blocking(|c| {
-            let p = crate::projects::create(c, "imaginarium", "Imaginarium", "t")?;
+            let p = crate::projects::sync::create(c, "imaginarium", "Imaginarium", "t")?;
             track(c, p.id, "loro-dev/loro", 1255, &item("open", 0), "consultant")?;
             // The round starts: the watcher's snapshot.
             let seen = watched(c)?.remove(0);
@@ -323,24 +323,24 @@ mod tests {
                 "reply".into(),
                 serde_json::json!({"type": "comment", "body": "Still on 1.17.", "state": "shown"}),
             );
-            records::update(
+            records::sync::update(
                 c,
-                &records::get(c, seen.id)?,
+                &records::sync::get(c, seen.id)?,
                 "imaginarium",
                 Patch { data, quiet: true, ..Default::default() },
             )?;
             // GitHub answers: one new comment.
             update(c, &seen, &item("open", 1))?;
-            let now = records::get(c, seen.id)?;
+            let now = records::sync::get(c, seen.id)?;
             assert_eq!(now.data["comments"], 1);
             assert_eq!(now.data["reply"]["body"], "Still on 1.17.", "the agent's draft is gone: {}", now.data);
 
             // An open item's state isn't written from the watcher's copy either.
-            let seen = records::get(c, seen.id)?;
+            let seen = records::sync::get(c, seen.id)?;
             let closed = Patch { state: Some("closed".into()), quiet: true, ..Default::default() };
-            records::update(c, &seen, "github", closed)?;
+            records::sync::update(c, &seen, "github", closed)?;
             update(c, &seen, &item("open", 2))?;
-            assert_eq!(records::get(c, seen.id)?.state, "closed");
+            assert_eq!(records::sync::get(c, seen.id)?.state, "closed");
             Ok(())
         })
         .unwrap();

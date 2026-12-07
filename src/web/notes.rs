@@ -114,7 +114,7 @@ async fn upload(
             // waits, and reads the number this one took (NEW-2, 07-4).
             if !q.replaces.trim().is_empty() {
                 let tx = c.transaction()?;
-                let old = records::find_str(&tx, q.replaces.trim(), Some(&project.slug))?;
+                let old = records::sync::find_str(&tx, q.replaces.trim(), Some(&project.slug))?;
                 if old.kind != Kind::Note || old.project_id != project.id {
                     anyhow::bail!("{} isn't a note of {}", old.short_id(), project.slug);
                 }
@@ -145,7 +145,7 @@ async fn upload(
                 let patch =
                     Patch { title, data, note: format!("new version of the file ({filename})"), ..Default::default() };
                 // The record first, then the file: a refused update leaves both as they were.
-                let updated = records::update(&tx, &old, &a.name(), patch).and_then(|(r, _)| {
+                let updated = records::sync::update(&tx, &old, &a.name(), patch).and_then(|(r, _)| {
                     std::fs::rename(&tmp2, &new_path)?;
                     Ok(r)
                 });
@@ -174,7 +174,7 @@ async fn upload(
             }
             // A record (T-12) or a step (P9.R): a note can belong to either.
             let (shows, step) = crate::notes::target(c, &project, q.record.trim())?;
-            let r = records::create(
+            let r = records::sync::create(
                 c,
                 project.id,
                 &a.name(),
@@ -195,11 +195,11 @@ async fn upload(
                     note: "the file couldn't be stored".into(),
                     ..Default::default()
                 };
-                records::update(c, &r, &a.name(), patch)?;
+                records::sync::update(c, &r, &a.name(), patch)?;
                 return Err(e.into());
             }
             if let Some(target) = &shows {
-                records::link(c, &r, target, "relates", &a.name())?;
+                records::sync::link(c, &r, target, "relates", &a.name())?;
             }
             // A subagent's upload: its `flow note` call may have come in already (D-229).
             if let Err(e) = crate::sessionlog::tag_subagent_notes(c) {
@@ -240,7 +240,7 @@ async fn file(
         .db
         .call(move |c| {
             let Ok(rref) = RecordRef::parse(&format!("{s}/{id}")) else { return Ok(None) };
-            Ok(records::try_find(c, &rref, None)?.filter(|r| r.kind == Kind::Note))
+            Ok(records::sync::try_find(c, &rref, None)?.filter(|r| r.kind == Kind::Note))
         })
         .await;
     let Ok(Some(r)) = found else { return StatusCode::NOT_FOUND.into_response() };
@@ -529,7 +529,7 @@ fn terms_of(q: &str) -> Vec<(String, String)> {
 }
 
 pub fn view(c: &rusqlite::Connection, slug: &str, project_id: i64, f: &Filter, now: i64) -> anyhow::Result<NotesView> {
-    let all = records::query(
+    let all = records::sync::query(
         c,
         &records::Query { project_id: Some(project_id), kinds: vec![Kind::Note], limit: 0, ..Default::default() },
     )?;

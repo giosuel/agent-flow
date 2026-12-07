@@ -646,7 +646,8 @@ async fn job_page(
         PathPart::here(format!("Job #{}", job.id)),
     ];
     let pid = job.project_id;
-    let pname = state.db.call(move |c| crate::projects::get_by_id(c, pid).map(|p| p.name)).await.unwrap_or_default();
+    let pname =
+        state.db.call(move |c| crate::projects::sync::get_by_id(c, pid).map(|p| p.name)).await.unwrap_or_default();
     // Jobs come from projects' agents (their slug is the job's actor); anyone else is a person.
     let by = if job.actor != job.project {
         ("person", job.actor.clone())

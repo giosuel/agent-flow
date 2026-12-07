@@ -1,0 +1,444 @@
+//! The steps' database functions on rusqlite, as they were before sqlx (M25.2), for code that
+//! hasn't moved yet. They go once nothing calls them.
+
+use anyhow::bail;
+use rusqlite::{Connection, params};
+use serde_json::{Map, Value};
+
+use super::*;
+use crate::projects::Milestone;
+use crate::projects::sync as projects;
+use crate::records::sync as records;
+use crate::records::sync::event;
+use crate::records::{Kind, Patch, Query, Record, RecordRef};
+use crate::util::now_ms;
+
+/// A task went to doing: its step (and the step's milestone) start if they hadn't.
+pub fn task_started(conn: &Connection, task: &Record, actor: &str) -> anyhow::Result<Vec<String>> {
+    let mut started = Vec::new();
+    let Some(mid) = task.milestone_id else { return Ok(started) };
+    let m = projects::get_milestone(conn, mid)?;
+    let mut chain = vec![m.clone()];
+    if let Some(parent) = m.parent_id {
+        chain.push(projects::get_milestone(conn, parent)?);
+    }
+    for m in chain {
+        if m.state == "planned" {
+            let now = now_ms();
+            conn.execute(
+                "UPDATE milestones SET state = 'active', started_at = coalesce(started_at, ?1), updated_at = ?1 WHERE id = ?2",
+                params![now, m.id],
+            )?;
+            let what = if m.parent_id.is_some() { "Step" } else { "Milestone" };
+            event(
+                conn,
+                Some(m.project_id),
+                Some(task.id),
+                "milestone.started",
+                &format!("{what} {} started: {} went to doing", m.name, task.short_id()),
+                actor,
+            )?;
+            started.push(m.name);
+        }
+    }
+    Ok(started)
+}
+
+/// The tasks of one step (or of a milestone itself, without its steps), in the agent's order.
+pub fn tasks_of(conn: &Connection, milestone_id: i64) -> anyhow::Result<Vec<Record>> {
+    let m = projects::get_milestone(conn, milestone_id)?;
+    let mut all =
+        records::query(conn, &Query { project_id: Some(m.project_id), kinds: vec![Kind::Task], ..Default::default() })?;
+    all.retain(|t| t.milestone_id == Some(milestone_id));
+    sort_by_position(&mut all);
+    Ok(all)
+}
+
+/// Concludes a step with the agent's summary. Its open tasks must be dealt with first (moved,
+/// parked or dropped), or moved together with `move_open_to`.
+pub fn conclude(
+    conn: &Connection,
+    step: &Milestone,
+    summary: &str,
+    move_open_to: Option<&Milestone>,
+    actor: &str,
+) -> anyhow::Result<Concluded> {
+    if step.state == "closed" {
+        bail!("{} is concluded already", step.name);
+    }
+    let summary = summary.trim();
+    if summary.is_empty() {
+        bail!("say in a few lines what the step brought (what shipped, what turned up, what's next)");
+    }
+    let open: Vec<Record> = tasks_of(conn, step.id)?.into_iter().filter(|t| OPEN.contains(&t.state.as_str())).collect();
+    let mut moved = Vec::new();
+    if !open.is_empty() {
+        let Some(to) = move_open_to else {
+            let list = open.iter().map(|t| format!("{} ({})", t.short_id(), t.state)).collect::<Vec<_>>().join(", ");
+            bail!(
+                "{} still has open tasks: {list}. Move each to another step, park it or drop it (update_task), \
+                 or pass move_open_to to move them all",
+                step.name
+            );
+        };
+        if to.id == step.id || to.project_id != step.project_id {
+            bail!("move_open_to is another step or milestone of the same project");
+        }
+        if to.state == "closed" {
+            bail!("{} is concluded; move the open tasks to a step that isn't", to.name);
+        }
+        for t in &open {
+            records::update(
+                conn,
+                t,
+                actor,
+                Patch {
+                    milestone_id: Some(Some(to.id)),
+                    note: format!("moved from {} when it concluded", step.name),
+                    ..Default::default()
+                },
+            )?;
+            moved.push(t.short_id());
+        }
+    }
+    let now = now_ms();
+    conn.execute(
+        "UPDATE milestones SET state = 'closed', closed_at = ?1, summary = ?2, started_at = coalesce(started_at, ?1), updated_at = ?1
+         WHERE id = ?3",
+        params![now, crate::activity::redact(summary), step.id],
+    )?;
+    let first = summary.lines().next().unwrap_or("");
+    let what = if step.parent_id.is_some() { "Step" } else { "Milestone" };
+    let moved_note = if moved.is_empty() { String::new() } else { format!(" ({} moved on)", moved.join(", ")) };
+    event(
+        conn,
+        Some(step.project_id),
+        None,
+        "milestone.concluded",
+        &format!("{what} {} concluded: {first}{moved_note}", step.name),
+        actor,
+    )?;
+    Ok(Concluded { step: projects::get_milestone(conn, step.id)?, moved })
+}
+
+/// Archives a task, decision or question (the owner, 2026-11-12: agents "add/edit/delete(archive)"
+/// freely): hidden from the lists, kept with its history, restorable. `with` is the milestone it
+/// was archived along with, so restoring that milestone brings it back. An open question stops
+/// blocking its tasks.
+pub fn archive_record(
+    conn: &Connection,
+    r: &Record,
+    reason: &str,
+    with: Option<i64>,
+    actor: &str,
+) -> anyhow::Result<Record> {
+    if !matches!(r.kind, Kind::Task | Kind::Decision | Kind::Question) {
+        bail!("{} is a {}; tasks, decisions and questions are archived", r.ref_id, r.kind);
+    }
+    let reason = reason.trim();
+    if reason.is_empty() {
+        bail!("say why it's archived");
+    }
+    if r.state == "archived" {
+        return Ok(r.clone());
+    }
+    let mut data = Map::new();
+    data.insert("archived_from".into(), r.state.clone().into());
+    data.insert("archive_reason".into(), reason.into());
+    if let Some(m) = with {
+        data.insert("archived_with".into(), m.into());
+    }
+    let (rec, _) = records::update(
+        conn,
+        r,
+        actor,
+        Patch { state: Some("archived".into()), data, note: format!("archived: {reason}"), ..Default::default() },
+    )?;
+    if r.kind == Kind::Question && r.state == "open" {
+        unblock_after(conn, &rec, &format!("{} archived", r.short_id()), actor)?;
+    }
+    Ok(rec)
+}
+
+/// Brings an archived task, decision or question back to the state it had.
+pub fn restore_record(conn: &Connection, r: &Record, actor: &str) -> anyhow::Result<Record> {
+    if r.state != "archived" {
+        bail!("{} isn't archived", r.ref_id);
+    }
+    let back = match r.str("archived_from") {
+        "" => r.kind.states()[0].to_owned(),
+        s => s.to_owned(),
+    };
+    let mut data = Map::new();
+    for k in ["archived_from", "archive_reason", "archived_with"] {
+        data.insert(k.into(), Value::Null);
+    }
+    let (rec, _) = records::update(
+        conn,
+        r,
+        actor,
+        Patch { state: Some(back), data, note: "restored".into(), ..Default::default() },
+    )?;
+    Ok(rec)
+}
+
+/// Archives a step, or a milestone with its steps. A step's tasks move to `move_to` (with its
+/// notes, PRs and timings), or are archived with it; what isn't a task goes to `move_to` or up to
+/// its milestone. A milestone's steps, tasks and the decisions and questions scoped to it are
+/// archived with it; project-wide decisions stay.
+pub fn archive_milestone(
+    conn: &Connection,
+    m: &Milestone,
+    move_to: Option<&Milestone>,
+    reason: &str,
+    actor: &str,
+) -> anyhow::Result<Archived> {
+    let reason = reason.trim();
+    if reason.is_empty() {
+        bail!("say why it's archived, in reason");
+    }
+    if m.archived_at.is_some() {
+        bail!("{} is archived already", m.name);
+    }
+    if let Some(to) = move_to {
+        if m.parent_id.is_none() {
+            bail!(
+                "{} is a milestone: its steps and tasks are archived with it (move_to is for a step's tasks)",
+                m.name
+            );
+        }
+        if to.id == m.id || to.project_id != m.project_id || to.archived_at.is_some() {
+            bail!("move_to is another live step or milestone of the same project");
+        }
+    }
+    let now = now_ms();
+    let mut out = Archived::default();
+    let steps: Vec<Milestone> =
+        projects::milestones(conn, m.project_id)?.into_iter().filter(|s| s.parent_id == Some(m.id)).collect();
+    conn.execute(
+        "UPDATE milestones SET archived_at = ?1, archived_reason = ?2, archived_with = NULL, updated_at = ?1 WHERE id = ?3",
+        params![now, reason, m.id],
+    )?;
+    for s in &steps {
+        conn.execute(
+            "UPDATE milestones SET archived_at = ?1, archived_reason = ?2, archived_with = ?3, updated_at = ?1 WHERE id = ?4",
+            params![now, reason, m.id, s.id],
+        )?;
+        out.steps.push(s.name.clone());
+    }
+    let ids: Vec<i64> = std::iter::once(m.id).chain(steps.iter().map(|s| s.id)).collect();
+    let recs: Vec<Record> = {
+        let mut stmt = conn.prepare(
+            "SELECT id FROM records WHERE milestone_id IN (SELECT value FROM json_each(?1)) AND state != 'archived' ORDER BY id",
+        )?;
+        let ids: Vec<i64> = stmt.query_map([serde_json::to_string(&ids)?], |r| r.get(0))?.collect::<Result<_, _>>()?;
+        ids.into_iter().map(|id| records::get(conn, id)).collect::<anyhow::Result<_>>()?
+    };
+    let home = move_to.map(|t| t.id).or(m.parent_id);
+    for r in recs {
+        let archive = match r.kind {
+            Kind::Task => move_to.is_none(),
+            // Scoped to the milestone: they go with it.
+            Kind::Decision | Kind::Question => m.parent_id.is_none(),
+            _ => false,
+        };
+        if archive {
+            archive_record(conn, &r, &format!("with {}: {reason}", m.name), Some(m.id), actor)?;
+            out.archived.push(r.short_id());
+        } else if m.parent_id.is_some() {
+            // A step's other records (and its tasks, with move_to) go to move_to or its milestone.
+            records::update(
+                conn,
+                &r,
+                actor,
+                Patch {
+                    milestone_id: Some(home),
+                    note: format!("moved from {}, archived", m.name),
+                    quiet: r.kind != Kind::Task,
+                    ..Default::default()
+                },
+            )?;
+            out.moved.push(r.short_id());
+        }
+    }
+    if m.parent_id.is_some() {
+        conn.execute("UPDATE timings SET milestone_id = ?1 WHERE milestone_id = ?2", params![home, m.id])?;
+    }
+    let what = if m.parent_id.is_some() { "Step" } else { "Milestone" };
+    let mut line = format!("{what} {} archived ({}): {reason}", m.name, m.title);
+    if !out.steps.is_empty() {
+        line.push_str(&format!("; with its steps {}", out.steps.join(", ")));
+    }
+    if !out.moved.is_empty() {
+        line.push_str(&format!(
+            "; moved to {}: {}",
+            move_to.map(|t| t.name.as_str()).unwrap_or("its milestone"),
+            out.moved.join(", ")
+        ));
+    }
+    if !out.archived.is_empty() {
+        line.push_str(&format!("; archived with it: {}", out.archived.join(", ")));
+    }
+    event(conn, Some(m.project_id), None, "milestone.archived", &line, actor)?;
+    Ok(out)
+}
+
+/// Restores an archived milestone or step, with what was archived along with it (its steps,
+/// tasks, decisions and questions). What was moved elsewhere stays there.
+pub fn restore_milestone(conn: &Connection, m: &Milestone, actor: &str) -> anyhow::Result<Vec<String>> {
+    if m.archived_at.is_none() {
+        bail!("{} isn't archived", m.name);
+    }
+    if let Some(p) = m.parent_id {
+        let parent = projects::get_milestone(conn, p)?;
+        if parent.archived_at.is_some() {
+            bail!("{} is archived with its milestone {}; restore {}", m.name, parent.name, parent.name);
+        }
+    }
+    let now = now_ms();
+    conn.execute(
+        "UPDATE milestones SET archived_at = NULL, archived_reason = '', archived_with = NULL, updated_at = ?1
+         WHERE id = ?2 OR archived_with = ?2",
+        params![now, m.id],
+    )?;
+    let ids: Vec<i64> = {
+        let mut stmt = conn.prepare(
+            "SELECT id FROM records WHERE state = 'archived' AND json_extract(data, '$.archived_with') = ?1 ORDER BY id",
+        )?;
+        stmt.query_map([m.id], |r| r.get(0))?.collect::<Result<_, _>>()?
+    };
+    let mut back = Vec::new();
+    for id in ids {
+        let r = records::get(conn, id)?;
+        restore_record(conn, &r, actor)?;
+        back.push(r.short_id());
+    }
+    let what = if m.parent_id.is_some() { "Step" } else { "Milestone" };
+    let tail = if back.is_empty() { String::new() } else { format!(", with {}", back.join(", ")) };
+    event(conn, Some(m.project_id), None, "milestone.restored", &format!("{what} {} restored{tail}", m.name), actor)?;
+    Ok(back)
+}
+
+/// Sets a task blocked. `by` is a question of the project ("Q-12": the task links to it and comes
+/// back when it's answered) or a short note for anything internal ("the UX agent's review").
+pub fn block(conn: &Connection, task: &Record, by: &str, actor: &str) -> anyhow::Result<Record> {
+    let by = by.trim();
+    if by.is_empty() {
+        bail!("say what blocks it: a question (Q-12) for anything that needs the owner, or a short note");
+    }
+    let mut data = Map::new();
+    // Where it waits on the board, and where it goes back to (D-307): a task blocked in review
+    // stays in In review; any other in To do. A task blocked again keeps where it was first.
+    if task.state != "blocked" {
+        let from = if task.state == "review" { "review" } else { "todo" };
+        data.insert("blocked_from".into(), from.into());
+    }
+    let question = match RecordRef::parse(by) {
+        Ok(r) => records::try_find(conn, &r, Some(&task.project))?.filter(|q| q.kind == Kind::Question),
+        Err(_) => None,
+    };
+    let note = match &question {
+        Some(q) => {
+            if q.project_id != task.project_id {
+                bail!("{} belongs to another project", q.ref_id);
+            }
+            if q.state != "open" {
+                bail!("{} is {} already; nothing to wait for", q.ref_id, q.state);
+            }
+            records::link(conn, q, task, "blocks", actor)?;
+            data.insert("blocked_note".into(), Value::Null);
+            format!("blocked by {}", q.ref_id)
+        }
+        None => {
+            if by.chars().count() > 200 {
+                bail!("keep the note on what blocks it short (200 characters)");
+            }
+            data.insert("blocked_note".into(), by.into());
+            format!("blocked: {by}")
+        }
+    };
+    let (t, _) =
+        records::update(conn, task, actor, Patch { state: Some("blocked".into()), data, note, ..Default::default() })?;
+    Ok(t)
+}
+
+/// The questions that block a task (open ones only).
+pub fn blocking_questions(conn: &Connection, task_id: i64) -> anyhow::Result<Vec<(String, String, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT r.id FROM links l JOIN records r ON r.id = l.from_id
+         WHERE l.to_id = ?1 AND l.relation = 'blocks' AND r.kind = 'question' AND r.state = 'open'",
+    )?;
+    let ids: Vec<i64> = stmt.query_map([task_id], |r| r.get(0))?.collect::<Result<_, _>>()?;
+    ids.into_iter()
+        .map(|id| {
+            let q = records::get(conn, id)?;
+            Ok((q.short_id(), q.title.clone(), q.url()))
+        })
+        .collect()
+}
+
+/// After the owner answered a question: the tasks it blocked go back to todo (unless something
+/// else still blocks them), and the agent hears which.
+pub fn unblock_after_answer(conn: &Connection, q: &Record, actor: &str) -> anyhow::Result<Vec<String>> {
+    unblock_after(conn, q, &format!("{} answered", q.short_id()), actor)
+}
+
+/// The same after the agent withdrew a question: there's nothing left to wait for.
+pub fn unblock_after_withdraw(conn: &Connection, q: &Record, actor: &str) -> anyhow::Result<Vec<String>> {
+    unblock_after(conn, q, &format!("{} withdrawn", q.short_id()), actor)
+}
+
+/// Unblocks the tasks a question blocked (answered, withdrawn or archived), unless something else
+/// still does.
+pub fn unblock_after(conn: &Connection, q: &Record, why: &str, actor: &str) -> anyhow::Result<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT l.to_id FROM links l JOIN records r ON r.id = l.to_id
+         WHERE l.from_id = ?1 AND l.relation = 'blocks' AND r.kind = 'task' AND r.state = 'blocked'",
+    )?;
+    let ids: Vec<i64> = stmt.query_map([q.id], |r| r.get(0))?.collect::<Result<_, _>>()?;
+    let mut freed = Vec::new();
+    for id in ids {
+        let t = records::get(conn, id)?;
+        if !blocking_questions(conn, t.id)?.is_empty() || !t.str("blocked_note").is_empty() {
+            continue;
+        }
+        let mut data = Map::new();
+        data.insert("blocked_from".into(), Value::Null);
+        records::update(
+            conn,
+            &t,
+            actor,
+            Patch {
+                state: Some(unblocked_state(&t).into()),
+                data,
+                note: format!("unblocked: {why}"),
+                quiet: true,
+                ..Default::default()
+            },
+        )?;
+        freed.push(t.short_id());
+    }
+    if !freed.is_empty() {
+        event(
+            conn,
+            Some(q.project_id),
+            Some(q.id),
+            "task.unblocked",
+            &format!("{why}: {} unblocked", freed.join(", ")),
+            actor,
+        )?;
+    }
+    Ok(freed)
+}
+
+/// The open PRs that carry out a step's tasks (linked by their branch or `update_pr`), by number.
+pub fn step_prs(conn: &Connection, step_id: i64) -> anyhow::Result<Vec<i64>> {
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT p.number FROM links l JOIN records p ON p.id = l.from_id JOIN records t ON t.id = l.to_id
+         WHERE l.relation = 'implements' AND p.kind = 'pr' AND p.state = 'open'
+           AND t.kind = 'task' AND t.milestone_id = ?1 AND t.state != 'archived'
+         ORDER BY p.number",
+    )?;
+    let numbers = stmt.query_map([step_id], |r| r.get(0))?.collect::<Result<_, _>>()?;
+    Ok(numbers)
+}

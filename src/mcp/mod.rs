@@ -131,7 +131,7 @@ impl FlowMcp {
             .call(move |c| match &a {
                 Actor::Project { project_id, slug, .. } => {
                     // A sign of life; the first call of a new agent also starts its read cursor.
-                    crate::projects::seen(c, *project_id)?;
+                    crate::projects::sync::seen(c, *project_id)?;
                     if carry {
                         let news = crate::waiting::read_news(c, *project_id, slug)?;
                         Ok((0, news.iter().map(crate::waiting::news_json).collect::<Vec<_>>()))
@@ -211,7 +211,7 @@ impl Outcome {
 
 /// A record a tool may change: in the caller's own project (any, for the consultant).
 pub fn writable(c: &rusqlite::Connection, actor: &Actor, id: &str) -> anyhow::Result<crate::records::Record> {
-    let r = crate::records::find_str(c, id, actor.project())?;
+    let r = crate::records::sync::find_str(c, id, actor.project())?;
     if !actor.can_write_project(r.project_id) {
         anyhow::bail!("your token can change only your own project's records; {} belongs to {}", r.ref_id, r.project);
     }
@@ -232,17 +232,17 @@ pub fn target_project(
             Some(p) if p != slug && write => {
                 anyhow::bail!("your token can change only {slug}; ask {p}'s agent or the consultant")
             }
-            Some(p) => crate::projects::require(conn, p),
-            None => crate::projects::require(conn, slug),
+            Some(p) => crate::projects::sync::require(conn, p),
+            None => crate::projects::sync::require(conn, slug),
         },
         Actor::Admin { .. } | Actor::System(_) => {
-            crate::projects::require(conn, project.ok_or_else(|| anyhow::anyhow!("say which project"))?)
+            crate::projects::sync::require(conn, project.ok_or_else(|| anyhow::anyhow!("say which project"))?)
         }
         Actor::Device { .. } | Actor::Owner { .. } => {
             if write {
                 anyhow::bail!("this token can only read");
             }
-            crate::projects::require(conn, project.ok_or_else(|| anyhow::anyhow!("say which project"))?)
+            crate::projects::sync::require(conn, project.ok_or_else(|| anyhow::anyhow!("say which project"))?)
         }
         Actor::Builder { .. } => anyhow::bail!("a builder's token is only for building"),
         Actor::Anonymous => anyhow::bail!("not signed in"),

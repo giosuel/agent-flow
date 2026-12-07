@@ -125,7 +125,7 @@ async fn page(
     let (p, d, history, old, sections) = state
         .db
         .call(move |c| {
-            let p = crate::projects::require(c, &s)?;
+            let p = crate::projects::sync::require(c, &s)?;
             let d = projectdoc::get(c, p.id)?;
             let history = if q.history == Some(1) {
                 projectdoc::revisions(c, p.id, 50)?
@@ -199,7 +199,7 @@ async fn save(
         // landing between the read and the save was overwritten by text merged against the
         // older document.
         .write(move |c| {
-            let p = crate::projects::require(c, &s)?;
+            let p = crate::projects::sync::require(c, &s)?;
             let cur = projectdoc::get(c, p.id)?;
             let (text, taken) = if f.base_rev == cur.rev {
                 (mine2, Vec::new())
@@ -288,7 +288,7 @@ async fn editor_again(
 ) -> AppResult<Response> {
     let now = now_ms();
     let s = slug.to_owned();
-    let p = state.db.call(move |c| crate::projects::require(c, &s)).await?;
+    let p = state.db.call(move |c| crate::projects::sync::require(c, &s)).await?;
     // The text is the owner's and isn't saved: leaving asks before it's dropped (06-7).
     let editor = doc_editor(&p.slug, text, cur.rev, MdEditor::conflicts_of(conflicts), cur.author.clone(), true);
     render(DocPage {
@@ -336,7 +336,7 @@ async fn rev(
     let v = state
         .db
         .call(move |c| {
-            let p = crate::projects::require(c, &slug)?;
+            let p = crate::projects::sync::require(c, &slug)?;
             let d = projectdoc::get(c, p.id)?;
             let changed = if d.rev > q.since {
                 let base = if q.since <= 0 {

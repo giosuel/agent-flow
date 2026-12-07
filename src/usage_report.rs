@@ -145,7 +145,7 @@ pub fn report(c: &Connection, project: Option<i64>, now: i64, tz: &crate::tz::Tz
         None => Vec::new(),
     };
     let tasks = usage::per_task(c, week_from, end)?;
-    let projects = crate::projects::list(c)?;
+    let projects = crate::projects::sync::list(c)?;
     let mut ids: Vec<i64> = match project {
         Some(p) => vec![p],
         None => week_rows.iter().filter_map(|(p, _, _)| *p).collect(),
@@ -162,7 +162,7 @@ pub fn report(c: &Connection, project: Option<i64>, now: i64, tz: &crate::tz::Tz
         for (task, t) in mine.iter().take(10) {
             let (tid, title) = match task {
                 Some(tid) => {
-                    let r = crate::records::get(c, *tid)?;
+                    let r = crate::records::sync::get(c, *tid)?;
                     (r.short_id(), r.title)
                 }
                 None => (String::new(), "not in a task".to_owned()),

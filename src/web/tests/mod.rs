@@ -91,9 +91,9 @@ impl TestServer {
         self.db
             .call(move |c| {
                 if let Some(p) = &project
-                    && crate::projects::get(c, p)?.is_none()
+                    && crate::projects::sync::get(c, p)?.is_none()
                 {
-                    crate::projects::create(c, p, p, "test")?;
+                    crate::projects::sync::create(c, p, p, "test")?;
                 }
                 Ok(auth::create_token(c, kind, "test", project.as_deref())?.1)
             })
@@ -231,7 +231,7 @@ async fn wait_for_records(s: &TestServer, slug: &str, numbers: &[i64], state: &s
             .state
             .db
             .call(move |c| {
-                let p = crate::projects::require(c, &slug)?;
+                let p = crate::projects::sync::require(c, &slug)?;
                 let mut all = true;
                 for n in numbers {
                     let st: String = c.query_row(

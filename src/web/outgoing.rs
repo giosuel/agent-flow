@@ -94,7 +94,7 @@ async fn about(
         .db
         .call(move |c| {
             let Ok(rref) = RecordRef::parse(&format!("{slug}/{id}")) else { return Ok(None) };
-            Ok(records::try_find(c, &rref, None)?.filter(|r| r.kind == Kind::Contribution))
+            Ok(records::sync::try_find(c, &rref, None)?.filter(|r| r.kind == Kind::Contribution))
         })
         .await;
     let Ok(Some(r)) = found else { return json_error(StatusCode::NOT_FOUND, "no such contribution") };
@@ -130,7 +130,7 @@ async fn find(state: &AppState, slug: String, id: String) -> AppResult<records::
         .db
         .call(move |c| {
             let Ok(rref) = RecordRef::parse(&format!("{slug}/{id}")) else { return Ok(None) };
-            Ok(records::try_find(c, &rref, None)?.filter(|r| r.kind == Kind::Contribution))
+            Ok(records::sync::try_find(c, &rref, None)?.filter(|r| r.kind == Kind::Contribution))
         })
         .await?
         .ok_or(AppError::NotFound)
@@ -208,7 +208,7 @@ async fn changes(
         // One write: the state check, the owner's edits and the new state. As separate
         // statements, this racing a Send wrote "draft" over "approved".
         .write(move |c| {
-            let r = records::get(c, rid)?;
+            let r = records::sync::get(c, rid)?;
             if outgoing::fingerprint(&r) != fp {
                 anyhow::bail!("changed");
             }
@@ -240,7 +240,7 @@ async fn drop_it(
     let r = find(&state, slug, id).await?;
     let (rid, who) = (r.id, actor.name());
     // One write, as in `changes`.
-    let done = state.db.write(move |c| outgoing::drop_draft(c, &records::get(c, rid)?, &f.note, &who)).await;
+    let done = state.db.write(move |c| outgoing::drop_draft(c, &records::sync::get(c, rid)?, &f.note, &who)).await;
     match done {
         Ok(_) => {
             activity::write(&state.db, log(&actor, &ip, &r, format!("dropped the draft {}", r.short_id()))).await;
@@ -337,7 +337,7 @@ pub fn draft_view(c: &rusqlite::Connection, r: &records::Record, now: i64) -> an
     };
     let task = match s("task").as_str() {
         "" => None,
-        t => records::try_find(c, &RecordRef::parse(t)?, Some(&r.project))?.map(|t| (t.ref_id.clone(), t.url())),
+        t => records::sync::try_find(c, &RecordRef::parse(t)?, Some(&r.project))?.map(|t| (t.ref_id.clone(), t.url())),
     };
     let (send_label, on_send) = match p.kind {
         outgoing::DraftType::Pr => (

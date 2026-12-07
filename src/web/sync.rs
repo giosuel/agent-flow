@@ -196,7 +196,7 @@ async fn upload(
             }
             read.confine(c, project_id)?;
             let calls = crate::usage::store_as(c, &read, Some(project_id))?;
-            crate::projects::seen(c, project_id)?;
+            crate::projects::sync::seen(c, project_id)?;
             Ok(Ok((calls, read.offset)))
         })
         .await;

@@ -216,7 +216,7 @@ pub struct ReleaseRow {
 
 pub fn release_rows(c: &Connection, project_id: i64, now: i64) -> anyhow::Result<Vec<ReleaseRow>> {
     let mut out = Vec::new();
-    let list = records::query(
+    let list = records::sync::query(
         c,
         &records::Query {
             project_id: Some(project_id),
@@ -234,7 +234,7 @@ pub fn release_rows(c: &Connection, project_id: i64, now: i64) -> anyhow::Result
             .unwrap_or_default();
         let open_prs: Vec<(String, String)> = waits
             .iter()
-            .filter_map(|w| records::find_str(c, w, None).ok())
+            .filter_map(|w| records::sync::find_str(c, w, None).ok())
             .filter(|x| x.state != "merged")
             .map(|x| (format!("#{}", x.number), x.url()))
             .collect();
@@ -303,7 +303,7 @@ async fn press(state: &AppState, actor: &Actor, ip: &ClientIp, id: i64, hash: &s
             .db
             .call(move |c| {
                 actions::finish(c, &a, &result, &who)?;
-                records::get(c, a.record_id)
+                records::sync::get(c, a.record_id)
             })
             .await?;
         let e = Entry::new(&actor2, Via::Button, Action::Run, summary)
@@ -324,7 +324,7 @@ async fn press(state: &AppState, actor: &Actor, ip: &ClientIp, id: i64, hash: &s
 
 async fn refresh_pr(state: &AppState, record: &Record) {
     let slug = record.project.clone();
-    let Ok(project) = state.db.call(move |c| projects::require(c, &slug)).await else { return };
+    let Ok(project) = state.db.call(move |c| projects::sync::require(c, &slug)).await else { return };
     let repo = if record.str("repo").is_empty() { project.repo.clone() } else { record.str("repo").to_owned() };
     match state.github.pr(&repo, record.number).await {
         Ok(info) => {

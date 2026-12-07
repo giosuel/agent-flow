@@ -232,7 +232,7 @@ pub fn view(
             g.iter().map(move |r| (r.short_id(), p.clone()))
         })
         .collect();
-    let mut items = records::query(
+    let mut items = records::sync::query(
         c,
         &Query { project_id: Some(project_id), kinds: vec![Kind::Test], limit: 0, ..Default::default() },
     )?;
@@ -519,7 +519,7 @@ mod tests {
     fn an_earlier_builds_items_count_whichever_platform_they_came_with() {
         let db = crate::db::Db::open_memory();
         db.call_blocking(|c| {
-            let p = crate::projects::create(c, "vinculum", "Vinculum", "test")?.id;
+            let p = crate::projects::sync::create(c, "vinculum", "Vinculum", "test")?.id;
             let add = |kind, title: &str, at: i64, data: Value| {
                 let data = data.as_object().cloned().unwrap_or_default();
                 let new = NewRecord {
@@ -529,7 +529,7 @@ mod tests {
                     data,
                     ..Default::default()
                 };
-                records::create(c, p, "vinculum", new)
+                records::sync::create(c, p, "vinculum", new)
             };
             add(Kind::Test, "Tray icon", 50, json!({"category": "Tray"}))?;
             // One commit for two platforms, Windows first (B-1, B-2), then a newer build (B-3).
@@ -553,7 +553,7 @@ mod tests {
     fn the_menus_count_what_picking_shows() {
         let db = crate::db::Db::open_memory();
         db.call_blocking(|c| {
-            let p = crate::projects::create(c, "vinculum", "Vinculum", "test")?.id;
+            let p = crate::projects::sync::create(c, "vinculum", "Vinculum", "test")?.id;
             let add = |kind, title: &str, at: i64, data: Value| {
                 let data = data.as_object().cloned().unwrap_or_default();
                 let new = NewRecord {
@@ -563,7 +563,7 @@ mod tests {
                     data,
                     ..Default::default()
                 };
-                records::create(c, p, "vinculum", new)
+                records::sync::create(c, p, "vinculum", new)
             };
             // One item from an earlier build (B-1), one from the newest (B-2), both in UI.
             add(Kind::Test, "Old menu", 50, json!({"category": "UI"}))?;

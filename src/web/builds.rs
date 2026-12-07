@@ -406,7 +406,7 @@ async fn make_build(
             if !q.tag.trim().is_empty() {
                 data.insert("tag".into(), q.tag.trim().into());
             }
-            let r = records::create(
+            let r = records::sync::create(
                 c,
                 p.id,
                 &a.name(),
@@ -501,8 +501,8 @@ fn pick_entry(m: &Manifest, entry: &str, linux: bool) -> anyhow::Result<String> 
 
 /// A product's builds: only those of the project that publishes as it now.
 fn builds_of(c: &Connection, product: &str) -> anyhow::Result<Vec<Record>> {
-    let Some(owner) = projects::by_build_product(c, product)? else { return Ok(Vec::new()) };
-    let mut list: Vec<Record> = records::query(
+    let Some(owner) = projects::sync::by_build_product(c, product)? else { return Ok(Vec::new()) };
+    let mut list: Vec<Record> = records::sync::query(
         c,
         &RQuery { project_id: Some(owner.id), kinds: vec![Kind::Build], limit: 0, ..Default::default() },
     )?
@@ -526,13 +526,13 @@ async fn products(State(state): State<AppState>) -> Response {
     let res = state
         .db
         .call(|c| {
-            let all = records::query(c, &RQuery { kinds: vec![Kind::Build], limit: 0, ..Default::default() })?;
+            let all = records::sync::query(c, &RQuery { kinds: vec![Kind::Build], limit: 0, ..Default::default() })?;
             let mut by: std::collections::BTreeMap<String, (usize, Option<Record>)> = Default::default();
             let mut owners: std::collections::HashMap<String, Option<i64>> = Default::default();
             for r in all.into_iter().filter(|r| r.state != "withdrawn") {
                 let product = r.str("product").to_owned();
                 if !owners.contains_key(&product) {
-                    owners.insert(product.clone(), projects::by_build_product(c, &product)?.map(|p| p.id));
+                    owners.insert(product.clone(), projects::sync::by_build_product(c, &product)?.map(|p| p.id));
                 }
                 if owners[&product] != Some(r.project_id) {
                     continue;
@@ -640,7 +640,7 @@ fn add_feedback(
     let mut data = Map::new();
     data.insert("owner_words".into(), words.into());
     data.insert("build".into(), build.ref_id.clone().into());
-    let fb = records::create(
+    let fb = records::sync::create(
         tx,
         build.project_id,
         by,
@@ -652,7 +652,7 @@ fn add_feedback(
             ..Default::default()
         },
     )?;
-    records::link(tx, &fb, build, "feedback_on", by)?;
+    records::sync::link(tx, &fb, build, "feedback_on", by)?;
     Ok(fb)
 }
 
@@ -674,7 +674,7 @@ async fn feedback(
         .db
         .call(move |c| {
             let tx = c.transaction()?;
-            let build = records::find_str(&tx, &format!("{s}/{i}"), None)?;
+            let build = records::sync::find_str(&tx, &format!("{s}/{i}"), None)?;
             if build.kind != Kind::Build {
                 anyhow::bail!("{} isn't a build", build.ref_id);
             }
@@ -719,13 +719,13 @@ async fn feedback(
             }
             let mut data = Map::new();
             data.insert("ready_for_feedback".into(), false.into());
-            records::update(
+            records::sync::update(
                 &tx,
                 &build,
                 &who,
                 records::Patch { state: Some("tried".into()), data, quiet: true, ..Default::default() },
             )?;
-            records::event(
+            records::sync::event(
                 &tx,
                 Some(build.project_id),
                 Some(build.id),
@@ -770,7 +770,7 @@ async fn download(
         .db
         .call(move |c| {
             let Ok(rref) = records::RecordRef::parse(&format!("{s}/{id}")) else { return Ok(None) };
-            Ok(records::try_find(c, &rref, None)?.filter(|r| r.kind == Kind::Build))
+            Ok(records::sync::try_find(c, &rref, None)?.filter(|r| r.kind == Kind::Build))
         })
         .await;
     let Ok(Some(r)) = found else { return StatusCode::NOT_FOUND.into_response() };

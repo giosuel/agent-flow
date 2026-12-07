@@ -134,7 +134,7 @@ pub fn load(c: &Connection, now: i64, tz: &Tz, online: usize, agents: usize) -> 
         }
     }
     let typical = crate::plan::median(daily).map(|d| format!("a day ≈ {} lately", dollars(d))).unwrap_or_default();
-    let projects = crate::projects::list(c)?;
+    let projects = crate::projects::sync::list(c)?;
     // Each project keeps its colour from Usage and Machine (charts::colors: by project, never by
     // rank; N-20 #5: it took its rank's colour here).
     let colors = super::charts::colors(projects.iter().map(|p| (p.id, p.slug.as_str())));

@@ -456,9 +456,16 @@ async fn the_dashboards_activity_outlasts_a_burst_of_other_events() {
     s.token(TokenKind::Project, Some("vinculum")).await;
     s.db.call(|c| {
         let p: i64 = c.query_row("SELECT id FROM projects WHERE slug = 'vinculum'", [], |r| r.get(0))?;
-        crate::records::event(c, Some(p), None, "task.done", "probe task finished", "vinculum")?;
+        crate::records::sync::event(c, Some(p), None, "task.done", "probe task finished", "vinculum")?;
         for i in 0..80 {
-            crate::records::event(c, Some(p), None, "pr.created", &format!("PR {i} found on GitHub"), "vinculum")?;
+            crate::records::sync::event(
+                c,
+                Some(p),
+                None,
+                "pr.created",
+                &format!("PR {i} found on GitHub"),
+                "vinculum",
+            )?;
         }
         Ok(())
     })
@@ -613,7 +620,7 @@ async fn the_owner_edits_a_projects_details() {
     };
     let res = save(vec![]).await;
     assert_eq!(res.headers()[LOCATION], "/p/vinculum/settings?settings=saved");
-    let p = s.state.db.call(|c| crate::projects::require(c, "vinculum")).await.unwrap();
+    let p = s.state.db.call(|c| crate::projects::sync::require(c, "vinculum")).await.unwrap();
     assert_eq!((p.name.as_str(), p.repo.as_str()), ("Lituus", "giosuel/vinculum"));
     // Stack and rules live in the project document now; the form doesn't touch them.
     assert!(p.stack.is_empty() && p.pm_rules.is_empty());
@@ -640,7 +647,7 @@ async fn the_owner_edits_a_projects_details() {
         refused(vec![("description", "Typed, not saved"), ("checkout", "~/elsewhere"), ("build_server", "gone")]).await;
     assert!(html.contains("there any more. Nothing was saved."), "{html}");
     assert!(html.contains(r#"value="~/elsewhere""#), "{html}");
-    let p = s.state.db.call(|c| crate::projects::require(c, "vinculum")).await.unwrap();
+    let p = s.state.db.call(|c| crate::projects::sync::require(c, "vinculum")).await.unwrap();
     assert_eq!((p.description.as_str(), p.checkout.as_str()), ("Settings app", "~/vinculum"));
     let page = s.http.get(s.url("/p/vinculum/settings")).header(COOKIE, &cookie).send().await.unwrap();
     let html = page.text().await.unwrap();
@@ -660,24 +667,24 @@ async fn record_ids_in_texts_link_to_their_records_and_show_as_mentioned() {
     let s = TestServer::start().await;
     let cookie = s.owner_cookie().await;
     s.db.call(|c| {
-        let im = crate::projects::create(c, "im", "Imaginarium", "test")?;
-        let li = crate::projects::create(c, "lituus", "Lituus", "test")?;
+        let im = crate::projects::sync::create(c, "im", "Imaginarium", "test")?;
+        let li = crate::projects::sync::create(c, "lituus", "Lituus", "test")?;
         let new = |kind, title: &str, body: &str| NewRecord {
             kind: Some(kind),
             title: title.into(),
             body: body.into(),
             ..Default::default()
         };
-        records::create(c, im.id, "im", new(Kind::Task, "Draw the tray icon", ""))?;
-        let d1 = records::create(c, im.id, "im", new(Kind::Decision, "Icons with labels", ""))?;
-        records::create(c, li.id, "lituus", new(Kind::Task, "Port the theme", ""))?;
+        records::sync::create(c, im.id, "im", new(Kind::Task, "Draw the tray icon", ""))?;
+        let d1 = records::sync::create(c, im.id, "im", new(Kind::Decision, "Icons with labels", ""))?;
+        records::sync::create(c, li.id, "lituus", new(Kind::Task, "Port the theme", ""))?;
         let text = "See T-1, D-1 and lituus/T-1; not T-9, `T-1` or [T-1](https://example.com).";
-        let note = records::create(c, im.id, "im", new(Kind::Note, "Handover", text))?;
-        records::link(c, &note, &d1, "relates", "im")?;
+        let note = records::sync::create(c, im.id, "im", new(Kind::Note, "Handover", text))?;
+        records::sync::link(c, &note, &d1, "relates", "im")?;
         let mut words = new(Kind::Decision, "Labels everywhere", "Why: D-1.");
         words.data.insert("owner_words".into(), json!("Yes, like T-1 <b>"));
-        records::create(c, im.id, "im", words)?;
-        records::create(c, im.id, "im", new(Kind::Question, "Which icon?", "For T-1."))?;
+        records::sync::create(c, im.id, "im", words)?;
+        records::sync::create(c, im.id, "im", new(Kind::Question, "Which icon?", "For T-1."))?;
         crate::projectdoc::set(c, im.id, "# Imaginarium\n\nStart with T-1 and lituus/T-1.\n", "im", "test")?;
         Ok(())
     })

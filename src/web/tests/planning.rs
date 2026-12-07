@@ -1091,7 +1091,7 @@ async fn hello_over_the_api_for_a_session_start_hook() {
     let res = s.http.get(s.url("/api/news")).bearer_auth(&token).send().await.unwrap();
     assert_eq!(res.json::<Value>().await.unwrap()["events"].as_array().unwrap().len(), 0);
     assert_eq!(r["project"]["agent"]["session"], "Vinculum", "{r}");
-    let model: String = s.db.call(|c| Ok(crate::projects::require(c, "vinculum")?.agent.model)).await.unwrap();
+    let model: String = s.db.call(|c| Ok(crate::projects::sync::require(c, "vinculum")?.agent.model)).await.unwrap();
     assert_eq!(model, "Opus 5.5");
     // The two parts for hooks: the document alone, then the rest, each under the hook limit.
     let res = s.http.post(s.url("/api/hello")).bearer_auth(&token).json(&json!({"part": "doc"})).send().await.unwrap();
@@ -1282,7 +1282,7 @@ async fn a_question_doesnt_revive_tasks_that_were_put_away() {
     let (ok, t) = call("update_task", json!({"id": "T-1", "blocked_by": "Q-1"})).await;
     assert!(ok && t["state"] == "blocked", "{t}");
     let archived =
-        s.db.call(|c| Ok(crate::records::find_str(c, "vinculum/T-1", None)?.str("archived_from").to_owned()))
+        s.db.call(|c| Ok(crate::records::sync::find_str(c, "vinculum/T-1", None)?.str("archived_from").to_owned()))
             .await
             .unwrap();
     assert_eq!(archived, "");

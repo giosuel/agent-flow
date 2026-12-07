@@ -160,7 +160,7 @@ pub fn add(conn: &Connection, record: &Record, b: &NewButton, added_by: &str) ->
     // Check the required records exist now, so a typo doesn't leave a button that never unlocks.
     let mut resolved = Vec::new();
     for r in requires {
-        resolved.push(records::find_str(conn, r, Some(&record.project))?.ref_id);
+        resolved.push(records::sync::find_str(conn, r, Some(&record.project))?.ref_id);
     }
     conn.execute(
         "INSERT INTO actions (record_id, label, kind, command, workdir, requires, added_by, created_at)
@@ -177,7 +177,7 @@ pub fn add(conn: &Connection, record: &Record, b: &NewButton, added_by: &str) ->
         ],
     )?;
     let id = conn.last_insert_rowid();
-    records::event(
+    records::sync::event(
         conn,
         Some(record.project_id),
         Some(record.id),
@@ -328,12 +328,12 @@ pub fn enabled(conn: &Connection, a: &ActionRow) -> anyhow::Result<Result<(), St
         return Ok(Err(format!("waits for the answer to Q-{n}")));
     }
     for req in &a.requires {
-        let r = records::find_str(conn, req, None)?;
+        let r = records::sync::find_str(conn, req, None)?;
         if !records::is_finished(&r) {
             return Ok(Err(format!("unlocks once {} is {}", records::display_id(&r), records::finished_word(r.kind))));
         }
     }
-    let record = records::get(conn, a.record_id)?;
+    let record = records::sync::get(conn, a.record_id)?;
     // A Merge button from before PRs were merged on GitHub (D-294) still runs only in order.
     if record.kind == Kind::Pr && a.is_merge() {
         if let Err(why) = crate::prs::merge_ready(&record) {
@@ -387,8 +387,8 @@ pub fn own_command(conn: &Connection, a: &ActionRow) -> anyhow::Result<bool> {
     let Some(command) = crate::prs::server_command(&a.command) else {
         return Ok(false);
     };
-    let record = records::get(conn, a.record_id)?;
-    let project = crate::projects::get_by_id(conn, record.project_id)?;
+    let record = records::sync::get(conn, a.record_id)?;
+    let project = crate::projects::sync::get_by_id(conn, record.project_id)?;
     let ours = |repo: &str| {
         crate::projects::looks_like_repo(project.repo.trim()) && repo.eq_ignore_ascii_case(project.repo.trim())
     };
@@ -506,7 +506,7 @@ fn finish_in(conn: &Connection, a: &ActionRow, r: &RunResult, by: &str) -> anyho
         "UPDATE actions SET state = ?1, finished_at = ?2, exit_code = ?3, output = ?4 WHERE id = ?5",
         params![if r.ok { "done" } else { "failed" }, now_ms(), r.exit_code, r.output, a.id],
     )?;
-    let record = records::get(conn, a.record_id)?;
+    let record = records::sync::get(conn, a.record_id)?;
     let (kind, what) = if r.ok {
         ("action.done", format!("Owner pressed \"{}\" on {}: done", a.label, record.short_id()))
     } else {
@@ -520,7 +520,7 @@ fn finish_in(conn: &Connection, a: &ActionRow, r: &RunResult, by: &str) -> anyho
             ),
         )
     };
-    records::event(conn, Some(record.project_id), Some(record.id), kind, &what, by)?;
+    records::sync::event(conn, Some(record.project_id), Some(record.id), kind, &what, by)?;
     // Still waiting: the poller may have seen the tag on GitHub and marked it first.
     if r.ok && record.kind == Kind::Release && a.kind == ButtonKind::Tag && record.state == "waiting" {
         mark_tagged(conn, &record, by)?;
@@ -536,21 +536,21 @@ pub fn mark_tagged(conn: &Connection, record: &Record, by: &str) -> anyhow::Resu
 }
 
 fn mark_tagged_in(conn: &Connection, record: &Record, by: &str) -> anyhow::Result<()> {
-    records::update(
+    records::sync::update(
         conn,
         record,
         by,
         records::Patch { state: Some("tagged".into()), quiet: true, ..Default::default() },
     )?;
     if let Some(mid) = record.milestone_id {
-        let m = crate::projects::get_milestone(conn, mid)?;
+        let m = crate::projects::sync::get_milestone(conn, mid)?;
         if m.state != "closed" {
             let patch = crate::projects::MilestonePatch {
                 state: Some("closed".into()),
                 tag: Some(record.str("tag").to_owned()),
                 ..Default::default()
             };
-            crate::projects::update_milestone(conn, &m, &patch, by)?;
+            crate::projects::sync::update_milestone(conn, &m, &patch, by)?;
         }
     }
     conn.execute(
@@ -595,8 +595,8 @@ mod tests {
     fn a_pushed_tag_closes_its_milestone() {
         let db = Db::open_memory();
         db.call_blocking(|c| {
-            let p = crate::projects::create(c, "v", "V", "t")?;
-            let m = crate::projects::add_milestone(
+            let p = crate::projects::sync::create(c, "v", "V", "t")?;
+            let m = crate::projects::sync::add_milestone(
                 c,
                 p.id,
                 &crate::projects::NewMilestone {
@@ -610,7 +610,7 @@ mod tests {
             )?;
             let mut data = serde_json::Map::new();
             data.insert("tag".into(), "v0.0.5-m4".into());
-            let rel = records::create(
+            let rel = records::sync::create(
                 c,
                 p.id,
                 "v",
@@ -633,14 +633,14 @@ mod tests {
             let id = add(c, &rel, &b, "v")?;
             let row = get(c, id)?.unwrap();
             finish(c, &row, &RunResult { ok: true, exit_code: Some(0), output: String::new() }, "giosuel")?;
-            let m = crate::projects::get_milestone(c, m.id)?;
+            let m = crate::projects::sync::get_milestone(c, m.id)?;
             assert_eq!((m.state.as_str(), m.tag.as_str()), ("closed", "v0.0.5-m4"));
-            assert_eq!(records::get(c, rel.id)?.state, "tagged");
+            assert_eq!(records::sync::get(c, rel.id)?.state, "tagged");
             // The poller saw the tag first and marked the release: a press that finishes after
             // it records its result and leaves the release alone.
-            let revs = records::revisions(c, rel.id)?.len();
+            let revs = records::sync::revisions(c, rel.id)?.len();
             finish(c, &row, &RunResult { ok: true, exit_code: Some(0), output: String::new() }, "giosuel")?;
-            assert_eq!(records::revisions(c, rel.id)?.len(), revs);
+            assert_eq!(records::sync::revisions(c, rel.id)?.len(), revs);
             // And all of `finish` is one unit: inside a write that fails, nothing of it stays.
             c.execute("UPDATE actions SET state = 'running' WHERE id = ?1", [id])?;
             let undone: anyhow::Result<()> = crate::db::atomic(c, |c| {
@@ -657,10 +657,10 @@ mod tests {
     /// A project with repository o/r and its PR #48, with a Merge button of AgentFlow's own as
     /// it made them before PRs were merged on GitHub (D-294).
     fn project_with_pr(c: &Connection) -> anyhow::Result<(Record, ActionRow)> {
-        let p = crate::projects::create(c, "v", "V", "t")?;
+        let p = crate::projects::sync::create(c, "v", "V", "t")?;
         let patch = crate::projects::ProjectPatch { repo: Some("o/r".into()), ..Default::default() };
-        crate::projects::update(c, p.id, &patch, "t")?;
-        let p = crate::projects::get_by_id(c, p.id)?;
+        crate::projects::sync::update(c, p.id, &patch, "t")?;
+        let p = crate::projects::sync::get_by_id(c, p.id)?;
         let (r, _) = crate::prs::sync(c, &p, "o/r", &pr(48, "main", "b48"), "poller")?;
         let command = crate::prs::merge_command("o/r", 48, "merge");
         let b = NewButton { label: "Merge", kind: ButtonKind::Merge, command: &command, workdir: "", requires: &[] };
@@ -736,7 +736,7 @@ mod tests {
             // A release's Push tag: the agent's message, the command folded.
             let mut data = serde_json::Map::new();
             data.insert("tag".into(), "v0.4.1".into());
-            let rel = records::create(
+            let rel = records::sync::create(
                 c,
                 r.project_id,
                 "v",
@@ -809,9 +809,9 @@ mod tests {
         let workdir = dir.path().display().to_string();
         let (a, task) = db
             .call(move |c| {
-                let p = crate::projects::create(c, "v", "V", "t")?;
+                let p = crate::projects::sync::create(c, "v", "V", "t")?;
                 let (r, _) = crate::prs::sync(c, &p, "o/r", &pr(48, "main", "b48"), "poller")?;
-                let task = records::create(
+                let task = records::sync::create(
                     c,
                     p.id,
                     "v",
@@ -903,7 +903,7 @@ mod tests {
         let err = db.call(move |c| claim(c, id, &hash)).await.unwrap_err().to_string();
         assert!(err.contains("unlocks once T-1 is done"), "{err}");
         db.call(move |c| {
-            records::update(c, &task, "v", records::Patch { state: Some("done".into()), ..Default::default() })?;
+            records::sync::update(c, &task, "v", records::Patch { state: Some("done".into()), ..Default::default() })?;
             Ok(())
         })
         .await

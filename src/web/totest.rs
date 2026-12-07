@@ -40,7 +40,7 @@ pub struct Item {
 
 /// The newest release's label (its tag, else its title) for a project.
 pub fn latest_release(c: &Connection, project_id: i64) -> anyhow::Result<Option<String>> {
-    let mut list = records::query(
+    let mut list = records::sync::query(
         c,
         &Query { project_id: Some(project_id), kinds: vec![Kind::Release], limit: 0, ..Default::default() },
     )?;
@@ -50,7 +50,7 @@ pub fn latest_release(c: &Connection, project_id: i64) -> anyhow::Result<Option<
 
 /// The project's builds that are still offered, oldest first.
 pub fn builds_oldest_first(c: &Connection, project_id: i64) -> anyhow::Result<Vec<Record>> {
-    let mut list = records::query(
+    let mut list = records::sync::query(
         c,
         &Query { project_id: Some(project_id), kinds: vec![Kind::Build], limit: 0, ..Default::default() },
     )?;
@@ -223,7 +223,7 @@ async fn mark(
     let done = state
         .db
         .call(move |c| {
-            let r = records::find_str(c, &format!("{s}/{i}"), None)?;
+            let r = records::sync::find_str(c, &format!("{s}/{i}"), None)?;
             crate::totest::owner_mark(c, &r, &v, &note, &by)
         })
         .await

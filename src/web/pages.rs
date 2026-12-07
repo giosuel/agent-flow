@@ -231,7 +231,7 @@ pub async fn nav(state: &AppState, actor: &Actor, active: &str) -> Nav {
         n.projects = state
             .db
             .call(move |c| {
-                Ok(crate::projects::list(c)?
+                Ok(crate::projects::sync::list(c)?
                     .into_iter()
                     .filter(|p| p.status != "archived")
                     .map(|p| NavProject { online: p.agent.online(now), slug: p.slug, name: p.name })
@@ -318,7 +318,7 @@ impl Nav {
         let counts = state
             .db
             .call(move |c| {
-                let Some(p) = crate::projects::get(c, &s)? else { return Ok(None) };
+                let Some(p) = crate::projects::sync::get(c, &s)? else { return Ok(None) };
                 let open = |kind: &str| -> anyhow::Result<i64> {
                     Ok(c.query_row(
                         "SELECT count(*) FROM records WHERE project_id = ?1 AND kind = ?2 AND state = 'open'",

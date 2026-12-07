@@ -252,7 +252,7 @@ pub fn create_token_by(
     // A machine, the consultant and a builder write under their token's name: one named like a
     // person would write as that person (the second review).
     if matches!(kind, TokenKind::Device | TokenKind::Admin | TokenKind::Builder)
-        && crate::people::name_owner(conn, name)?.is_some()
+        && crate::people::sync::name_owner(conn, name)?.is_some()
     {
         bail!("{name:?} is a person's name here; give the token another name");
     }

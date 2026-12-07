@@ -358,7 +358,7 @@ async fn the_review_of_people_holds() {
             let x = crate::people::create(c, false, Some(admin), webauthn_rs::prelude::Uuid::new_v4())?;
             Ok((
                 crate::people::set_profile(c, x, "person-3", "x@x.org", "fox").is_err(),
-                crate::projects::create(c, "giosuel", "Giosuel", "owner").is_err(),
+                crate::projects::sync::create(c, "giosuel", "Giosuel", "owner").is_err(),
             ))
         })
         .await
@@ -452,7 +452,7 @@ async fn a_removed_persons_tokens_stop_working() {
     let mira_actor = signed_in(&s, mira).await;
     let code =
         s.db.call(move |c| {
-            let p = crate::projects::require(c, "vinculum")?;
+            let p = crate::projects::sync::require(c, "vinculum")?;
             crate::onboard::new_setup_code(c, p.id, &mira_actor)
         })
         .await
@@ -509,7 +509,7 @@ async fn a_request_that_straddles_the_removal_makes_nothing() {
         let codes = |c: &rusqlite::Connection| -> anyhow::Result<i64> {
             Ok(c.query_row("SELECT count(*) FROM setup_codes WHERE made_by IS NOT NULL", [], |r| r.get(0))?)
         };
-        let vinculum = crate::projects::require(c, "vinculum")?.id;
+        let vinculum = crate::projects::sync::require(c, "vinculum")?.id;
         // Every way a request makes a token: approved by mira, and done after she's gone.
         let asked = [
             ("connect", json!({})),
@@ -529,7 +529,7 @@ async fn a_request_that_straddles_the_removal_makes_nothing() {
             assert!(format!("{e:#}").contains("nothing was made"), "{}: {e:#}", a.action);
         }
         assert_eq!(tokens(c)?, 0, "a token was made for someone removed");
-        assert!(crate::projects::get(c, "lituus")?.is_none(), "the project stayed without its token");
+        assert!(crate::projects::sync::get(c, "lituus")?.is_none(), "the project stayed without its token");
         assert!(crate::onboard::new_setup_code(c, vinculum, &mira_actor).is_err());
         assert_eq!(codes(c)?, 0, "a setup code was made for someone removed");
         assert!(auth::create_token_by(c, TokenKind::Device, "mira@laptop", None, Some(mira)).is_err());
@@ -616,7 +616,7 @@ async fn what_a_person_does_carries_their_name() {
         s.db.call(|c| {
             let b = crate::config::BuildServer { name: "hq-v-people".into(), ..Default::default() };
             crate::remote::add_daemon(c, &b)?;
-            let p = crate::projects::require(c, "vinculum")?;
+            let p = crate::projects::sync::require(c, "vinculum")?;
             crate::remote::create(
                 c,
                 &crate::remote::NewJob {
@@ -694,14 +694,14 @@ async fn a_used_username_isnt_given_to_someone_else() {
         set_profile(c, mira, "mira-k", "m@x.org", "frog")?;
         let x = create(c, false, Some(admin), webauthn_rs::prelude::Uuid::new_v4())?;
         assert!(set_profile(c, x, "mira", "x@x.org", "fox").is_err(), "her old name went to someone else");
-        assert!(crate::projects::create(c, "mira", "Mira", "t").is_err(), "or to a project's agent");
+        assert!(crate::projects::sync::create(c, "mira", "Mira", "t").is_err(), "or to a project's agent");
         // She may take her own old name back.
         assert!(set_profile(c, mira, "mira", "m@x.org", "frog").is_ok(), "her own old name");
         // Removed, her name isn't free either, and the refusal is in plain words.
         remove(c, mira)?;
         let e = set_profile(c, x, "mira", "x@x.org", "fox").expect_err("a removed person's name");
         assert!(format!("{e:#}").contains("was someone's name here before"), "{e:#}");
-        assert!(crate::projects::create(c, "mira", "Mira", "t").is_err(), "a project named like her");
+        assert!(crate::projects::sync::create(c, "mira", "Mira", "t").is_err(), "a project named like her");
         // Old names still read as hers.
         let names = crate::people::Names::load(c, Some(admin))?;
         assert!(names.is_person("mira") && names.is_person("mira-k"));

@@ -300,7 +300,7 @@ async fn the_saved_notice_names_only_the_documents_sections() {
         async move { s.http.get(s.url(path)).header(COOKIE, &cookie).send().await.unwrap().text().await.unwrap() }
     };
     s.db.call(|c| {
-        let p = crate::projects::require(c, "vinculum")?;
+        let p = crate::projects::sync::require(c, "vinculum")?;
         crate::projectdoc::set(c, p.id, "## Roadmap\n\n- M1\n\n## How to work on it\n\n- Rebase\n", "vinculum", "x")?;
         Ok(())
     })

@@ -109,7 +109,7 @@ pub fn check_args(c: &Connection, action: &str, args: &Value) -> anyhow::Result<
             let kind: TokenKind = s("kind").parse()?;
             match kind {
                 TokenKind::Project => {
-                    crate::projects::require(c, &s("project"))?;
+                    crate::projects::sync::require(c, &s("project"))?;
                 }
                 TokenKind::Admin => {}
                 TokenKind::Device => bail!("a machine's token comes from flow connect"),
@@ -119,7 +119,7 @@ pub fn check_args(c: &Connection, action: &str, args: &Value) -> anyhow::Result<
                 bail!("give the token a name");
             }
             // An admin token writes under its name: not a person's (the second review).
-            if kind == TokenKind::Admin && crate::people::name_owner(c, &s("name"))?.is_some() {
+            if kind == TokenKind::Admin && crate::people::sync::name_owner(c, &s("name"))?.is_some() {
                 bail!("{:?} is a person's name here; give the token another name", s("name"));
             }
             Ok(())
@@ -140,7 +140,7 @@ pub fn check_args(c: &Connection, action: &str, args: &Value) -> anyhow::Result<
             if s("name").is_empty() || s("name").chars().count() > 60 {
                 bail!("give the project a name (up to 60 characters)");
             }
-            if crate::projects::get(c, &s("slug"))?.is_some() {
+            if crate::projects::sync::get(c, &s("slug"))?.is_some() {
                 bail!("project {} exists already", s("slug"));
             }
             if action == "project_create" {
@@ -153,7 +153,7 @@ pub fn check_args(c: &Connection, action: &str, args: &Value) -> anyhow::Result<
                     bail!("repo {repo:?} isn't owner/name");
                 }
                 // Said when asked, not after the owner approved it.
-                if let Some(slug) = crate::projects::repo_taken(c, &repo, 0)? {
+                if let Some(slug) = crate::projects::sync::repo_taken(c, &repo, 0)? {
                     bail!("{repo} is the repository of the project {slug} already");
                 }
             }
@@ -181,7 +181,7 @@ pub fn check_args(c: &Connection, action: &str, args: &Value) -> anyhow::Result<
             Ok(())
         }
         "import_prs" => {
-            let p = crate::projects::require(c, &s("project"))?;
+            let p = crate::projects::sync::require(c, &s("project"))?;
             if p.repo.trim().is_empty() {
                 bail!("{} has no repository set", p.slug);
             }
@@ -222,7 +222,7 @@ pub fn create(
     check_args(c, action, args)?;
     let machine = check_machine(machine)?;
     // A connected machine's token is named after it, and writes under that name.
-    if action == "connect" && crate::people::name_owner(c, &machine)?.is_some() {
+    if action == "connect" && crate::people::sync::name_owner(c, &machine)?.is_some() {
         bail!("{machine:?} is a person's name here; name the machine like viber@mothman");
     }
     let poll = new_secret("af_apv_");
@@ -423,7 +423,7 @@ pub fn execute(c: &mut Connection, a: &Approval, by: &Actor) -> anyhow::Result<V
             Ok(json!({"token": secret, "id": id, "name": name, "replaces": n("id")}))
         }
         "project_add" => {
-            let p = crate::projects::create(c, &s("slug"), &s("name"), &who)?;
+            let p = crate::projects::sync::create(c, &s("slug"), &s("name"), &who)?;
             Ok(json!({"project": p.slug}))
         }
         // `flow project setup` in a folder without a code: the project with its M0 and token,
@@ -444,7 +444,7 @@ pub fn execute(c: &mut Connection, a: &Approval, by: &Actor) -> anyhow::Result<V
                 let (id, secret) = crate::onboard::create_records(c, &new, Some(&folder), Some(&host), true, by)?;
                 if !s("repo").is_empty() {
                     let patch = crate::projects::ProjectPatch { repo: Some(s("repo")), ..Default::default() };
-                    crate::projects::update(c, id, &patch, &who)?;
+                    crate::projects::sync::update(c, id, &patch, &who)?;
                 }
                 anyhow::Ok(secret)
             })?;
@@ -657,13 +657,13 @@ mod tests {
                               "repo": "giosuel/vinculum"});
             // Asked while the repository is free; another project takes it before the owner approves.
             let (code, _) = create(c, "project_create", &args, "viber@pc", "pc", None)?;
-            let a = crate::projects::create(c, "vinculum", "Vinculum", "t")?;
+            let a = crate::projects::sync::create(c, "vinculum", "Vinculum", "t")?;
             let repo = crate::projects::ProjectPatch { repo: Some("giosuel/vinculum".into()), ..Default::default() };
-            crate::projects::update(c, a.id, &repo, "owner")?;
+            crate::projects::sync::update(c, a.id, &repo, "owner")?;
             let ap = decide(c, &code, true, None)?;
             let out = execute(c, &ap, &Actor::System("test"));
             assert!(format!("{:#}", out.unwrap_err()).contains("the repository of the project vinculum"));
-            assert!(crate::projects::get(c, "vinculum2")?.is_none(), "the failed setup left the project behind");
+            assert!(crate::projects::sync::get(c, "vinculum2")?.is_none(), "the failed setup left the project behind");
             let tokens: i64 = c.query_row("SELECT count(*) FROM tokens", [], |r| r.get(0))?;
             assert_eq!(tokens, 0, "and a token nobody has");
 

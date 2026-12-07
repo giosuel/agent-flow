@@ -62,7 +62,7 @@ pub fn project_md(conn: &Connection, p: &crate::projects::Project) -> anyhow::Re
         }
     }
     out.push('\n');
-    let ms = crate::projects::milestones(conn, p.id)?;
+    let ms = crate::projects::sync::milestones(conn, p.id)?;
     if !ms.is_empty() {
         out.push_str("## Milestones\n\n");
         for m in &ms {
@@ -71,7 +71,7 @@ pub fn project_md(conn: &Connection, p: &crate::projects::Project) -> anyhow::Re
         }
         out.push('\n');
     }
-    let all = records::query(conn, &records::Query { project_id: Some(p.id), limit: 0, ..Default::default() })?;
+    let all = records::sync::query(conn, &records::Query { project_id: Some(p.id), limit: 0, ..Default::default() })?;
     for kind in Kind::ALL {
         let mut list: Vec<&Record> = all.iter().filter(|r| r.kind == kind).collect();
         if list.is_empty() {
@@ -89,7 +89,7 @@ pub fn project_md(conn: &Connection, p: &crate::projects::Project) -> anyhow::Re
 /// Writes every project's Markdown; returns how many.
 pub fn export(conn: &Connection, dir: &Path) -> anyhow::Result<usize> {
     std::fs::create_dir_all(dir)?;
-    let list = crate::projects::list(conn)?;
+    let list = crate::projects::sync::list(conn)?;
     for p in &list {
         let tmp = dir.join(format!(".{}.md.tmp", p.slug));
         std::fs::write(&tmp, project_md(conn, p)?)?;
@@ -108,8 +108,8 @@ mod tests {
         let path = dir.path().join("flow.db");
         let db = crate::db::Db::open(&path).unwrap();
         db.call_blocking(|c| {
-            let p = crate::projects::create(c, "vinculum", "Vinculum", "t")?;
-            records::create(
+            let p = crate::projects::sync::create(c, "vinculum", "Vinculum", "t")?;
+            records::sync::create(
                 c,
                 p.id,
                 "vinculum",

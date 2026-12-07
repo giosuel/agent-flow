@@ -212,7 +212,7 @@ impl Ids {
 
     /// The records that exist, in one query.
     pub fn load(self, c: &Connection) -> anyhow::Result<Mentions> {
-        Ok(Mentions { found: records::find_many(c, &self.want)?, slug: self.slug })
+        Ok(Mentions { found: records::sync::find_many(c, &self.want)?, slug: self.slug })
     }
 }
 

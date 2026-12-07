@@ -119,14 +119,14 @@ pub fn target(
         return Ok((None, None));
     }
     if let Ok(r) = crate::records::RecordRef::parse(what)
-        && let Some(rec) = crate::records::try_find(c, &r, Some(&project.slug))?
+        && let Some(rec) = crate::records::sync::try_find(c, &r, Some(&project.slug))?
     {
         if rec.project_id != project.id {
             bail!("{} belongs to another project", rec.ref_id);
         }
         return Ok((Some(rec), None));
     }
-    match crate::projects::find_milestone(c, project.id, what) {
+    match crate::projects::sync::find_milestone(c, project.id, what) {
         Ok(m) => Ok((None, Some(m.id))),
         Err(_) => bail!("{} has no record or step {what:?}", project.slug),
     }

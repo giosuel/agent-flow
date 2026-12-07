@@ -109,7 +109,7 @@ async fn dashboard(
         .db
         .call(move |c| {
             let w = waiting::load(c)?;
-            let all_projects = projects::list(c)?;
+            let all_projects = projects::sync::list(c)?;
             let names: std::collections::HashMap<String, String> =
                 all_projects.iter().map(|p| (p.slug.clone(), p.name.clone())).collect();
             // People by name, "you" for yourself (D-272).
@@ -283,7 +283,7 @@ async fn dashboard(
             // tried build #n", and a PR found on GitHub shows under "Merge and release"; none is
             // news of its own. An archived project has no news. Left out in the query, as an
             // import brings hundreds at once (R1 04-14).
-            let activity = records::recent_news(c, &["action.added", "feedback.created", "pr.created"], 60)?
+            let activity = records::sync::recent_news(c, &["action.added", "feedback.created", "pr.created"], 60)?
                 .into_iter()
                 // A message lands in every recipient's feed; show it once.
                 .filter(|e| seen.insert((e.summary.clone(), e.actor.clone(), e.at / 1000)))
@@ -312,12 +312,12 @@ async fn dashboard(
             let mut lines = Vec::new();
             let open_by_project = |id: i64| w.questions.iter().filter(|q| q.project_id == id).count() as i64;
             for p in all_projects.iter().filter(|p| p.status == "active") {
-                let ms = projects::milestones(c, p.id)?;
+                let ms = projects::sync::milestones(c, p.id)?;
                 let current = ms.iter().filter(|m| m.parent_id.is_none()).find(|m| m.state == "active");
                 let percent = match current {
                     Some(m) => {
                         let ids: Vec<i64> = projects::with_steps(&ms, m.id);
-                        let tasks = records::query(
+                        let tasks = records::sync::query(
                             c,
                             &records::Query {
                                 project_id: Some(p.id),
@@ -353,7 +353,7 @@ async fn dashboard(
             )?;
             let notice = match answered {
                 Some(id) => match records::RecordRef::parse(&id) {
-                    Ok(r) => records::try_find(c, &r, None)?.filter(|q| q.state == "answered").map(|q| {
+                    Ok(r) => records::sync::try_find(c, &r, None)?.filter(|q| q.state == "answered").map(|q| {
                         format!("Sent to {}: {}. The agent gets your answer word for word.", name(&q.project), q.ref_id)
                     }),
                     Err(_) => None,

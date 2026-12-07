@@ -268,7 +268,7 @@ pub fn spawn_sampler(state: crate::web::AppState) {
 
 /// Each project's checkout, expanded, with its slug.
 pub fn checkout_dirs(c: &rusqlite::Connection) -> anyhow::Result<Vec<(std::path::PathBuf, String)>> {
-    Ok(crate::projects::list(c)?
+    Ok(crate::projects::sync::list(c)?
         .into_iter()
         .filter(|p| !p.checkout.trim().is_empty())
         .map(|p| (crate::util::expand_home(p.checkout.trim()), p.slug))

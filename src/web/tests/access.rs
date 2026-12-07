@@ -467,7 +467,7 @@ async fn add_project_hands_out_the_commands_or_a_setup_code() {
         .await
         .unwrap();
     assert!(shown.contains("id=\"setup-code\"") && shown.contains("cd ~/speculum-tool"), "{shown}");
-    let p = s.db.call(|c| crate::projects::require(c, "speculum-tool")).await.unwrap();
+    let p = s.db.call(|c| crate::projects::sync::require(c, "speculum-tool")).await.unwrap();
     assert!(p.checkout.is_empty(), "no folder until it's set up");
     let tokens: i64 =
         s.db.call(move |c| Ok(c.query_row("SELECT count(*) FROM tokens WHERE project_id = ?1", [p.id], |r| r.get(0))?))
@@ -1085,7 +1085,7 @@ async fn every_route_refuses_who_it_should() {
     // A job of "mine", for the rows of a job's routes (review of #194, item 3).
     let job =
         s.db.call(|c| {
-            let mine = crate::projects::require(c, "mine")?;
+            let mine = crate::projects::sync::require(c, "mine")?;
             c.execute(
                 "INSERT INTO remote_jobs (server, project_id, actor, dir, subdir, command, fetch, gpu, state, reason,
                                           created_at, manifest, bundle, setup, name, finished_at)

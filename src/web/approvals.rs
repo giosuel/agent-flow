@@ -270,7 +270,7 @@ async fn carry_out(state: &AppState, a: &Approval, by: &Actor) -> anyhow::Result
         let s = |k: &str| a.args.get(k).and_then(Value::as_str).unwrap_or("").to_owned();
         let n = |k: &str| a.args.get(k).and_then(Value::as_i64).unwrap_or(0);
         let (slug, from, to) = (s("project"), n("from"), n("to"));
-        let p = state.db.call(move |c| crate::projects::require(c, &slug)).await?;
+        let p = state.db.call(move |c| crate::projects::sync::require(c, &slug)).await?;
         let repo = p.repo.trim().to_owned();
         let all = crate::github::all_prs(&repo, 1000).await?;
         let wanted: Vec<_> = all.into_iter().filter(|i| (from..=to).contains(&i.number)).collect();
@@ -379,7 +379,7 @@ async fn projects(State(state): State<AppState>, Extension(actor): Extension<Act
     if matches!(actor, Actor::Anonymous) {
         return json_error(StatusCode::UNAUTHORIZED, "sign in or send a token");
     }
-    match state.db.call(|c| crate::projects::list(c)).await {
+    match state.db.call(|c| crate::projects::sync::list(c)).await {
         Ok(list) => {
             let rows: Vec<Value> = list
                 .iter()

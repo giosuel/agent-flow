@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use crate::records::event;
+use crate::records::sync::event;
 use crate::util::now_ms;
 
 /// It's read at the start of every session: about 4,000 tokens at most.
@@ -284,7 +284,7 @@ mod tests {
 
         let db = Db::open_memory();
         db.call_blocking(|c| {
-            let p = crate::projects::create(c, "lumen", "Lumen", "owner")?;
+            let p = crate::projects::sync::create(c, "lumen", "Lumen", "owner")?;
             assert_eq!(get(c, p.id)?.rev, 0);
             let (d1, changed) = set(c, p.id, "## Roadmap\n\n- M3", "lumen", "section Roadmap")?;
             assert!(changed && d1.rev == 1);

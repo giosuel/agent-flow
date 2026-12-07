@@ -42,7 +42,7 @@ fn rec(
         Value::Object(m) => m,
         _ => Map::new(),
     };
-    records::create(
+    records::sync::create(
         c,
         project,
         SLUG,
@@ -60,11 +60,11 @@ fn rec(
 
 /// Creates the demo project; refuses if it's there already.
 pub fn create(c: &mut Connection, data_dir: &Path) -> anyhow::Result<String> {
-    if projects::get(c, SLUG)?.is_some() {
+    if projects::sync::get(c, SLUG)?.is_some() {
         bail!("{SLUG} exists already; archive it on its page, or look at it at /p/{SLUG}");
     }
-    let p = projects::create(c, SLUG, NAME, "owner")?;
-    projects::update(
+    let p = projects::sync::create(c, SLUG, NAME, "owner")?;
+    projects::sync::update(
         c,
         p.id,
         &ProjectPatch {
@@ -83,16 +83,21 @@ pub fn create(c: &mut Connection, data_dir: &Path) -> anyhow::Result<String> {
         },
         SLUG,
     )?;
-    projects::hello(c, p.id, "Lumen", "giosuel.ch", "Claude Opus 5.5", "high")?;
-    projects::set_agent_note(c, p.id, "T-4 and T-5, with 2 subagents")?;
+    projects::sync::hello(c, p.id, "Lumen", "giosuel.ch", "Claude Opus 5.5", "high")?;
+    projects::sync::set_agent_note(c, p.id, "T-4 and T-5, with 2 subagents")?;
 
     // Milestones: three done with their tags, M3 under way with steps, two ahead.
     let ms = |c: &Connection, name: &str, title: &str, parent: Option<i64>| {
-        projects::add_milestone(c, p.id, &NewMilestone { name, title, description: "", parent, before: None }, SLUG)
+        projects::sync::add_milestone(
+            c,
+            p.id,
+            &NewMilestone { name, title, description: "", parent, before: None },
+            SLUG,
+        )
     };
     let set = |c: &Connection, m: &projects::Milestone, state: &str, tag: Option<&str>| {
         let patch = MilestonePatch { state: Some(state.into()), tag: tag.map(Into::into), ..Default::default() };
-        projects::update_milestone(c, m, &patch, SLUG)
+        projects::sync::update_milestone(c, m, &patch, SLUG)
     };
     for (n, t, tag) in
         [("M0", "Skeleton", "v0.0.1-m0"), ("M1", "Library import", "v0.0.2-m1"), ("M2", "Thumbnails", "v0.0.3-m2")]
@@ -115,7 +120,7 @@ pub fn create(c: &mut Connection, data_dir: &Path) -> anyhow::Result<String> {
     set(c, &s2, "active", None)?;
     let s3 = ms(c, "S3", "Tag editor", Some(m3.id))?;
     let s4 = ms(c, "S4", "End-of-M3 review", Some(m3.id))?;
-    projects::set_review(
+    projects::sync::set_review(
         c,
         &s4,
         &json!({"reviewers": ["correctness", "UX", "performance"], "commit": "9f3c2e1",
@@ -173,7 +178,7 @@ pub fn create(c: &mut Connection, data_dir: &Path) -> anyhow::Result<String> {
             {"title": "B: a grid of covers", "detail": "Prettier, but shows only about 10 at once."}
         ], "recommended": 1}),
     )?;
-    records::link(c, &q1, &tasks[5], "blocks", SLUG)?;
+    records::sync::link(c, &q1, &tasks[5], "blocks", SLUG)?;
     rec(
         c,
         p.id,
@@ -194,7 +199,7 @@ pub fn create(c: &mut Connection, data_dir: &Path) -> anyhow::Result<String> {
         None,
         json!({"options": [{"title": "Each PR on the one before", "detail": ""}, {"title": "All on main", "detail": ""}], "recommended": 1}),
     )?;
-    let q3 = records::answer_question(c, &q3, Some(1), "each on the one before, like always", "owner")?;
+    let q3 = records::sync::answer_question(c, &q3, Some(1), "each on the one before, like always", "owner")?;
 
     // Decisions and an ADR.
     let said = |days: i64| now_ms() - days * DAY;
@@ -218,7 +223,7 @@ pub fn create(c: &mut Connection, data_dir: &Path) -> anyhow::Result<String> {
         None,
         json!({"owner_words": "each on the one before, like always", "said_at": said(1), "source": "owner"}),
     )?;
-    records::link(c, &d2, &q3, "answers", SLUG)?;
+    records::sync::link(c, &d2, &q3, "answers", SLUG)?;
     rec(
         c,
         p.id,
@@ -239,7 +244,7 @@ pub fn create(c: &mut Connection, data_dir: &Path) -> anyhow::Result<String> {
         None,
         json!({"repo": REPO, "path": "docs/adr/0007-one-db-per-library.md", "adr_number": 7}),
     )?;
-    records::link(c, &adr, &d1, "records", SLUG)?;
+    records::sync::link(c, &adr, &d1, "records", SLUG)?;
 
     // A stack of PRs (#12 ← #13 ← #14), a draft, and a merged one; buttons only echo.
     let mut prs = Vec::new();
@@ -269,12 +274,12 @@ pub fn create(c: &mut Connection, data_dir: &Path) -> anyhow::Result<String> {
             mergeable: "mergeable".into(),
             ci: "passing".into(),
         };
-        let (r, _) = crate::prs::sync(c, &projects::get_by_id(c, p.id)?, REPO, &info, SLUG)?;
+        let (r, _) = crate::prs::sync(c, &projects::sync::get_by_id(c, p.id)?, REPO, &info, SLUG)?;
         prs.push(r);
     }
-    records::link(c, &prs[1], &tasks[2], "implements", SLUG)?;
-    records::link(c, &prs[2], &tasks[3], "implements", SLUG)?;
-    records::link(c, &prs[3], &tasks[4], "implements", SLUG)?;
+    records::sync::link(c, &prs[1], &tasks[2], "implements", SLUG)?;
+    records::sync::link(c, &prs[2], &tasks[3], "implements", SLUG)?;
+    records::sync::link(c, &prs[3], &tasks[4], "implements", SLUG)?;
     let release = rec(
         c,
         p.id,
@@ -312,8 +317,8 @@ pub fn create(c: &mut Connection, data_dir: &Path) -> anyhow::Result<String> {
             data,
             ..Default::default()
         };
-        let fb = records::create(c, p.id, "owner", new)?;
-        records::link(c, &fb, &b1, "feedback_on", "owner")?;
+        let fb = records::sync::create(c, p.id, "owner", new)?;
+        records::sync::link(c, &fb, &b1, "feedback_on", "owner")?;
     }
     build(
         c,
@@ -343,7 +348,7 @@ pub fn create(c: &mut Connection, data_dir: &Path) -> anyhow::Result<String> {
         std::fs::create_dir_all(path.parent().unwrap_or(data_dir))?;
         std::fs::write(&path, &png)?;
         if let Some(t) = link {
-            records::link(c, &r, &tasks[t], "shows", SLUG)?;
+            records::sync::link(c, &r, &tasks[t], "shows", SLUG)?;
         }
     }
 
@@ -533,7 +538,7 @@ mod tests {
         db.call_blocking(move |c| {
             create(c, &d)?;
             assert!(create(c, &d).is_err(), "only once");
-            let all = records::query(c, &records::Query { limit: 0, ..Default::default() })?;
+            let all = records::sync::query(c, &records::Query { limit: 0, ..Default::default() })?;
             for kind in [
                 Kind::Task,
                 Kind::Question,

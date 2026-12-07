@@ -133,16 +133,16 @@ impl FlowMcp {
                 .db
                 .call(move |c| {
                     let tx = c.transaction()?;
-                    let r = records::find(
+                    let r = records::sync::find(
                         &tx,
                         &records::RecordRef { project: Some(proj.slug.clone()), kind: Kind::Pr, number: p.number },
                         None,
                     )?;
                     for t in &p.implements {
-                        let task = records::find_str(&tx, t, Some(&proj.slug))?;
-                        records::link(&tx, &r, &task, "implements", &a.name())?;
+                        let task = records::sync::find_str(&tx, t, Some(&proj.slug))?;
+                        records::sync::link(&tx, &r, &task, "implements", &a.name())?;
                     }
-                    let r = records::get(&tx, r.id)?;
+                    let r = records::sync::get(&tx, r.id)?;
                     tx.commit()?;
                     Ok(r)
                 })
@@ -190,7 +190,7 @@ impl FlowMcp {
                     }));
                 }
                 let mut releases = Vec::new();
-                for r in records::query(c, &records::Query { project_id: Some(project.id), kinds: vec![Kind::Release], states: vec!["waiting".into(), "planned".into()], ..Default::default() })? {
+                for r in records::sync::query(c, &records::Query { project_id: Some(project.id), kinds: vec![Kind::Release], states: vec!["waiting".into(), "planned".into()], ..Default::default() })? {
                     releases.push(json!({"id": r.ref_id, "tag": r.str("tag"), "title": r.title, "waits_for": r.data.get("waits_for"),
                         "all_merged": crate::prs::release_ready(c, &r)?, "buttons": buttons(c, r.id)?}));
                 }
@@ -225,14 +225,14 @@ impl FlowMcp {
                 }
                 let mut waits = Vec::new();
                 for w in &p.waits_for {
-                    let r = records::find_str(&tx, w, Some(&project.slug))?;
+                    let r = records::sync::find_str(&tx, w, Some(&project.slug))?;
                     if r.kind != Kind::Pr {
                         anyhow::bail!("{} isn't a PR", r.ref_id);
                     }
                     waits.push(Value::from(r.ref_id));
                 }
                 let milestone_id = match &p.milestone {
-                    Some(m) => Some(crate::projects::find_milestone(&tx, project.id, m)?.id),
+                    Some(m) => Some(crate::projects::sync::find_milestone(&tx, project.id, m)?.id),
                     None => None,
                 };
                 // The tag's message is the title and notes (D-254); the owner reads it in the command.
@@ -243,7 +243,7 @@ impl FlowMcp {
                 let mut data = Map::new();
                 data.insert("tag".into(), tag.into());
                 data.insert("waits_for".into(), waits.into());
-                let r = records::create(
+                let r = records::sync::create(
                     &tx,
                     project.id,
                     &a.name(),
@@ -263,7 +263,7 @@ impl FlowMcp {
                 // 2026-11-12); GitHub's API makes the tag, so no folder is needed.
                 let mut button = Value::Null;
                 if p.tag_button.unwrap_or(true) {
-                    let proj = crate::projects::get_by_id(&tx, project.id)?;
+                    let proj = crate::projects::sync::get_by_id(&tx, project.id)?;
                     if !crate::projects::looks_like_repo(proj.repo.trim()) {
                         button =
                             "none: the project has no repository set (update_project repo); add it with add_button"
@@ -322,7 +322,7 @@ impl FlowMcp {
                     anyhow::bail!("a release needs a title");
                 }
                 let patch = records::Patch { title: p.title, body: p.body, note: p.note, ..Default::default() };
-                let (r, _) = records::update(&tx, &r, &a.name(), patch)?;
+                let (r, _) = records::sync::update(&tx, &r, &a.name(), patch)?;
                 // Its Push tag button carries the title and notes (D-254): a waiting one is replaced
                 // by one with the new message, so what the owner reads is what gets tagged.
                 let mut button = Value::Null;
@@ -334,7 +334,7 @@ impl FlowMcp {
                     }
                     let message = crate::prs::tag_message(&r.title, &r.body);
                     crate::prs::check_tag_message(&message)?;
-                    let repo = crate::projects::get_by_id(&tx, r.project_id)?.repo.trim().to_owned();
+                    let repo = crate::projects::sync::get_by_id(&tx, r.project_id)?.repo.trim().to_owned();
                     let command = crate::prs::tag_command(&repo, &tag, &message);
                     if command == old.command {
                         continue;
@@ -423,7 +423,7 @@ impl FlowMcp {
             .db
             .call(move |c| {
                 let b = actions::get(c, p.id)?.ok_or_else(|| anyhow::anyhow!("no button {}", p.id))?;
-                let r = records::get(c, b.record_id)?;
+                let r = records::sync::get(c, b.record_id)?;
                 writable(c, &a, &r.ref_id)?;
                 actions::withdraw(c, b.id, &a.name())?;
                 Ok(Outcome::new(json!({"withdrawn": b.id}))

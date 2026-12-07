@@ -344,7 +344,7 @@ async fn page(
         .db
         .call(move |c| {
             let names: HashMap<i64, (String, String)> =
-                crate::projects::list(c)?.into_iter().map(|p| (p.id, (p.name, p.slug))).collect();
+                crate::projects::sync::list(c)?.into_iter().map(|p| (p.id, (p.name, p.slug))).collect();
             let pairs = sessionlog::session_threads(c, 1000)?;
             let subs = sessionlog::subagent_threads(c, None, 5000)?;
             let hits = if sql_terms.is_empty() { None } else { Some(sessionlog::search(c, &sql_terms)?) };

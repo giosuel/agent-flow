@@ -111,10 +111,12 @@ async fn jobs_run_on_a_builder_and_bring_back_what_was_asked() {
     assert_eq!(v["none_picked"], true, "{v}");
     assert!(v["online"].as_array().unwrap().iter().any(|n| n == name), "{v}");
     let hint =
-        s.db.call(|c| crate::remote::build_hint(c, crate::projects::get(c, "imaginarium")?.unwrap().id)).await.unwrap();
+        s.db.call(|c| crate::remote::build_hint(c, crate::projects::sync::get(c, "imaginarium")?.unwrap().id))
+            .await
+            .unwrap();
     assert!(hint["how"].as_str().unwrap().contains("--server"), "{hint}");
     s.db.call(|c| {
-        let p = crate::projects::get(c, "imaginarium")?.unwrap();
+        let p = crate::projects::sync::get(c, "imaginarium")?.unwrap();
         crate::remote::set_project_server(c, p.id, name)
     })
     .await
@@ -302,7 +304,7 @@ async fn machines_are_an_overview_and_a_page_each() {
         for name in ["hq", "box-2"] {
             crate::remote::add_daemon(c, &crate::config::BuildServer { name: name.into(), ..Default::default() })?;
         }
-        let pid = crate::projects::get(c, "vinculum")?.unwrap().id;
+        let pid = crate::projects::sync::get(c, "vinculum")?.unwrap().id;
         // 25 jobs on hq, the oldest first: every fifth failed, the newest still waiting.
         for i in 1..=25i64 {
             let state = if i == 25 {
@@ -537,7 +539,7 @@ async fn builders_are_taken_over_and_picked_per_project() {
     ];
     assert!(post("/p/vinculum/settings", form).await.contains("settings=saved"));
     let pick =
-        s.db.call(|c| crate::remote::project_server(c, crate::projects::get(c, "vinculum")?.unwrap().id))
+        s.db.call(|c| crate::remote::project_server(c, crate::projects::sync::get(c, "vinculum")?.unwrap().id))
             .await
             .unwrap();
     assert_eq!(pick.as_deref(), Some("hq"));
@@ -563,7 +565,7 @@ async fn builders_are_taken_over_and_picked_per_project() {
     assert!(crate::remote::servers(&s.state).is_empty());
     assert!(!s.db.call(|c| crate::remote::has_token(c, "hq")).await.unwrap(), "its token is revoked");
     let pick =
-        s.db.call(|c| crate::remote::project_server(c, crate::projects::get(c, "vinculum")?.unwrap().id))
+        s.db.call(|c| crate::remote::project_server(c, crate::projects::sync::get(c, "vinculum")?.unwrap().id))
             .await
             .unwrap();
     assert_eq!(pick, None);
@@ -583,7 +585,7 @@ async fn job_output_is_one_file_kept_a_month() {
     let ids: Vec<i64> =
         s.db.call(move |c| {
             crate::remote::add_daemon(c, &crate::config::BuildServer { name: "hq-out".into(), ..Default::default() })?;
-            let pid = crate::projects::get(c, "vinculum")?.unwrap().id;
+            let pid = crate::projects::sync::get(c, "vinculum")?.unwrap().id;
             let mut ids = Vec::new();
             for (state, ended) in [("done", Some(now - 40 * day)), ("failed", Some(now - day)), ("running", None)] {
                 c.execute(
@@ -693,7 +695,7 @@ async fn only_a_jobs_own_poll_keeps_it_alive() {
     let ids: Vec<i64> =
         s.db.call(move |c| {
             crate::remote::add_daemon(c, &crate::config::BuildServer { name: "hq-poll".into(), ..Default::default() })?;
-            let pid = crate::projects::get(c, "vinculum")?.unwrap().id;
+            let pid = crate::projects::sync::get(c, "vinculum")?.unwrap().id;
             let mut ids = Vec::new();
             for state in ["running", "done"] {
                 c.execute(
@@ -738,7 +740,7 @@ async fn blob_uploads_keep_the_free_space_floor() {
         s.db.call(move |c| {
             crate::remote::add_daemon(c, &crate::config::BuildServer { name: "hq-full".into(), ..Default::default() })?;
             let (_, secret) = crate::auth::create_token(c, TokenKind::Builder, "hq-full", None)?;
-            let pid = crate::projects::get(c, "vinculum")?.unwrap().id;
+            let pid = crate::projects::sync::get(c, "vinculum")?.unwrap().id;
             c.execute(
                 "INSERT INTO remote_jobs (server, project_id, actor, dir, command, state, reason, created_at, name)
                  VALUES ('hq-full', ?1, 'vinculum', '/w', '[\"cargo\",\"build\"]', 'running', '', 0, 'Build')",
@@ -833,7 +835,7 @@ async fn builder_home(
             };
             crate::remote::add_daemon(&tx, &b)?;
             let (_, secret) = crate::auth::create_token(&tx, TokenKind::Builder, name, None)?;
-            let p = crate::projects::get(&tx, project)?.unwrap();
+            let p = crate::projects::sync::get(&tx, project)?.unwrap();
             crate::remote::set_project_server(&tx, p.id, name)?;
             tx.commit()?;
             Ok(secret)
@@ -1156,7 +1158,7 @@ async fn a_job_whose_end_was_missed_in_a_restart_ends() {
     }
     let id =
         s.db.call(move |c| {
-            let p = crate::projects::get(c, "imaginarium")?.unwrap();
+            let p = crate::projects::sync::get(c, "imaginarium")?.unwrap();
             let id = crate::remote::create(
                 c,
                 &crate::remote::NewJob {
@@ -1229,7 +1231,7 @@ async fn pausing_builds_survives_a_restart() {
     // A job frozen by the pause; after Resume it's memory it waits for, until it's thawed.
     let id =
         s.db.call(move |c| {
-            let p = crate::projects::get(c, "imaginarium")?.unwrap();
+            let p = crate::projects::sync::get(c, "imaginarium")?.unwrap();
             let id = crate::remote::create(
                 c,
                 &crate::remote::NewJob {

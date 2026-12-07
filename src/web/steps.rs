@@ -90,22 +90,22 @@ async fn step(
     let page = state
         .db
         .call(move |c| {
-            let Some(p) = projects::get(c, &slug)? else { return Ok(None) };
-            let Ok(m) = projects::get_milestone(c, id) else { return Ok(None) };
+            let Some(p) = projects::sync::get(c, &slug)? else { return Ok(None) };
+            let Ok(m) = projects::sync::get_milestone(c, id) else { return Ok(None) };
             if m.project_id != p.id {
                 return Ok(None);
             }
             let parent = match m.parent_id {
-                Some(pid) => projects::get_milestone(c, pid)?.name,
+                Some(pid) => projects::sync::get_milestone(c, pid)?.name,
                 None => String::new(),
             };
-            let tasks: Vec<Record> = crate::steps::tasks_of(c, m.id)?;
+            let tasks: Vec<Record> = crate::steps::sync::tasks_of(c, m.id)?;
             let now = crate::util::now_ms();
             let (times, _) = crate::times::step_times(c, m.id, now)?;
             let timings = crate::times::of_step(c, m.id)?;
             let from = m.started_at.unwrap_or(i64::MAX);
             let to = m.closed_at.unwrap_or(now);
-            let all = crate::records::query(c, &crate::records::Query { project_id: Some(p.id), limit: 0, ..Default::default() })?;
+            let all = crate::records::sync::query(c, &crate::records::Query { project_id: Some(p.id), limit: 0, ..Default::default() })?;
             let decisions: Vec<Link> = all
                 .iter()
                 .filter(|r| r.kind == crate::records::Kind::Decision && r.state != "archived")
@@ -131,7 +131,7 @@ async fn step(
             )?;
             let prs: Vec<i64> = stmt.query_map([serde_json::to_string(&ids)?], |r| r.get(0))?.collect::<Result<_, _>>()?;
             for id in prs {
-                let pr = crate::records::get(c, id)?;
+                let pr = crate::records::sync::get(c, id)?;
                 with_owner.push(Link { short: format!("#{}", pr.number), url: pr.url(), title: pr.title.clone(), sub: "to merge".into() });
             }
             let tests = all
@@ -156,7 +156,7 @@ async fn step(
                         }
                         let url = crate::records::RecordRef::parse(&x)
                             .ok()
-                            .and_then(|rr| crate::records::try_find(c, &rr, Some(&p.slug)).ok().flatten())
+                            .and_then(|rr| crate::records::sync::try_find(c, &rr, Some(&p.slug)).ok().flatten())
                             .filter(|rec| rec.project_id == p.id)
                             .map(|rec| (format!("{} {}", rec.short_id(), rec.title), rec.url()));
                         url.unwrap_or((x, String::new()))

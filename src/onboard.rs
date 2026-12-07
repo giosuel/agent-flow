@@ -88,7 +88,7 @@ pub struct Taken {
 
 impl Taken {
     pub fn load(conn: &Connection, config: &crate::config::Config) -> anyhow::Result<Self> {
-        let mut dirs: Vec<(PathBuf, String)> = projects::list(conn)?
+        let mut dirs: Vec<(PathBuf, String)> = projects::sync::list(conn)?
             .into_iter()
             .filter(|p| !p.checkout.trim().is_empty())
             .map(|p| (expand_home(p.checkout.trim()), format!("{}'s checkout", p.name)))
@@ -148,7 +148,7 @@ fn create_records_in(
     // The person who made it on the page or approved it: the author of its first records, and
     // the one who answers for its token.
     let who = by.name();
-    let project = projects::create(tx, &p.slug, p.name.trim(), &who)?;
+    let project = projects::sync::create(tx, &p.slug, p.name.trim(), &who)?;
     let patch = ProjectPatch {
         description: Some(p.description.clone()),
         checkout: folder.map(|f| f.display().to_string()),
@@ -157,7 +157,7 @@ fn create_records_in(
         effort: Some(p.effort.clone()),
         ..Default::default()
     };
-    projects::update(tx, project.id, &patch, &who)?;
+    projects::sync::update(tx, project.id, &patch, &who)?;
     // The stack and platform start the project document (the owner, 2026-11-12).
     let mut doc = String::new();
     if !p.stack.is_empty() {
@@ -169,7 +169,7 @@ fn create_records_in(
     if !doc.is_empty() {
         crate::projectdoc::set(tx, project.id, &doc, &who, "started with the project")?;
     }
-    projects::add_milestone(
+    projects::sync::add_milestone(
         tx,
         project.id,
         &NewMilestone { name: "M0", title: "Getting started", description: "", parent: None, before: None },
@@ -231,7 +231,7 @@ pub fn redeem_setup_code(c: &mut Connection, code: &str, machine: &str) -> anyho
     let Some((project_id, made_by)) = found else {
         bail!("that setup code is unknown, used or expired; make a new one on the project's page")
     };
-    let p = projects::get_by_id(&tx, project_id)?;
+    let p = projects::sync::get_by_id(&tx, project_id)?;
     let name = format!("{} on {machine}", p.name);
     let (_, secret) = auth::create_token_by(&tx, TokenKind::Project, &name, Some(&p.slug), made_by)?;
     tx.commit()?;
@@ -248,7 +248,7 @@ pub fn mark_set_up(c: &Connection, project_id: i64, folder: &str, machine: &str)
     let host = machine.rsplit('@').next().unwrap_or(machine);
     let patch =
         ProjectPatch { checkout: Some(folder.to_owned()), machine: Some(host.to_owned()), ..Default::default() };
-    projects::update(c, project_id, &patch, "flow project setup")?;
+    projects::sync::update(c, project_id, &patch, "flow project setup")?;
     Ok(())
 }
 
@@ -842,8 +842,8 @@ mod tests {
             .join("memory/agentflow.md");
         assert!(std::fs::read_to_string(note).unwrap().contains("hello"));
         db.call_blocking(move |c| {
-            assert_eq!(projects::milestones(c, id)?[0].name, "M0");
-            assert!(projects::get(c, "speculum")?.unwrap().checkout.ends_with("speculum"));
+            assert_eq!(projects::sync::milestones(c, id)?[0].name, "M0");
+            assert!(projects::sync::get(c, "speculum")?.unwrap().checkout.ends_with("speculum"));
             Ok(())
         })
         .unwrap();

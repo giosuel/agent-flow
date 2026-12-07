@@ -48,7 +48,7 @@ pub fn add(
     if let Some(b) = build {
         data.insert("build".into(), b.short_id().into());
     }
-    let r = records::create(
+    let r = records::sync::create(
         conn,
         project_id,
         author,
@@ -62,7 +62,7 @@ pub fn add(
         },
     )?;
     if let Some(b) = build {
-        records::link(conn, &r, b, "tests", author)?;
+        records::sync::link(conn, &r, b, "tests", author)?;
     }
     Ok(r)
 }
@@ -128,19 +128,19 @@ pub fn owner_mark(conn: &Connection, item: &Record, verdict: &str, note: &str, b
         _ => anyhow::bail!("the verdict is works, problem or skip"),
     };
     let news = if verdict == "works" && !note.is_empty() { format!("{news}. Note: \"{note}\"") } else { news };
-    let (r, _) = records::update(
+    let (r, _) = records::sync::update(
         conn,
         item,
         by,
         Patch { state, data, quiet: true, note: history.into(), ..Default::default() },
     )?;
-    records::event(conn, Some(item.project_id), Some(item.id), &format!("test.{verdict}"), &news, by)?;
+    records::sync::event(conn, Some(item.project_id), Some(item.id), &format!("test.{verdict}"), &news, by)?;
     Ok(r)
 }
 
 /// A project's open items, by category (in the order categories first appeared), oldest first.
 pub fn open_items(conn: &Connection, project_id: i64) -> anyhow::Result<Vec<Record>> {
-    let mut items = records::query(
+    let mut items = records::sync::query(
         conn,
         &Query {
             project_id: Some(project_id),
@@ -173,7 +173,7 @@ pub fn open_count(conn: &Connection, project_id: i64) -> anyhow::Result<i64> {
 
 /// The ones tested or dropped, newest first.
 pub fn done_items(conn: &Connection, project_id: i64, limit: i64) -> anyhow::Result<Vec<Record>> {
-    let mut items = records::query(
+    let mut items = records::sync::query(
         conn,
         &Query {
             project_id: Some(project_id),
@@ -195,11 +195,11 @@ pub fn attach_to_release(conn: &Connection, release: &Record, author: &str) -> a
     let label = if tag.is_empty() { release.title.clone() } else { tag };
     let items = open_items(conn, release.project_id)?;
     for item in &items {
-        records::link(conn, item, release, "tests", author)?;
+        records::sync::link(conn, item, release, "tests", author)?;
         if item.str("first_release").is_empty() {
             let mut data = Map::new();
             data.insert("first_release".into(), label.clone().into());
-            records::update(conn, item, author, Patch { data, quiet: true, ..Default::default() })?;
+            records::sync::update(conn, item, author, Patch { data, quiet: true, ..Default::default() })?;
         }
     }
     Ok(items.len())
@@ -215,7 +215,7 @@ pub fn owner_tested(
 ) -> anyhow::Result<Vec<Record>> {
     let mut done = Vec::new();
     for &id in ids {
-        let r = records::get(conn, id)?;
+        let r = records::sync::get(conn, id)?;
         if r.project_id != project_id || r.kind != Kind::Test || r.state != "open" {
             continue;
         }
@@ -226,7 +226,7 @@ pub fn owner_tested(
         if !note.trim().is_empty() {
             data.insert("owner_note".into(), note.trim().into());
         }
-        let (r, _) = records::update(
+        let (r, _) = records::sync::update(
             conn,
             &r,
             by,
@@ -247,7 +247,7 @@ pub fn owner_tested(
         } else {
             format!("Owner tested, works: {list}. Note: \"{}\"", note.trim())
         };
-        records::event(conn, Some(project_id), done.first().map(|r| r.id), "test.tested", &what, by)?;
+        records::sync::event(conn, Some(project_id), done.first().map(|r| r.id), "test.tested", &what, by)?;
     }
     Ok(done)
 }
@@ -296,6 +296,6 @@ pub fn agent_resolve(
         }
         _ => anyhow::bail!("the result is works, problem or dropped"),
     };
-    let (r, _) = records::update(conn, item, author, Patch { state, data, ..Default::default() })?;
+    let (r, _) = records::sync::update(conn, item, author, Patch { state, data, ..Default::default() })?;
     Ok(r)
 }

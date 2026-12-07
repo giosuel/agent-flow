@@ -326,7 +326,7 @@ mod tests {
     fn imports_a_single_user_folder() {
         let from = tempfile::tempdir().unwrap();
         let db = crate::db::Db::open(&from.path().join("flow.db")).unwrap();
-        db.call_blocking(|c| crate::projects::create(c, "vinculum", "Vinculum", "t")).unwrap();
+        db.call_blocking(|c| crate::projects::sync::create(c, "vinculum", "Vinculum", "t")).unwrap();
         std::fs::write(from.path().join("vapid.key"), "k").unwrap();
         std::fs::create_dir_all(from.path().join("builds/vinculum")).unwrap();
         std::fs::write(from.path().join("builds/vinculum/b.tar.zst"), "b").unwrap();

@@ -115,7 +115,7 @@ async fn upload(
             let shows = match q.record.trim() {
                 "" => None,
                 r => Some(
-                    records::try_find(c, &RecordRef::parse(r)?, Some(&project.slug))?
+                    records::sync::try_find(c, &RecordRef::parse(r)?, Some(&project.slug))?
                         .filter(|r| r.project_id == project.id)
                         .ok_or_else(|| anyhow::anyhow!("{} has no record {r}", project.slug))?,
                 ),
@@ -135,7 +135,7 @@ async fn upload(
                 data.insert("width".into(), w.into());
                 data.insert("height".into(), h.into());
             }
-            let r = records::create(
+            let r = records::sync::create(
                 c,
                 project.id,
                 &a.name(),
@@ -151,11 +151,11 @@ async fn upload(
             std::fs::create_dir_all(to.parent().unwrap_or(&dd))?;
             if let Err(e) = std::fs::rename(&tmp2, &to) {
                 let patch = records::Patch { state: Some("withdrawn".into()), ..Default::default() };
-                records::update(c, &r, &a.name(), patch)?;
+                records::sync::update(c, &r, &a.name(), patch)?;
                 return Err(e.into());
             }
             if let Some(target) = &shows {
-                records::link(c, &r, target, "shows", &a.name())?;
+                records::sync::link(c, &r, target, "shows", &a.name())?;
             }
             Ok(r)
         })
@@ -189,7 +189,7 @@ async fn image(
         .db
         .call(move |c| {
             let Ok(rref) = RecordRef::parse(&format!("{s}/{id}")) else { return Ok(None) };
-            Ok(records::try_find(c, &rref, None)?.filter(|r| r.kind == Kind::Screenshot))
+            Ok(records::sync::try_find(c, &rref, None)?.filter(|r| r.kind == Kind::Screenshot))
         })
         .await;
     let Ok(Some(r)) = found else { return StatusCode::NOT_FOUND.into_response() };
@@ -227,13 +227,13 @@ async fn set_state(
         .db
         .call(move |c| {
             screenshots::check_mockup_state(&st)?;
-            let r = records::find(c, &RecordRef::parse(&format!("{s}/{i}"))?, None)?;
+            let r = records::sync::find(c, &RecordRef::parse(&format!("{s}/{i}"))?, None)?;
             if r.kind != Kind::Screenshot {
                 anyhow::bail!("not a screenshot");
             }
             let mut data = Map::new();
             data.insert("mockup_state".into(), st.clone().into());
-            records::update(
+            records::sync::update(
                 c,
                 &r,
                 &who,

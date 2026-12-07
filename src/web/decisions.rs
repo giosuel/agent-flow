@@ -252,12 +252,14 @@ pub fn view(
 ) -> anyhow::Result<DecisionsView> {
     let people = crate::people::Names::load(c, me)?;
     let ms: Vec<_> =
-        crate::projects::milestones(c, project_id)?.into_iter().filter(|m| m.parent_id.is_none()).collect();
+        crate::projects::sync::milestones(c, project_id)?.into_iter().filter(|m| m.parent_id.is_none()).collect();
     // Archived milestones keep their decisions; the Scope menu lists them with the closed ones, or
     // nothing would reach them (03-4).
-    let archived_ms: Vec<_> =
-        crate::projects::archived_milestones(c, project_id)?.into_iter().filter(|m| m.parent_id.is_none()).collect();
-    let all = records::query(
+    let archived_ms: Vec<_> = crate::projects::sync::archived_milestones(c, project_id)?
+        .into_iter()
+        .filter(|m| m.parent_id.is_none())
+        .collect();
+    let all = records::sync::query(
         c,
         &records::Query {
             project_id: Some(project_id),

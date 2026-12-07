@@ -50,7 +50,7 @@ async fn warn(state: &AppState, project: &str, what: String) {
 
 /// One round over every active project with a repository.
 pub async fn poll_once(state: &AppState) -> anyhow::Result<()> {
-    let list = state.db.call(|c| projects::list(c)).await?;
+    let list = state.db.call(|c| projects::sync::list(c)).await?;
     for p in list.into_iter().filter(|p| p.status == "active" && !p.repo.is_empty()) {
         if let Err(e) = poll_project(state, &p).await {
             warn(state, &p.slug, format!("GitHub poll of {} failed: {e:#}", p.repo)).await;
@@ -90,7 +90,7 @@ pub async fn poll_project(state: &AppState, p: &projects::Project) -> anyhow::Re
                     |r| r.get(0),
                 )?;
                 if !told {
-                    records::event(c, Some(pid), None, "pr.not_followed", &line, prs::GITHUB)?;
+                    records::sync::event(c, Some(pid), None, "pr.not_followed", &line, prs::GITHUB)?;
                     new.push(line);
                 }
             }
@@ -116,7 +116,7 @@ pub async fn poll_project(state: &AppState, p: &projects::Project) -> anyhow::Re
     let known_open: Vec<(i64, String)> = state
         .db
         .call(move |c| {
-            let open = records::query(
+            let open = records::sync::query(
                 c,
                 &Query {
                     project_id: Some(pid),
@@ -189,13 +189,13 @@ pub async fn check_pushed_tags(state: &AppState) -> anyhow::Result<()> {
     let waiting = state
         .db
         .call(|c| {
-            let list = records::query(
+            let list = records::sync::query(
                 c,
                 &Query { kinds: vec![Kind::Release], states: vec!["waiting".into()], limit: 0, ..Default::default() },
             )?;
             let mut out = Vec::new();
             for r in list.into_iter().filter(|r| !r.str("tag").is_empty()) {
-                let repo = projects::get_by_id(c, r.project_id)?.repo.trim().to_owned();
+                let repo = projects::sync::get_by_id(c, r.project_id)?.repo.trim().to_owned();
                 if projects::looks_like_repo(&repo) {
                     out.push((repo, r));
                 }
@@ -214,7 +214,7 @@ pub async fn check_pushed_tags(state: &AppState) -> anyhow::Result<()> {
                         // Still waiting: a press may have finished meanwhile. And not while its
                         // Push tag button runs: that tag is the button's, and its `finish` marks
                         // the release in a moment (this would call it "pushed outside AgentFlow").
-                        let r = records::get(c, r.id)?;
+                        let r = records::sync::get(c, r.id)?;
                         let pressed: bool = c.query_row(
                             "SELECT EXISTS (SELECT 1 FROM actions WHERE record_id = ?1 AND kind = 'tag' AND state = 'running')",
                             [r.id],
@@ -222,7 +222,7 @@ pub async fn check_pushed_tags(state: &AppState) -> anyhow::Result<()> {
                         )?;
                         if r.state == "waiting" && !pressed {
                             crate::actions::mark_tagged(c, &r, prs::GITHUB)?;
-                            records::event(
+                            records::sync::event(
                                 c,
                                 Some(r.project_id),
                                 Some(r.id),
@@ -246,7 +246,7 @@ async fn check_releases(state: &AppState) -> anyhow::Result<()> {
     let ready = state
         .db
         .write(|c| {
-            let waiting = records::query(
+            let waiting = records::sync::query(
                 c,
                 &Query { kinds: vec![Kind::Release], states: vec!["waiting".into()], limit: 0, ..Default::default() },
             )?;
@@ -258,10 +258,14 @@ async fn check_releases(state: &AppState) -> anyhow::Result<()> {
                 }
                 let mut data = serde_json::Map::new();
                 data.insert("notified_ready".into(), true.into());
-                let (r, _) =
-                    records::update(c, &r, prs::GITHUB, records::Patch { data, quiet: true, ..Default::default() })?;
-                let name = projects::get_by_id(c, r.project_id)?.name;
-                records::event(
+                let (r, _) = records::sync::update(
+                    c,
+                    &r,
+                    prs::GITHUB,
+                    records::Patch { data, quiet: true, ..Default::default() },
+                )?;
+                let name = projects::sync::get_by_id(c, r.project_id)?.name;
+                records::sync::event(
                     c,
                     Some(r.project_id),
                     Some(r.id),
@@ -300,7 +304,7 @@ pub async fn poll_contributions(state: &AppState) -> anyhow::Result<()> {
             // drafted a reply (or the owner sent one) since the list was read.
             Ok(info) => state
                 .db
-                .write(move |c| crate::contributions::update(c, &records::get(c, r.id)?, &info))
+                .write(move |c| crate::contributions::update(c, &records::sync::get(c, r.id)?, &info))
                 .await
                 .map(|_| ()),
             Err(e) => Err(e),

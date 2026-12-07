@@ -246,7 +246,7 @@ async fn wait(
     let record_ref = match q.record.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
         Some(r) => {
             let (r, s) = (r.to_owned(), slug.clone());
-            match state.db.call(move |c| records::find_str(c, &r, Some(&s))).await {
+            match state.db.call(move |c| records::sync::find_str(c, &r, Some(&s))).await {
                 Ok(rec) => Some(rec.ref_id),
                 Err(e) => return (StatusCode::NOT_FOUND, Json(json!({"error": format!("{e:#}")}))).into_response(),
             }
@@ -266,7 +266,7 @@ async fn wait(
                     events.clear();
                 }
                 if let Some(last) = events.last() {
-                    waiting::set_cursor(c, project_id, last.seq)?;
+                    waiting::sync::set_cursor(c, project_id, last.seq)?;
                 }
                 Ok(events)
             })

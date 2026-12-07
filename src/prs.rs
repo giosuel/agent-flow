@@ -42,7 +42,7 @@ pub fn sync(
         "closed" => "closed",
         _ => "open",
     };
-    let existing = records::try_find(
+    let existing = records::sync::try_find(
         conn,
         &records::RecordRef { project: Some(project.slug.clone()), kind: Kind::Pr, number: info.number },
         None,
@@ -79,7 +79,7 @@ pub fn sync(
     data.insert("ci".into(), info.ci.clone().into());
 
     let Some(old) = existing else {
-        let r = records::create(
+        let r = records::sync::create(
             conn,
             project.id,
             author,
@@ -119,7 +119,7 @@ pub fn sync(
     };
     // The revision keeps what changed; the events below say what matters (merged, closed, CI).
     let quiet = true;
-    let (r, _) = records::update(
+    let (r, _) = records::sync::update(
         conn,
         &old,
         author,
@@ -146,7 +146,7 @@ fn announce(conn: &Connection, project: &Project, r: &Record, result: &SyncResul
         ),
     ] {
         if happened {
-            records::event(conn, Some(project.id), Some(r.id), kind, &what, author)?;
+            records::sync::event(conn, Some(project.id), Some(r.id), kind, &what, author)?;
         }
     }
     if result.merged {
@@ -163,7 +163,7 @@ fn tell_stacked(conn: &Connection, project: &Project, merged: &Record, author: &
     if head.is_empty() || is_main_branch(head) || merged.data.get("fork").and_then(Value::as_bool).unwrap_or(false) {
         return Ok(());
     }
-    let open = records::query(
+    let open = records::sync::query(
         conn,
         &Query {
             project_id: Some(project.id),
@@ -174,7 +174,7 @@ fn tell_stacked(conn: &Connection, project: &Project, merged: &Record, author: &
         },
     )?;
     for r in open.iter().filter(|r| r.str("base") == head && r.id != merged.id) {
-        records::event(
+        records::sync::event(
             conn,
             Some(project.id),
             Some(r.id),
@@ -400,8 +400,8 @@ fn link_by_branch(conn: &Connection, project_id: i64, pr: &Record, head: &str, a
     let ids: Vec<i64> =
         stmt.query_map(rusqlite::params![project_id, head, pr.id], |r| r.get(0))?.collect::<Result<_, _>>()?;
     for id in ids {
-        let t = records::get(conn, id)?;
-        records::link(conn, pr, &t, "implements", author)?;
+        let t = records::sync::get(conn, id)?;
+        records::sync::link(conn, pr, &t, "implements", author)?;
     }
     Ok(())
 }
@@ -445,7 +445,7 @@ pub struct Ordered {
 /// Open PRs in merge order: a PR based on another PR's branch comes after it. Independent stacks
 /// follow each other by their lowest number.
 pub fn merge_order(conn: &Connection, project_id: i64) -> anyhow::Result<Vec<Ordered>> {
-    let mut open = records::query(
+    let mut open = records::sync::query(
         conn,
         &Query {
             project_id: Some(project_id),
@@ -471,7 +471,7 @@ pub fn merge_order(conn: &Connection, project_id: i64) -> anyhow::Result<Vec<Ord
     // A PR based on a merged PR's branch isn't on main: GitHub moves it onto the merged PR's base
     // only when the branch is deleted, which merging on GitHub doesn't do by itself, and merging it
     // as it is merges it into that branch (03-3, T-171). Which PR merged the branch says what to do.
-    let mut merged = records::query(
+    let mut merged = records::sync::query(
         conn,
         &Query {
             project_id: Some(project_id),
@@ -596,7 +596,7 @@ pub fn release_ready(c: &Connection, r: &Record) -> anyhow::Result<bool> {
         .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
         .unwrap_or_default();
     for w in waits {
-        if records::find_str(c, &w, None)?.state != "merged" {
+        if records::sync::find_str(c, &w, None)?.state != "merged" {
             return Ok(false);
         }
     }
@@ -619,7 +619,7 @@ pub fn import(
     let caught_up = crate::waiting::unread_count(&tx, p.id, &p.slug)? == 0;
     let mut added = Vec::new();
     for info in wanted {
-        let exists = crate::records::try_find(
+        let exists = crate::records::sync::try_find(
             &tx,
             &crate::records::RecordRef {
                 project: Some(p.slug.clone()),
@@ -636,7 +636,7 @@ pub fn import(
     }
     if caught_up {
         let latest: i64 = tx.query_row("SELECT coalesce(max(seq), 0) FROM events", [], |r| r.get(0))?;
-        crate::waiting::set_cursor(&tx, p.id, latest)?;
+        crate::waiting::sync::set_cursor(&tx, p.id, latest)?;
     }
     let linked: i64 = tx.query_row(
         "SELECT count(*) FROM links l JOIN records r ON r.id = l.from_id
@@ -645,7 +645,7 @@ pub fn import(
         |r| r.get(0),
     )?;
     if !added.is_empty() {
-        crate::records::event(
+        crate::records::sync::event(
             &tx,
             Some(p.id),
             None,
@@ -729,7 +729,7 @@ mod tests {
     fn a_pr_on_a_side_branch_isnt_mergeable() {
         let db = Db::open_memory();
         db.call_blocking(|c| {
-            let p = crate::projects::create(c, "v", "V", "t")?;
+            let p = crate::projects::sync::create(c, "v", "V", "t")?;
             sync(c, &p, "o/r", &pr(60, "some-branch", "b60"), "poller")?;
             sync(c, &p, "o/r", &pr(61, "main", "b61"), "poller")?;
             sync(c, &p, "o/r", &pr(62, "b61", "b62"), "poller")?;
@@ -752,7 +752,7 @@ mod tests {
     fn a_fork_pr_is_the_base_of_no_other_pr() {
         let db = Db::open_memory();
         db.call_blocking(|c| {
-            let p = crate::projects::create(c, "v", "V", "t")?;
+            let p = crate::projects::sync::create(c, "v", "V", "t")?;
             let mut from_main = pr(5, "main", "main");
             from_main.fork = true;
             let mut patch = pr(6, "main", "patch-1");
@@ -764,7 +764,7 @@ mod tests {
             let order = merge_order(c, p.id)?;
             let after = |n: i64| order.iter().find(|o| o.record.number == n).unwrap().after;
             assert_eq!((after(7), after(8)), (None, None), "#7 is based on main, #8 on a branch of this repository");
-            assert_eq!(records::find_str(c, "v/PR-5", None)?.data["fork"], true);
+            assert_eq!(records::sync::find_str(c, "v/PR-5", None)?.data["fork"], true);
             Ok(())
         })
         .unwrap();
@@ -777,7 +777,7 @@ mod tests {
     fn a_pr_left_on_a_merged_branch_is_not_ready() {
         let db = Db::open_memory();
         db.call_blocking(|c| {
-            let p = crate::projects::create(c, "v", "V", "t")?;
+            let p = crate::projects::sync::create(c, "v", "V", "t")?;
             sync(c, &p, "o/r", &pr(10, "main", "b10"), "poller")?;
             sync(c, &p, "o/r", &pr(11, "b10", "b11"), "poller")?;
             let mut merged = pr(10, "main", "b10");
@@ -787,7 +787,7 @@ mod tests {
                 Ok(merge_order(c, p.id)?.into_iter().find(|o| o.record.number == 11).unwrap())
             };
             assert_eq!(ready_in_order(&eleven(c)?).unwrap_err(), "based on b10 (merged in #10): retarget it to main");
-            let events = records::recent_events(c, Some(p.id), 10)?;
+            let events = records::sync::recent_events(c, Some(p.id), 10)?;
             assert!(
                 events.iter().any(|e| e.kind == "pr.retarget" && e.summary.contains("`gh pr edit 11 --base main`")),
                 "{events:?}"
@@ -807,7 +807,7 @@ mod tests {
     fn a_pr_with_problems_from_the_start_reaches_the_agent() {
         let db = Db::open_memory();
         db.call_blocking(|c| {
-            let p = crate::projects::create(c, "v", "V", "t")?;
+            let p = crate::projects::sync::create(c, "v", "V", "t")?;
             let troubled = |n: i64, draft: bool| {
                 let mut info = pr(n, "main", &format!("b{n}"));
                 (info.mergeable, info.ci, info.draft) = ("conflicting".into(), "failing".into(), draft);
@@ -817,7 +817,7 @@ mod tests {
             sync(c, &p, "o/r", &troubled(48, false), "poller")?;
             sync(c, &p, "o/r", &troubled(49, true), "poller")?;
             sync(c, &p, "o/r", &troubled(50, false), "import")?;
-            let mut told: Vec<String> = records::recent_events(c, Some(p.id), 20)?
+            let mut told: Vec<String> = records::sync::recent_events(c, Some(p.id), 20)?
                 .into_iter()
                 .filter(|e| ["pr.ci_failed", "pr.conflicting"].contains(&e.kind.as_str()))
                 .map(|e| e.summary)
@@ -836,7 +836,7 @@ mod tests {
     fn a_conflict_stays_while_github_checks_again() {
         let db = Db::open_memory();
         db.call_blocking(|c| {
-            let p = crate::projects::create(c, "v", "V", "t")?;
+            let p = crate::projects::sync::create(c, "v", "V", "t")?;
             let at = |mergeable: &str| {
                 let mut info = pr(48, "main", "b48");
                 info.mergeable = mergeable.into();
@@ -862,7 +862,7 @@ mod tests {
     fn a_pr_of_another_repository_doesnt_overwrite_the_record() {
         let db = Db::open_memory();
         db.call_blocking(|c| {
-            let p = crate::projects::create(c, "v", "V", "t")?;
+            let p = crate::projects::sync::create(c, "v", "V", "t")?;
             let mut old = pr(12, "main", "undo");
             (old.title, old.state) = ("Undo".into(), "merged".into());
             let (was, _) = sync(c, &p, "giosuel/old", &old, "poller")?;
@@ -870,7 +870,7 @@ mod tests {
             new.title = "Redo".into();
             let err = sync(c, &p, "giosuel/new", &new, "poller").unwrap_err().to_string();
             assert!(err.contains("giosuel/new#12 isn't followed"), "{err}");
-            let now = records::get(c, was.id)?;
+            let now = records::sync::get(c, was.id)?;
             assert_eq!((now.title.as_str(), now.state.as_str(), now.str("repo")), ("Undo", "merged", "giosuel/old"));
 
             sync(c, &p, "giosuel/old", &pr(13, "main", "b13"), "poller")?;
@@ -903,10 +903,10 @@ mod tests {
     fn prs_are_merged_on_github_and_conflicts_reach_the_agent() {
         let db = Db::open_memory();
         db.call_blocking(|c| {
-            let p = crate::projects::create(c, "v", "V", "t")?;
+            let p = crate::projects::sync::create(c, "v", "V", "t")?;
             let patch = crate::projects::ProjectPatch { repo: Some("o/r".into()), ..Default::default() };
-            crate::projects::update(c, p.id, &patch, "owner")?;
-            let p = crate::projects::get_by_id(c, p.id)?;
+            crate::projects::sync::update(c, p.id, &patch, "owner")?;
+            let p = crate::projects::sync::get_by_id(c, p.id)?;
             let (r, _) = sync(c, &p, "o/r", &pr(48, "main", "b48"), "poller")?;
             assert!(crate::actions::for_record(c, r.id)?.is_empty(), "no Merge button (Q-37)");
             // One from before is withdrawn when the PR syncs.
@@ -926,7 +926,7 @@ mod tests {
             assert!(done.conflicted);
             let (_, again) = sync(c, &p, "o/r", &conflicting, "poller")?;
             assert!(!again.conflicted, "once");
-            let events = records::recent_events(c, Some(p.id), 10)?;
+            let events = records::sync::recent_events(c, Some(p.id), 10)?;
             assert!(
                 events
                     .iter()
@@ -943,7 +943,7 @@ mod tests {
     fn sync_and_merge_order() {
         let db = Db::open_memory();
         db.call_blocking(|c| {
-            let p = crate::projects::create(c, "v", "V", "t")?;
+            let p = crate::projects::sync::create(c, "v", "V", "t")?;
             // A stack 48 ← 49 ← 50, and an independent 51 on main.
             for (n, base, head) in [(49, "b48", "b49"), (48, "main", "b48"), (50, "b49", "b50"), (51, "main", "b51")] {
                 let (r, res) = sync(c, &p, "o/r", &pr(n, base, head), "poller")?;
@@ -955,7 +955,7 @@ mod tests {
             assert_eq!(order, [(48, None), (49, Some(48)), (50, Some(49)), (51, None)]);
 
             // Ready once it isn't a draft on GitHub (the only say in it, D-233); then CI and conflicts decide.
-            let r48 = records::find_str(c, "v/PR-48", None)?;
+            let r48 = records::sync::find_str(c, "v/PR-48", None)?;
             assert!(merge_ready(&r48).is_ok());
             let mut draft = pr(48, "main", "b48");
             draft.draft = true;
