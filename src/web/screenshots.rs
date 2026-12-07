@@ -110,12 +110,13 @@ async fn upload(
     let (tmp2, dd) = (tmp.clone(), data_dir.clone());
     let created = state
         .db
-        .call(move |c| {
-            let project = crate::mcp::target_project(c, &a, q.project.as_deref(), true)?;
+        .run(async move |c| {
+            let project = crate::mcp::target_project(c, &a, q.project.as_deref(), true).await?;
             let shows = match q.record.trim() {
                 "" => None,
                 r => Some(
-                    records::try_find(c, &RecordRef::parse(r)?, Some(&project.slug))?
+                    records::try_find(c, &RecordRef::parse(r)?, Some(&project.slug))
+                        .await?
                         .filter(|r| r.project_id == project.id)
                         .ok_or_else(|| anyhow::anyhow!("{} has no record {r}", project.slug))?,
                 ),
@@ -146,16 +147,17 @@ async fn upload(
                     data,
                     ..Default::default()
                 },
-            )?;
+            )
+            .await?;
             let to = screenshots::path(&dd, &project.slug, r.number, ext);
             std::fs::create_dir_all(to.parent().unwrap_or(&dd))?;
             if let Err(e) = std::fs::rename(&tmp2, &to) {
                 let patch = records::Patch { state: Some("withdrawn".into()), ..Default::default() };
-                records::update(c, &r, &a.name(), patch)?;
+                records::update(c, &r, &a.name(), patch).await?;
                 return Err(e.into());
             }
             if let Some(target) = &shows {
-                records::link(c, &r, target, "shows", &a.name())?;
+                records::link(c, &r, target, "shows", &a.name()).await?;
             }
             Ok(r)
         })
@@ -187,9 +189,9 @@ async fn image(
     let s = slug.clone();
     let found = state
         .db
-        .call(move |c| {
+        .run(async move |c| {
             let Ok(rref) = RecordRef::parse(&format!("{s}/{id}")) else { return Ok(None) };
-            Ok(records::try_find(c, &rref, None)?.filter(|r| r.kind == Kind::Screenshot))
+            Ok(records::try_find(c, &rref, None).await?.filter(|r| r.kind == Kind::Screenshot))
         })
         .await;
     let Ok(Some(r)) = found else { return StatusCode::NOT_FOUND.into_response() };
@@ -225,9 +227,9 @@ async fn set_state(
     let (s, i, st, who) = (slug.clone(), id.clone(), f.state.clone(), actor.name());
     let done = state
         .db
-        .call(move |c| {
+        .run(async move |c| {
             screenshots::check_mockup_state(&st)?;
-            let r = records::find(c, &RecordRef::parse(&format!("{s}/{i}"))?, None)?;
+            let r = records::find(c, &RecordRef::parse(&format!("{s}/{i}"))?, None).await?;
             if r.kind != Kind::Screenshot {
                 anyhow::bail!("not a screenshot");
             }
@@ -238,7 +240,8 @@ async fn set_state(
                 &r,
                 &who,
                 records::Patch { data, note: format!("the owner set it {st}"), ..Default::default() },
-            )?;
+            )
+            .await?;
             Ok(r)
         })
         .await;

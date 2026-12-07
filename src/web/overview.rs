@@ -3,10 +3,10 @@
 //! be good, a quick recap of today's usage maybe"; layout A, D-212): the plan's windows, today's
 //! usage, the machine, and the agents and build servers. Each tile opens its page.
 
-use rusqlite::Connection;
-
 use crate::plan::{FIVE_HOURS, WEEK};
 use crate::prices::dollars;
+use crate::q;
+use crate::sql::Conn;
 use crate::tz::Tz;
 use crate::usage::{self, Tokens};
 
@@ -70,13 +70,13 @@ fn sum(rows: &[(Option<i64>, i64, Tokens)]) -> Tokens {
 }
 
 /// Everything from the database; the machine's own numbers are added by [`with_machine`].
-pub fn load(c: &Connection, now: i64, tz: &Tz, online: usize, agents: usize) -> anyhow::Result<Overview> {
+pub async fn load(c: &mut Conn, now: i64, tz: &Tz, online: usize, agents: usize) -> anyhow::Result<Overview> {
     // The plan's windows, with where their time is.
     let mut plan = Vec::new();
     let (mut plan_big, mut plan_sub) = (String::new(), String::new());
-    if let Some(s) = crate::plan::latest(c)? {
+    if let Some(s) = crate::plan::latest(c).await? {
         // The week's % is its pace's (the highest sample), as on Usage (04-2).
-        let pace = crate::plan::week_pace(c, now)?;
+        let pace = crate::plan::week_pace(c, now).await?;
         for (label, pct, reset, len) in
             [("5 hours", s.five_pct, s.five_reset, FIVE_HOURS), ("Week", s.week_pct, s.week_reset, WEEK)]
         {
@@ -124,17 +124,17 @@ pub fn load(c: &Connection, now: i64, tz: &Tz, online: usize, agents: usize) -> 
     // Today, from midnight in the owner's time zone (D-212), and a usual day of the last two weeks.
     let days = tz.days(now, 15);
     let (today_from, end) = (days[14], days[15]);
-    let rows = usage::per_project(c, today_from, end)?;
+    let rows = usage::per_project(c, today_from, end).await?;
     let today = sum(&rows);
     let mut daily: Vec<f64> = Vec::new();
     for w in days[..15].windows(2) {
-        let d = sum(&usage::per_project(c, w[0], w[1])?).usd();
+        let d = sum(&usage::per_project(c, w[0], w[1]).await?).usd();
         if d > 0.0 {
             daily.push(d);
         }
     }
     let typical = crate::plan::median(daily).map(|d| format!("a day ≈ {} lately", dollars(d))).unwrap_or_default();
-    let projects = crate::projects::list(c)?;
+    let projects = crate::projects::list(c).await?;
     // Each project keeps its colour from Usage and Machine (charts::colors: by project, never by
     // rank; N-20 #5: it took its rank's colour here).
     let colors = super::charts::colors(projects.iter().map(|p| (p.id, p.slug.as_str())));
@@ -158,20 +158,25 @@ pub fn load(c: &Connection, now: i64, tz: &Tz, online: usize, agents: usize) -> 
 
     // Build servers: online or not, and the job each runs.
     let mut builders = Vec::new();
-    for b in crate::remote::load_servers(c)? {
-        let job: Option<(String, String)> = c
-            .query_row(
-                "SELECT j.command, p.slug FROM remote_jobs j JOIN projects p ON p.id = j.project_id
+    for b in crate::remote::load_servers(c).await? {
+        let job: Option<(String, String)> = q!(
+            "SELECT j.command, p.slug FROM remote_jobs j JOIN projects p ON p.id = j.project_id
                  WHERE j.server = ?1 AND j.state = 'running' ORDER BY j.id DESC LIMIT 1",
-                [&b.name],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .ok();
-        let waiting: i64 = c.query_row(
+            &b.name
+        )
+        .row(c)
+        .await
+        .and_then(|r| -> anyhow::Result<_> {
+            let r = &r;
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .ok();
+        let waiting: i64 = q!(
             "SELECT count(*) FROM remote_jobs WHERE server = ?1 AND state IN ('queued', 'running', 'paused')",
-            [&b.name],
-            |r| r.get(0),
-        )?;
+            &b.name
+        )
+        .one(c)
+        .await?;
         let online = crate::builders::hub().is_online(&b.name);
         let job = match job {
             Some((cmd, slug)) => {
@@ -187,7 +192,7 @@ pub fn load(c: &Connection, now: i64, tz: &Tz, online: usize, agents: usize) -> 
     }
 
     // CPU over the last hour: 24 bars of 2.5 minutes.
-    let mins = crate::machine::totals_since(c, now - 3_600_000)?;
+    let mins = crate::machine::totals_since(c, now - 3_600_000).await?;
     let mut buckets = [0.0f64; 24];
     for t in &mins {
         let i = (((t.at - (now - 3_600_000)) / 150_000) as usize).min(23);

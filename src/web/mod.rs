@@ -305,14 +305,14 @@ pub async fn serve(state: AppState) -> anyhow::Result<()> {
         env!("APP_VERSION"),
         state.config.public_url
     );
-    let recovered = state.db.call(|c| crate::actions::recover_interrupted(c)).await?;
+    let recovered = state.db.run(async |c| crate::actions::recover_interrupted(c).await).await?;
     // The handbook: brought in once from the old ai-handbook checkout, then written out as files.
     let (data, from) = (state.config.data_dir(), state.config.handbook_dir());
     match state
         .db
-        .call(move |c| {
-            let n = crate::handbook::import(c, &from)?;
-            crate::handbook::mirror(c, &data)?;
+        .run(async move |c| {
+            let n = crate::handbook::import(c, &from).await?;
+            crate::handbook::mirror(c, &data).await?;
             Ok(n)
         })
         .await
@@ -322,13 +322,13 @@ pub async fn serve(state: AppState) -> anyhow::Result<()> {
         Err(e) => tracing::warn!("handbook: {e:#}"),
     }
     // Subagent runs from before their model was read get it from the usage records (D-228).
-    match state.db.call(|c| crate::sessionlog::backfill_models(c)).await {
+    match state.db.run(async |c| crate::sessionlog::backfill_models(c).await).await {
         Ok(0) => {}
         Ok(n) => tracing::info!("session log: the model of {n} earlier subagent run(s) filled in"),
         Err(e) => tracing::warn!("session log: filling in models failed: {e:#}"),
     }
     // Sessions a stray title had named "\\" get their name back (see crate::sessionlog::is_name).
-    match state.db.call(|c| crate::sessionlog::repair_names(c)).await {
+    match state.db.run(async |c| crate::sessionlog::repair_names(c).await).await {
         Ok(0) => {}
         Ok(n) => tracing::info!("session log: {n} session name(s) repaired"),
         Err(e) => tracing::warn!("session log: repairing names failed: {e:#}"),
@@ -337,7 +337,7 @@ pub async fn serve(state: AppState) -> anyhow::Result<()> {
         tracing::warn!("{recovered} button(s) were running when AgentFlow stopped; marked failed");
     }
     // Drafts that were being sent: back with the owner, who looks on GitHub first (T-172).
-    match state.db.call(crate::outgoing::recover_interrupted).await {
+    match state.db.run(async |c| crate::outgoing::recover_interrupted(c).await).await {
         Ok(0) => {}
         Ok(n) => tracing::warn!("{n} draft(s) were being sent when AgentFlow stopped; back with the owner"),
         Err(e) => tracing::warn!("drafts being sent when AgentFlow stopped: {e:#}"),
@@ -355,8 +355,8 @@ pub async fn serve(state: AppState) -> anyhow::Result<()> {
         let data = state.config.data_dir();
         let _ = state
             .db
-            .call(move |c| {
-                crate::secrets::load_all(c, &data);
+            .run(async move |c| {
+                crate::secrets::load_all(c, &data).await;
                 Ok(())
             })
             .await;
@@ -451,7 +451,7 @@ async fn usage_round(state: &AppState) -> anyhow::Result<crate::usage::Stats> {
     let mut stats = crate::usage::Stats::default();
     for path in files {
         let p = path.clone();
-        let (offset, first_at) = state.db.call(move |c| crate::usage::file_state(c, &p)).await?;
+        let (offset, first_at) = state.db.run(async move |c| crate::usage::file_state(c, &p).await).await?;
         let shown = path.display().to_string();
         let job = Job::ReadTranscript { root: root.clone(), path, offset, first_at };
         let read: Option<crate::usage::Read> = match run_async(job).await {
@@ -468,14 +468,14 @@ async fn usage_round(state: &AppState) -> anyhow::Result<crate::usage::Stats> {
             }
         };
         if let Some(read) = read {
-            let n = state.db.call(move |c| crate::usage::store(c, &read)).await?;
+            let n = state.db.run(async move |c| crate::usage::store(c, &read).await).await?;
             if n > 0 {
                 stats.files += 1;
                 stats.calls += n;
             }
         }
     }
-    state.db.call(|c| crate::usage::assign_projects(c)).await?;
+    state.db.run(async |c| crate::usage::assign_projects(c).await).await?;
     Ok(stats)
 }
 
@@ -489,8 +489,8 @@ fn spawn_archiver(state: AppState) {
             tick.tick().await;
             let data = state.config.data_dir();
             let now = crate::util::now_ms();
-            let _ = state.db.call(|c| crate::notifications::purge(c)).await;
-            match state.db.call(move |c| crate::logview::archive_old_reads(c, &data, now)).await {
+            let _ = state.db.run(async |c| crate::notifications::purge(c).await).await;
+            match state.db.run(async move |c| crate::logview::archive_old_reads(c, &data, now).await).await {
                 Ok(0) => {}
                 Ok(n) => tracing::info!("archived {n} reads older than 90 days"),
                 Err(e) => tracing::warn!("archiving old reads: {e:#}"),
@@ -509,7 +509,7 @@ fn spawn_archiver(state: AppState) {
                 tracing::info!("removed {n} unused blobs ({} MB) and {results} old jobs' results", bytes >> 20);
             }
             let data = state.config.data_dir();
-            match state.db.call(move |c| crate::remote::remove_old_output(c, &data, now)).await {
+            match state.db.run(async move |c| crate::remote::remove_old_output(c, &data, now).await).await {
                 Ok(0) => {}
                 Ok(n) => tracing::info!("removed the output of {n} jobs that ended a month ago"),
                 Err(e) => tracing::warn!("removing old jobs' output: {e:#}"),
@@ -637,12 +637,12 @@ async fn authenticate(State(state): State<AppState>, jar: CookieJar, mut req: Re
     let from = ip.clone();
     let looked_up = state
         .db
-        .call(move |c| match (bearer, cookie) {
-            (Some(token), _) => auth::token_lookup(c, &token, &from).map(|a| match a {
+        .run(async move |c| match (bearer, cookie) {
+            (Some(token), _) => auth::token_lookup(c, &token, &from).await.map(|a| match a {
                 Some((actor, elsewhere)) => (Some(actor), true, elsewhere),
                 None => (None, true, None),
             }),
-            (None, Some(secret)) => auth::session_actor(c, &secret, &limits).map(|a| (a, false, None)),
+            (None, Some(secret)) => auth::session_actor(c, &secret, &limits).await.map(|a| (a, false, None)),
             (None, None) => Ok((None, false, None)),
         })
         .await;

@@ -124,11 +124,12 @@ async fn page(
     let s = slug.clone();
     let (p, d, history, old, sections) = state
         .db
-        .call(move |c| {
-            let p = crate::projects::require(c, &s)?;
-            let d = projectdoc::get(c, p.id)?;
+        .run(async move |c| {
+            let p = crate::projects::require(c, &s).await?;
+            let d = projectdoc::get(c, p.id).await?;
             let history = if q.history == Some(1) {
-                projectdoc::revisions(c, p.id, 50)?
+                projectdoc::revisions(c, p.id, 50)
+                    .await?
                     .into_iter()
                     .map(|r| RevRow { rev: r.rev, when: tz.short(r.at), who: r.author, what: r.what })
                     .collect()
@@ -136,7 +137,7 @@ async fn page(
                 Vec::new()
             };
             let old = match q.rev {
-                Some(r) if r > 0 && r < d.rev => projectdoc::revision_text(c, p.id, r)?.map(|t| (r, t)),
+                Some(r) if r > 0 && r < d.rev => projectdoc::revision_text(c, p.id, r).await?.map(|t| (r, t)),
                 _ => None,
             };
             // The ids of both versions shown, looked up together.
@@ -144,7 +145,8 @@ async fn page(
                 c,
                 Some(&p.slug),
                 &[&d.text, old.as_ref().map(|(_, t)| t.as_str()).unwrap_or("")],
-            )?;
+            )
+            .await?;
             let old = old.map(|(r, t)| (r, section_views(&t, &mentions)));
             let sections = section_views(&d.text, &mentions);
             Ok((p, d, history, old, sections))
@@ -198,9 +200,9 @@ async fn save(
         // One write, like the agent's edit_project_doc: read outside it, an edit of the agent's
         // landing between the read and the save was overwritten by text merged against the
         // older document.
-        .write(move |c| {
-            let p = crate::projects::require(c, &s)?;
-            let cur = projectdoc::get(c, p.id)?;
+        .run_write(async move |c| {
+            let p = crate::projects::require(c, &s).await?;
+            let cur = projectdoc::get(c, p.id).await?;
             let (text, taken) = if f.base_rev == cur.rev {
                 (mine2, Vec::new())
             } else {
@@ -208,7 +210,7 @@ async fn save(
                 let base = if f.base_rev <= 0 {
                     String::new()
                 } else {
-                    projectdoc::revision_text(c, p.id, f.base_rev)?.unwrap_or_default()
+                    projectdoc::revision_text(c, p.id, f.base_rev).await?.unwrap_or_default()
                 };
                 let m = projectdoc::merge(&base, &cur.text, &mine2);
                 if !m.conflicts.is_empty() {
@@ -220,7 +222,7 @@ async fn save(
                 w if w.is_empty() => "the whole document".to_owned(),
                 w => w,
             };
-            match projectdoc::set(c, p.id, &text, &by, &format!("edited {what}")) {
+            match projectdoc::set(c, p.id, &text, &by, &format!("edited {what}")).await {
                 Ok((_, true)) => Ok(Saved::Done("saved", what, taken.join(", "))),
                 Ok((_, false)) => Ok(Saved::Done("same", what, String::new())),
                 Err(e) if e.to_string().contains("KB") => Ok(Saved::Big(cur)),
@@ -288,7 +290,7 @@ async fn editor_again(
 ) -> AppResult<Response> {
     let now = now_ms();
     let s = slug.to_owned();
-    let p = state.db.call(move |c| crate::projects::require(c, &s)).await?;
+    let p = state.db.run(async move |c| crate::projects::require(c, &s).await).await?;
     // The text is the owner's and isn't saved: leaving asks before it's dropped (06-7).
     let editor = doc_editor(&p.slug, text, cur.rev, MdEditor::conflicts_of(conflicts), cur.author.clone(), true);
     render(DocPage {
@@ -335,14 +337,14 @@ async fn rev(
     actor.require_owner()?;
     let v = state
         .db
-        .call(move |c| {
-            let p = crate::projects::require(c, &slug)?;
-            let d = projectdoc::get(c, p.id)?;
+        .run(async move |c| {
+            let p = crate::projects::require(c, &slug).await?;
+            let d = projectdoc::get(c, p.id).await?;
             let changed = if d.rev > q.since {
                 let base = if q.since <= 0 {
                     String::new()
                 } else {
-                    projectdoc::revision_text(c, p.id, q.since)?.unwrap_or_default()
+                    projectdoc::revision_text(c, p.id, q.since).await?.unwrap_or_default()
                 };
                 projectdoc::changed_sections(&base, &d.text)
             } else {

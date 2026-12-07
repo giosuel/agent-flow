@@ -1,6 +1,7 @@
 //! Test builds: from the agent to the owner, and feedback back.
 
 use super::*;
+use crate::q;
 
 #[tokio::test]
 async fn a_build_goes_from_agent_to_owner_and_feedback_comes_back() {
@@ -298,7 +299,7 @@ async fn older_builds_move_over_with_their_number_and_date() {
         s.http.get(s.url("/api/builds/imaginarium")).bearer_auth(&device).send().await.unwrap().json().await.unwrap();
     let numbers: Vec<i64> = list["builds"].as_array().unwrap().iter().map(|b| b["number"].as_i64().unwrap()).collect();
     assert_eq!(numbers, [63, 5]);
-    let old = s.state.db.call(|c| crate::records::find_str(c, "imaginarium/B-5", None)).await.unwrap();
+    let old = s.state.db.run(async |c| crate::records::find_str(c, "imaginarium/B-5", None).await).await.unwrap();
     assert_eq!(old.created_at, 1_793_010_480_000, "2026-10-26 10:28 UTC");
     let res: Value = post("commit=a1b2c3d&branch=main".into()).await.unwrap().json().await.unwrap();
     assert_eq!(res["number"], 64, "{res}");
@@ -344,7 +345,7 @@ async fn older_builds_move_over_with_their_number_and_date() {
     let tests: i64 = s
         .state
         .db
-        .call(|c| Ok(c.query_row("SELECT count(*) FROM records WHERE kind = 'test'", [], |r| r.get(0))?))
+        .run(async |c| Ok(q!("SELECT count(*) FROM records WHERE kind = 'test'").one(c).await?))
         .await
         .unwrap();
     assert_eq!(tests, 0);

@@ -14,6 +14,7 @@ use crate::activity::{self, Action, Entry, Via};
 use crate::auth::Actor;
 use crate::notes;
 use crate::records::{self, Kind, NewRecord, Patch, RecordRef};
+use crate::sql::Conn;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -96,8 +97,8 @@ async fn upload(
     let filename: String = q.filename.chars().filter(|c| !c.is_control()).take(120).collect();
     let created = state
         .db
-        .call(move |c| {
-            let project = crate::mcp::target_project(c, &a, None, true)?;
+        .run(async move |c| {
+            let project = crate::mcp::target_project(c, &a, None, true).await?;
             let mut data = Map::new();
             if let Some(cat) = &category {
                 data.insert("category".into(), cat.clone().into());
@@ -113,8 +114,8 @@ async fn upload(
             // takes the write lock as it begins: a second new version of the same note at once
             // waits, and reads the number this one took (NEW-2, 07-4).
             if !q.replaces.trim().is_empty() {
-                let tx = c.transaction()?;
-                let old = records::find_str(&tx, q.replaces.trim(), Some(&project.slug))?;
+                let mut tx = crate::sql::tx(c).await?;
+                let old = records::find_str(&mut tx, q.replaces.trim(), Some(&project.slug)).await?;
                 if old.kind != Kind::Note || old.project_id != project.id {
                     anyhow::bail!("{} isn't a note of {}", old.short_id(), project.slug);
                 }
@@ -145,7 +146,7 @@ async fn upload(
                 let patch =
                     Patch { title, data, note: format!("new version of the file ({filename})"), ..Default::default() };
                 // The record first, then the file: a refused update leaves both as they were.
-                let updated = records::update(&tx, &old, &a.name(), patch).and_then(|(r, _)| {
+                let updated = records::update(&mut tx, &old, &a.name(), patch).await.and_then(|(r, _)| {
                     std::fs::rename(&tmp2, &new_path)?;
                     Ok(r)
                 });
@@ -156,7 +157,7 @@ async fn upload(
                         return Err(e);
                     }
                 };
-                if let Err(e) = tx.commit() {
+                if let Err(e) = tx.commit().await {
                     // Back as it was: the old file in its place, the new one gone.
                     if new_path == current {
                         let _ = std::fs::rename(&kept, &current);
@@ -173,7 +174,7 @@ async fn upload(
                 return Ok(r);
             }
             // A record (T-12) or a step (P9.R): a note can belong to either.
-            let (shows, step) = crate::notes::target(c, &project, q.record.trim())?;
+            let (shows, step) = crate::notes::target(c, &project, q.record.trim()).await?;
             let r = records::create(
                 c,
                 project.id,
@@ -186,7 +187,8 @@ async fn upload(
                     data,
                     ..Default::default()
                 },
-            )?;
+            )
+            .await?;
             let to = notes::path(&dd, &project.slug, r.number, &ext, 0);
             std::fs::create_dir_all(to.parent().unwrap_or(&dd))?;
             if let Err(e) = std::fs::rename(&tmp2, &to) {
@@ -195,14 +197,14 @@ async fn upload(
                     note: "the file couldn't be stored".into(),
                     ..Default::default()
                 };
-                records::update(c, &r, &a.name(), patch)?;
+                records::update(c, &r, &a.name(), patch).await?;
                 return Err(e.into());
             }
             if let Some(target) = &shows {
-                records::link(c, &r, target, "relates", &a.name())?;
+                records::link(c, &r, target, "relates", &a.name()).await?;
             }
             // A subagent's upload: its `flow note` call may have come in already (D-229).
-            if let Err(e) = crate::sessionlog::tag_subagent_notes(c) {
+            if let Err(e) = crate::sessionlog::tag_subagent_notes(c).await {
                 tracing::warn!("tagging subagents' notes: {e:#}");
             }
             Ok(r)
@@ -238,9 +240,9 @@ async fn file(
     let s = slug.clone();
     let found = state
         .db
-        .call(move |c| {
+        .run(async move |c| {
             let Ok(rref) = RecordRef::parse(&format!("{s}/{id}")) else { return Ok(None) };
-            Ok(records::try_find(c, &rref, None)?.filter(|r| r.kind == Kind::Note))
+            Ok(records::try_find(c, &rref, None).await?.filter(|r| r.kind == Kind::Note))
         })
         .await;
     let Ok(Some(r)) = found else { return StatusCode::NOT_FOUND.into_response() };
@@ -528,11 +530,12 @@ fn terms_of(q: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-pub fn view(c: &rusqlite::Connection, slug: &str, project_id: i64, f: &Filter, now: i64) -> anyhow::Result<NotesView> {
+pub async fn view(c: &mut Conn, slug: &str, project_id: i64, f: &Filter, now: i64) -> anyhow::Result<NotesView> {
     let all = records::query(
         c,
         &records::Query { project_id: Some(project_id), kinds: vec![Kind::Note], limit: 0, ..Default::default() },
-    )?;
+    )
+    .await?;
     let terms = terms_of(&f.q);
     let words: Vec<String> = terms.iter().filter(|(k, _)| k.is_empty()).map(|(_, v)| v.clone()).collect();
     // The State filter is set by the search too ("is:resolved").

@@ -64,15 +64,18 @@ fn main() -> anyhow::Result<()> {
         Command::Serve => {
             let config = config::Config::load(&config_path)?;
             config.apply();
-            let db = db::Db::open(&config.db_path())?;
             let vapid = push::Vapid::load_or_create(&config.data_dir())?;
             let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
-            runtime.block_on(web::serve(web::AppState::new(db, config, vapid, std::sync::Arc::new(github::GhCli))))
+            runtime.block_on(async {
+                let db = db::Db::open(&config.db_path()).await?;
+                web::serve(web::AppState::new(db, config, vapid, std::sync::Arc::new(github::GhCli))).await
+            })
         }
         Command::Export { to } => {
             let config = config::Config::load(&config_path)?;
             let dir = to.unwrap_or_else(|| config.data_dir().join("export"));
-            let n = agentflow::export::export_from(&config.db_path(), &dir)?;
+            let (db, out) = (config.db_path(), dir.clone());
+            let n = agentflow::db::blocking(async move { agentflow::export::export_from(&db, &out).await })?;
             println!("exported {n} projects to {}", dir.display());
             Ok(())
         }

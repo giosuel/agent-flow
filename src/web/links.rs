@@ -16,7 +16,6 @@ use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use axum_extra::extract::CookieJar;
-use rusqlite::Connection;
 use webauthn_rs::prelude::{Passkey, RegisterPublicKeyCredential, Uuid};
 
 use super::pages::VERSION;
@@ -25,6 +24,8 @@ use super::{AppError, AppResult, AppState, ClientIp, json_error};
 use crate::activity::{self, Action, Entry, Via};
 use crate::auth::{self, Actor, SessionLimits, purpose};
 use crate::people;
+use crate::q;
+use crate::sql::Conn;
 
 pub fn routes() -> Router<AppState> {
     let mut r = Router::new();
@@ -79,16 +80,19 @@ async fn page(State(state): State<AppState>, uri: Uri, Path(secret): Path<String
     let s = secret.clone();
     let found = state
         .db
-        .call(move |c| {
-            let Some(link) = auth::peek_login_link(c, &s)? else { return Ok(None) };
+        .run(async move |c| {
+            let Some(link) = auth::peek_login_link(c, &s).await? else { return Ok(None) };
             if link.purpose != kind {
                 return Ok(None);
             }
-            let name = |id: Option<i64>| -> anyhow::Result<String> {
-                Ok(id.map(|i| people::get(c, i)).transpose()?.flatten().map(|p| p.name()).unwrap_or_default())
-            };
-            let person = name(registrant(&link))?;
-            let inviter = name(link.made_by)?;
+            async fn name(c: &mut crate::sql::Conn, id: Option<i64>) -> anyhow::Result<String> {
+                Ok(match id {
+                    Some(i) => people::get(c, i).await?.map(|p| p.name()).unwrap_or_default(),
+                    None => String::new(),
+                })
+            }
+            let person = name(c, registrant(&link)).await?;
+            let inviter = name(c, link.made_by).await?;
             Ok(Some((link.expires_at, person, inviter)))
         })
         .await?;
@@ -120,8 +124,8 @@ async fn page(State(state): State<AppState>, uri: Uri, Path(secret): Path<String
 /// Uses a link up and signs the browser in as its person, made now when the link is for someone
 /// new. With a passkey, keeps it for that person; setup with an admin removes the admin's old
 /// passkeys and signs out their browsers first. One transaction: a refused link stays unused.
-fn redeem(
-    c: &mut Connection,
+async fn redeem(
+    c: &mut Conn,
     secret: &str,
     kind: &str,
     key: Option<(&Passkey, Uuid, &str)>,
@@ -129,8 +133,8 @@ fn redeem(
     ua: Option<&str>,
     ip: &str,
 ) -> anyhow::Result<Option<(i64, String, bool)>> {
-    let tx = c.transaction()?;
-    let Some(link) = auth::consume_login_link(&tx, secret)? else { return Ok(None) };
+    let mut tx = crate::sql::tx(c).await?;
+    let Some(link) = auth::consume_login_link(&mut tx, secret).await? else { return Ok(None) };
     if link.purpose != kind {
         return Ok(None);
     }
@@ -139,45 +143,55 @@ fn redeem(
         purpose::SETUP => {
             // Only for the state it was made for (the security review): the first setup while
             // there's no admin, or this admin anew. Any other setup link stops working.
-            let id = match (people::admin(&tx)?, link.person) {
+            let id = match (people::admin(&mut tx).await?, link.person) {
                 (Some(a), Some(p)) if a.id == p => {
-                    people::reset_admin(&tx, a.id)?;
+                    people::reset_admin(&mut tx, a.id).await?;
                     a.id
                 }
-                (None, None) => people::create(&tx, true, None, handle)?,
+                (None, None) => people::create(&mut tx, true, None, handle).await?,
                 _ => anyhow::bail!(
                     "this setup link was made before the admin changed; run `sudo flow server setup` again for a new one"
                 ),
             };
-            tx.execute(
+            q!(
                 "UPDATE login_links SET used_at = ?1 WHERE purpose = 'setup' AND used_at IS NULL",
-                [crate::util::now_ms()],
-            )?;
+                crate::util::now_ms()
+            )
+            .exec(&mut tx)
+            .await?;
             id
         }
         purpose::INVITE => {
             // Only the admin invites (D-273), and only while they're still the admin.
-            let maker = link.made_by.map(|m| people::get(&tx, m)).transpose()?.flatten();
+            let maker = (match link.made_by {
+                Some(m) => Some(people::get(&mut tx, m).await?),
+                None => None,
+            })
+            .flatten();
             if !maker.is_some_and(|m| m.admin) {
                 anyhow::bail!("this invite's admin isn't the admin any more");
             }
-            people::create(&tx, false, link.made_by, handle)?
+            people::create(&mut tx, false, link.made_by, handle).await?
         }
         _ => {
-            let id = link.person.map(|p| people::get(&tx, p)).transpose()?.flatten();
+            let id = (match link.person {
+                Some(p) => Some(people::get(&mut tx, p).await?),
+                None => None,
+            })
+            .flatten();
             id.map(|p| p.id).ok_or_else(|| anyhow::anyhow!("this link's person was removed"))?
         }
     };
     if let Some((passkey, user, name)) = key {
-        if user != people::webauthn_id(&tx, person)? {
+        if user != people::webauthn_id(&mut tx, person).await? {
             anyhow::bail!("this passkey was made for someone else");
         }
-        crate::passkey::store(&tx, person, name, passkey)?;
+        crate::passkey::store(&mut tx, person, name, passkey).await?;
     }
     let method = if key.is_some() { "passkey" } else { "link" };
-    let session = auth::create_session(&tx, person, method, limits, ua, Some(ip))?;
-    let profile = people::get(&tx, person)?.is_some_and(|p| p.has_profile());
-    tx.commit()?;
+    let session = auth::create_session(&mut tx, person, method, limits, ua, Some(ip)).await?;
+    let profile = people::get(&mut tx, person).await?.is_some_and(|p| p.has_profile());
+    tx.commit().await?;
     Ok(Some((person, session, profile)))
 }
 
@@ -195,7 +209,7 @@ fn next(with_passkey: bool, profile: bool) -> &'static str {
 async fn log_use(state: &AppState, kind: &str, person: Option<i64>, ip: &str, ok: bool, why: String) {
     let what = match (ok, person) {
         (true, Some(p)) => {
-            let name = state.db.call(move |c| people::get(c, p)).await.ok().flatten().map(|p| p.name());
+            let name = state.db.run(async move |c| people::get(c, p).await).await.ok().flatten().map(|p| p.name());
             format!("{kind} link used: {} signed in{why}", name.unwrap_or_else(|| format!("person {p}")))
         }
         _ => format!("{kind} link refused{why}"),
@@ -232,7 +246,7 @@ async fn sign_in(
         return Err(AppError::BadRequest("Create a passkey on this page: this link signs in with one.".into()));
     }
     let (limits, ua, ip2) = (state.limits(), user_agent(&headers), ip.clone());
-    let got = state.db.call(move |c| redeem(c, &secret, kind, None, &limits, ua.as_deref(), &ip2)).await;
+    let got = state.db.run(async move |c| redeem(c, &secret, kind, None, &limits, ua.as_deref(), &ip2).await).await;
     match got {
         Ok(Some((person, session, profile))) => {
             log_use(&state, kind, Some(person), &ip, true, String::new()).await;
@@ -260,14 +274,20 @@ async fn passkey_start(State(state): State<AppState>, uri: Uri, Path(secret): Pa
     let pk = state.passkeys.clone();
     let started = state
         .db
-        .call(move |c| {
-            let Some(link) = auth::peek_login_link(c, &secret)? else { return Ok(None) };
+        .run(async move |c| {
+            let Some(link) = auth::peek_login_link(c, &secret).await? else { return Ok(None) };
             if link.purpose != kind {
                 return Ok(None);
             }
             let who = registrant(&link);
-            let label = who.map(|p| people::get(c, p)).transpose()?.flatten().map(|p| p.name()).unwrap_or_default();
-            Ok(Some(pk.start_registration(c, who, &label, &client(&secret))?))
+            let label = (match who {
+                Some(p) => Some(people::get(c, p).await?),
+                None => None,
+            })
+            .flatten()
+            .map(|p| p.name())
+            .unwrap_or_default();
+            Ok(Some(pk.start_registration(c, who, &label, &client(&secret)).await?))
         })
         .await;
     match started {
@@ -299,10 +319,10 @@ async fn passkey_finish(
     let (limits, ua, ip2) = (state.limits(), user_agent(&headers), ip.clone());
     let got = state
         .db
-        .call(move |c| {
+        .run(async move |c| {
             let (key, user) = pk.finish_registration(&body.id, &client(&secret), &body.credential)?;
             let name = if body.name.trim().is_empty() { "Passkey" } else { body.name.trim() };
-            redeem(c, &secret, kind, Some((&key, user, name)), &limits, ua.as_deref(), &ip2)
+            redeem(c, &secret, kind, Some((&key, user, name)), &limits, ua.as_deref(), &ip2).await
         })
         .await;
     match got {

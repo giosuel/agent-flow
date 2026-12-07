@@ -1,6 +1,7 @@
 //! Pull requests, tags, buttons and contributions.
 
 use super::*;
+use crate::q;
 
 /// PRs are merged on GitHub (the owner, 2026-11-26, Q-37, D-294): the Pull requests tab lists them
 /// read-only in merge order, with the next release and the repository's tags beside them; agents
@@ -130,12 +131,12 @@ async fn prs_are_listed_read_only_and_merged_on_github() {
 /// A PR stacked on one that can't be merged yet (a draft, failing CI) waits for it: no place in
 /// the order and no "ready", or merging it first would put it into that PR's branch (03-1). "The
 /// agent was told" only when it was (03-5).
-#[test]
-fn a_pr_stacked_on_a_draft_waits_for_it() {
+#[tokio::test]
+async fn a_pr_stacked_on_a_draft_waits_for_it() {
     use crate::github::fake::pr;
     let db = crate::db::Db::open_memory();
-    db.call_blocking(|c| {
-        let p = crate::projects::create(c, "v", "V", "t")?;
+    db.run(async |c| {
+        let p = crate::projects::create(c, "v", "V", "t").await?;
         let mut draft = pr(10, "main", "b10");
         draft.draft = true;
         let mut failing = pr(20, "main", "b20");
@@ -143,13 +144,13 @@ fn a_pr_stacked_on_a_draft_waits_for_it() {
         for info in
             [draft, pr(11, "b10", "b11"), pr(12, "b11", "b12"), failing, pr(21, "b20", "b21"), pr(30, "main", "b30")]
         {
-            crate::prs::sync(c, &p, "o/r", &info, "poller")?;
+            crate::prs::upsert(c, &p, "o/r", &info, "poller").await?;
         }
         // An older PR, imported: no news of its conflicts.
         let mut imported = pr(40, "main", "b40");
         imported.mergeable = "conflicting".into();
-        crate::prs::sync(c, &p, "o/r", &imported, "import")?;
-        let lines = crate::web::buttons::pr_lines(c, p.id)?;
+        crate::prs::upsert(c, &p, "o/r", &imported, "import").await?;
+        let lines = crate::web::buttons::pr_lines(c, p.id).await?;
         let line = |n: i64| lines.iter().find(|l| l.number == n).unwrap();
         let shown = |n: i64| (line(n).position, line(n).chip.clone());
         assert_eq!(shown(11), (0, "waits for #10".to_owned()));
@@ -163,63 +164,67 @@ fn a_pr_stacked_on_a_draft_waits_for_it() {
         assert_eq!((shown(40), line(40).note.as_str()), ((0, "conflicts".to_owned()), ""));
         Ok(())
     })
+    .await
     .unwrap();
 }
 
 /// Review of #192, item 1: a PR left on a merged branch isn't first in line under "merge them
 /// from the top": merged first, it would go into that dead branch (03-3).
-#[test]
-fn a_pr_left_on_a_merged_branch_has_no_place_in_the_order() {
+#[tokio::test]
+async fn a_pr_left_on_a_merged_branch_has_no_place_in_the_order() {
     use crate::github::fake::pr;
     let db = crate::db::Db::open_memory();
-    db.call_blocking(|c| {
-        let p = crate::projects::create(c, "v", "V", "t")?;
-        crate::prs::sync(c, &p, "o/r", &pr(10, "main", "b10"), "poller")?;
-        crate::prs::sync(c, &p, "o/r", &pr(11, "b10", "b11"), "poller")?;
-        crate::prs::sync(c, &p, "o/r", &pr(12, "main", "b12"), "poller")?;
+    db.run(async |c| {
+        let p = crate::projects::create(c, "v", "V", "t").await?;
+        crate::prs::upsert(c, &p, "o/r", &pr(10, "main", "b10"), "poller").await?;
+        crate::prs::upsert(c, &p, "o/r", &pr(11, "b10", "b11"), "poller").await?;
+        crate::prs::upsert(c, &p, "o/r", &pr(12, "main", "b12"), "poller").await?;
         let mut merged = pr(10, "main", "b10");
         merged.state = "merged".into();
-        crate::prs::sync(c, &p, "o/r", &merged, "poller")?;
-        let lines = crate::web::buttons::pr_lines(c, p.id)?;
+        crate::prs::upsert(c, &p, "o/r", &merged, "poller").await?;
+        let lines = crate::web::buttons::pr_lines(c, p.id).await?;
         let shown: Vec<(usize, i64)> = lines.iter().map(|l| (l.position, l.number)).collect();
         assert_eq!(shown, [(0, 11), (1, 12)], "{:?}", lines.iter().map(|l| &l.chip).collect::<Vec<_>>());
         assert!(lines[0].chip.contains("retarget it to main"), "{}", lines[0].chip);
         Ok(())
     })
+    .await
     .unwrap();
 }
 
 /// Review of #192, item 3: a draft first seen with failing CI and conflicts, then made ready with
 /// both still there: its agent hears of them then (03-5), once.
-#[test]
-fn a_draft_made_ready_with_its_problems_is_news() {
+#[tokio::test]
+async fn a_draft_made_ready_with_its_problems_is_news() {
     use crate::github::fake::pr;
     let db = crate::db::Db::open_memory();
-    db.call_blocking(|c| {
-        let p = crate::projects::create(c, "v", "V", "t")?;
+    db.run(async |c| {
+        let p = crate::projects::create(c, "v", "V", "t").await?;
         let mut info = pr(48, "main", "b48");
         (info.ci, info.mergeable, info.draft) = ("failing".into(), "conflicting".into(), true);
-        crate::prs::sync(c, &p, "o/r", &info, "poller")?;
-        let told = |c: &rusqlite::Connection| -> anyhow::Result<Vec<String>> {
-            Ok(crate::records::recent_events(c, Some(p.id), 20)?
+        crate::prs::upsert(c, &p, "o/r", &info, "poller").await?;
+        let told = async |c: &mut crate::sql::Conn| -> anyhow::Result<Vec<String>> {
+            Ok(crate::records::recent_events(c, Some(p.id), 20)
+                .await?
                 .into_iter()
                 .map(|e| e.kind)
                 .filter(|k| ["pr.ci_failed", "pr.conflicting"].contains(&k.as_str()))
                 .collect())
         };
-        assert!(told(c)?.is_empty(), "a draft's problems aren't news");
+        assert!(told(c).await?.is_empty(), "a draft's problems aren't news");
         info.draft = false;
-        crate::prs::sync(c, &p, "o/r", &info, "poller")?;
-        let mut kinds = told(c)?;
+        crate::prs::upsert(c, &p, "o/r", &info, "poller").await?;
+        let mut kinds = told(c).await?;
         kinds.sort();
         assert_eq!(kinds, ["pr.ci_failed", "pr.conflicting"]);
-        let lines = crate::web::buttons::pr_lines(c, p.id)?;
+        let lines = crate::web::buttons::pr_lines(c, p.id).await?;
         assert_eq!((lines[0].chip.as_str(), lines[0].note.as_str()), ("CI failing", "the agent was told"));
         // The next round says nothing again.
-        crate::prs::sync(c, &p, "o/r", &info, "poller")?;
-        assert_eq!(told(c)?.len(), 2);
+        crate::prs::upsert(c, &p, "o/r", &info, "poller").await?;
+        assert_eq!(told(c).await?.len(), 2);
         Ok(())
     })
+    .await
     .unwrap();
 }
 
@@ -289,7 +294,9 @@ async fn a_tag_pushed_by_hand_marks_its_release_tagged() {
     // release when it finishes. The poller doesn't call it "pushed outside AgentFlow".
     s.github.tags.lock().unwrap().insert(("giosuel/vinculum".into(), "v0.0.10-m4".into()));
     let set = |state: &'static str| {
-        s.state.db.call(move |c| Ok(c.execute("UPDATE actions SET state = ?1 WHERE id = ?2", (state, button))?))
+        s.state
+            .db
+            .run(async move |c| Ok(q!("UPDATE actions SET state = ?1 WHERE id = ?2", state, button).exec(c).await?))
     };
     set("running").await.unwrap();
     crate::poller::check_pushed_tags(&s.state).await.unwrap();
@@ -301,7 +308,7 @@ async fn a_tag_pushed_by_hand_marks_its_release_tagged() {
     assert_eq!(got["state"], "tagged", "{got}");
     let (_, m) = call("get_milestone", json!({"milestone": "M4"})).await;
     assert_eq!(m["state"], "closed", "{m}");
-    let row = s.state.db.call(move |c| crate::actions::get(c, button)).await.unwrap().unwrap();
+    let row = s.state.db.run(async move |c| crate::actions::get(c, button).await).await.unwrap().unwrap();
     assert_eq!(row.state, "withdrawn");
 }
 
@@ -364,7 +371,7 @@ async fn a_new_repository_doesnt_take_over_the_old_ones_prs() {
     s.github.set("giosuel/lituus", other);
     s.github.set("giosuel/lituus", pr(13, "main", "b13"));
     crate::poller::poll_once(&s.state).await.unwrap();
-    let get = |id: &'static str| s.state.db.call(move |c| crate::records::find_str(c, id, None));
+    let get = |id: &'static str| s.state.db.run(async move |c| crate::records::find_str(c, id, None).await);
     let (twelve, thirteen) = (get("vinculum/PR-12").await.unwrap(), get("vinculum/PR-13").await.unwrap());
     assert_eq!((twelve.title.as_str(), twelve.str("repo")), ("PR 12", "giosuel/vinculum"));
     assert_eq!(thirteen.str("repo"), "giosuel/lituus", "the round went on");
@@ -477,7 +484,7 @@ async fn drafts_for_other_repositories_go_out_only_when_the_owner_sends_them() {
     // Nothing went out; the owner has something waiting.
     assert!(s.poster.posted.lock().unwrap().is_empty());
     assert_eq!(git_in(&fork, &["for-each-ref"]), "", "nothing pushed");
-    let count = s.db.call(|c| crate::waiting::count(c)).await.unwrap();
+    let count = s.db.run(async |c| crate::waiting::count(c).await).await.unwrap();
     assert_eq!(count, 1);
 
     // The page shows what AgentFlow read from the bundle, and the checks.
@@ -538,10 +545,10 @@ async fn drafts_for_other_repositories_go_out_only_when_the_owner_sends_them() {
     let ts = mcp_session(&s, &agent).await;
     let (_, news) = mcp_tool(&s, &agent, &ts, "since_last_check", json!({})).await;
     assert!(news.to_string().contains("add a test"), "{news}");
-    assert_eq!(s.db.call(|c| crate::waiting::count(c)).await.unwrap(), 0, "back with the agent");
+    assert_eq!(s.db.run(async |c| crate::waiting::count(c).await).await.unwrap(), 0, "back with the agent");
     let r =
-        s.db.call(|c| {
-            Ok(crate::records::try_find(c, &crate::records::RecordRef::parse("imaginarium/C-1")?, None)?.unwrap())
+        s.db.run(async |c| {
+            Ok(crate::records::try_find(c, &crate::records::RecordRef::parse("imaginarium/C-1")?, None).await?.unwrap())
         })
         .await
         .unwrap();
@@ -578,8 +585,8 @@ async fn drafts_for_other_repositories_go_out_only_when_the_owner_sends_them() {
         p => panic!("{p:?}"),
     }
     let r =
-        s.db.call(|c| {
-            Ok(crate::records::try_find(c, &crate::records::RecordRef::parse("imaginarium/C-1")?, None)?.unwrap())
+        s.db.run(async |c| {
+            Ok(crate::records::try_find(c, &crate::records::RecordRef::parse("imaginarium/C-1")?, None).await?.unwrap())
         })
         .await
         .unwrap();
@@ -658,9 +665,9 @@ async fn a_new_version_of_an_interrupted_draft_has_no_restart_note() {
     let (ok, r) = mcp_tool(&s, &agent, &ts, "draft_contribution", draft.clone()).await;
     assert!(ok, "{r}");
     // AgentFlow restarted while it was being sent: back with the owner, with the note.
-    s.db.call(|c| {
-        c.execute("UPDATE records SET state = 'approved' WHERE kind = 'contribution'", [])?;
-        assert_eq!(crate::outgoing::recover_interrupted(c)?, 1);
+    s.db.run(async |c| {
+        q!("UPDATE records SET state = 'approved' WHERE kind = 'contribution'").exec(c).await?;
+        assert_eq!(crate::outgoing::recover_interrupted(c).await?, 1);
         Ok(())
     })
     .await
@@ -736,8 +743,9 @@ async fn a_send_finishes_when_the_browser_goes_away() {
 
     // GitHub answers: the issue is open there, and the draft and the Log say so.
     gate.add_permits(1);
-    let state =
-        || async { s.db.call(|c| Ok(crate::records::find_str(c, "imaginarium/C-1", None)?.state)).await.unwrap() };
+    let state = || async {
+        s.db.run(async |c| Ok(crate::records::find_str(c, "imaginarium/C-1", None).await?.state)).await.unwrap()
+    };
     let logged = || async { s.log_summaries().await.iter().any(|l| l.starts_with("sent C-1: https://github.com/")) };
     for _ in 0..100 {
         if state().await == "sent" && logged().await {

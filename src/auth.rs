@@ -4,8 +4,9 @@
 //! (admin). There is no anonymous access to anything but the sign-in pages and static files.
 
 use anyhow::{Context, bail};
-use rusqlite::{Connection, OptionalExtension, params};
 
+use crate::q;
+use crate::sql::{Conn, Row};
 use crate::util::{hash_secret, new_secret, now_ms};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -226,20 +227,20 @@ impl TokenInfo {
 
 /// Creates a token nobody approved in a browser: on the server itself, or in tests. See
 /// [`create_token_by`].
-pub fn create_token(
-    conn: &Connection,
+pub async fn create_token(
+    conn: &mut Conn,
     kind: TokenKind,
     name: &str,
     project: Option<&str>,
 ) -> anyhow::Result<(i64, String)> {
-    create_token_by(conn, kind, name, project, None)
+    create_token_by(conn, kind, name, project, None).await
 }
 
 /// Creates a token and returns `(id, secret)`. The secret is shown once and never stored.
 /// A project token needs its project to exist. `approved_by` is the person who approved it: the
 /// token goes when they're removed (see `people::remove`).
-pub fn create_token_by(
-    conn: &Connection,
+pub async fn create_token_by(
+    conn: &mut Conn,
     kind: TokenKind,
     name: &str,
     project: Option<&str>,
@@ -252,14 +253,15 @@ pub fn create_token_by(
     // A machine, the consultant and a builder write under their token's name: one named like a
     // person would write as that person (the second review).
     if matches!(kind, TokenKind::Device | TokenKind::Admin | TokenKind::Builder)
-        && crate::people::name_owner(conn, name)?.is_some()
+        && crate::people::name_owner(conn, name).await?.is_some()
     {
         bail!("{name:?} is a person's name here; give the token another name");
     }
     let project_id = match (kind, project) {
         (TokenKind::Project, Some(slug)) => Some(
-            conn.query_row("SELECT id FROM projects WHERE slug = ?1", [slug], |r| r.get::<_, i64>(0))
-                .optional()?
+            q!("SELECT id FROM projects WHERE slug = ?1", slug)
+                .opt_one::<i64>(conn)
+                .await?
                 .with_context(|| format!("no project {slug:?}"))?,
         ),
         (TokenKind::Project, None) => bail!("a project token needs --project"),
@@ -267,29 +269,26 @@ pub fn create_token_by(
         (_, None) => None,
     };
     let secret = new_secret(kind.prefix());
-    conn.execute(
+    let id = q!(
         "INSERT INTO tokens (kind, name, project_id, hash, created_at, hint, approved_by)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        params![
-            kind.as_str(),
-            name,
-            project_id,
-            hash_secret(&secret),
-            now_ms(),
-            &secret[secret.len() - 4..],
-            approved_by
-        ],
-    )?;
-    let id = conn.last_insert_rowid();
+        kind.as_str(),
+        name,
+        project_id,
+        hash_secret(&secret),
+        now_ms(),
+        &secret[secret.len() - 4..],
+        approved_by
+    )
+    .insert(conn)
+    .await?;
     // Asked after the token is there, not before: a removal that came first is seen here, and one
     // that comes later finds the token and revokes it. Asking first leaves a gap between the two.
     if let Some(p) = approved_by {
         let there: bool =
-            conn.query_row("SELECT EXISTS (SELECT 1 FROM people WHERE id = ?1 AND removed_at IS NULL)", [p], |r| {
-                r.get(0)
-            })?;
+            q!("SELECT EXISTS (SELECT 1 FROM people WHERE id = ?1 AND removed_at IS NULL)", p).one(conn).await?;
         if !there {
-            conn.execute("DELETE FROM tokens WHERE id = ?1", [id])?;
+            q!("DELETE FROM tokens WHERE id = ?1", id).exec(conn).await?;
             bail!("the person who approved this was removed; nothing was made");
         }
     }
@@ -299,53 +298,58 @@ pub fn create_token_by(
 /// [`create_token_by`] for what a person does in a browser (approving a request, Rotate, a new
 /// project): the token is theirs to answer for, and it isn't made when they were removed, signed
 /// out or set up again while the request was under way (see [`require_standing`]).
-pub fn create_token_as(
-    conn: &Connection,
+pub async fn create_token_as(
+    conn: &mut Conn,
     kind: TokenKind,
     name: &str,
     project: Option<&str>,
     by: &Actor,
 ) -> anyhow::Result<(i64, String)> {
-    let (id, secret) = create_token_by(conn, kind, name, project, by.person())?;
-    if let Err(e) = require_standing(conn, by) {
-        conn.execute("DELETE FROM tokens WHERE id = ?1", [id])?;
+    let (id, secret) = create_token_by(conn, kind, name, project, by.person()).await?;
+    if let Err(e) = require_standing(conn, by).await {
+        q!("DELETE FROM tokens WHERE id = ?1", id).exec(conn).await?;
         return Err(e);
     }
     Ok((id, secret))
 }
 
-pub fn list_tokens(conn: &Connection) -> anyhow::Result<Vec<TokenInfo>> {
-    let mut stmt = conn.prepare(
-        "SELECT t.id, t.kind, t.name, p.slug, t.created_at, t.last_used_at, t.last_used_from, t.revoked_at, t.hint,
+pub async fn list_tokens(conn: &mut Conn) -> anyhow::Result<Vec<TokenInfo>> {
+    let rows =
+        q!("SELECT t.id, t.kind, t.name, p.slug, t.created_at, t.last_used_at, t.last_used_from, t.revoked_at, t.hint,
                 CASE WHEN a.id IS NULL THEN NULL
                      ELSE COALESCE(a.username, CASE WHEN a.admin THEN 'the admin' ELSE 'person ' || a.id END) END
          FROM tokens t LEFT JOIN projects p ON p.id = t.project_id LEFT JOIN people a ON a.id = t.approved_by
-         ORDER BY t.id",
-    )?;
-    let rows = stmt.query_map([], |r| {
-        Ok(TokenInfo {
-            id: r.get(0)?,
-            kind: r.get(1)?,
-            name: r.get(2)?,
-            project: r.get(3)?,
-            created_at: r.get(4)?,
-            last_used_at: r.get(5)?,
-            last_used_from: r.get(6)?,
-            revoked_at: r.get(7)?,
-            hint: r.get(8)?,
-            approved_by: r.get(9)?,
-        })
-    })?;
-    Ok(rows.collect::<Result<_, _>>()?)
+         ORDER BY t.id")
+        .rows(conn)
+        .await
+        .map(|v| {
+            v.into_iter().map(|r| -> anyhow::Result<_> {
+                let r = &r;
+                Ok(TokenInfo {
+                    id: r.get(0)?,
+                    kind: r.get(1)?,
+                    name: r.get(2)?,
+                    project: r.get(3)?,
+                    created_at: r.get(4)?,
+                    last_used_at: r.get(5)?,
+                    last_used_from: r.get(6)?,
+                    revoked_at: r.get(7)?,
+                    hint: r.get(8)?,
+                    approved_by: r.get(9)?,
+                })
+            })
+        })?;
+    rows.collect::<Result<_, _>>()
 }
 
-pub fn revoke_token(conn: &Connection, id: i64) -> anyhow::Result<bool> {
+pub async fn revoke_token(conn: &mut Conn, id: i64) -> anyhow::Result<bool> {
     let n =
-        conn.execute("UPDATE tokens SET revoked_at = ?1 WHERE id = ?2 AND revoked_at IS NULL", params![now_ms(), id])?;
+        q!("UPDATE tokens SET revoked_at = ?1 WHERE id = ?2 AND revoked_at IS NULL", now_ms(), id).exec(conn).await?;
     // A builder's open connection ends with its token (it was only checked when it connected).
     if n == 1
-        && let Ok((kind, name)) = conn.query_row("SELECT kind, name FROM tokens WHERE id = ?1", [id], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        && let Ok((kind, name)) = q!("SELECT kind, name FROM tokens WHERE id = ?1", id).row(conn).await.and_then(|r| {
+            let r = &r;
+            Ok((r.get::<String>(0)?, r.get::<String>(1)?))
         })
         && kind == "builder"
     {
@@ -356,8 +360,8 @@ pub fn revoke_token(conn: &Connection, id: i64) -> anyhow::Result<bool> {
 
 /// Looks up a bearer token and records where it was used from.
 #[cfg(test)]
-pub fn token_actor(conn: &Connection, secret: &str, from: &str) -> anyhow::Result<Option<Actor>> {
-    Ok(token_lookup(conn, secret, from)?.map(|(a, _)| a))
+pub async fn token_actor(conn: &mut Conn, secret: &str, from: &str) -> anyhow::Result<Option<Actor>> {
+    Ok(token_lookup(conn, secret, from).await?.map(|(a, _)| a))
 }
 
 /// A token used from two addresses within this long is in two places at once.
@@ -366,24 +370,34 @@ pub const TWO_PLACES_MS: i64 = 10 * 60_000;
 /// Like `token_actor`, and also says where else the token was used in the last ten minutes, if
 /// that was another address: a copied token, most likely (the owner, 2026-11-07: "alert when a
 /// token is used from two places").
-pub fn token_lookup(conn: &Connection, secret: &str, from: &str) -> anyhow::Result<Option<(Actor, Option<String>)>> {
+pub async fn token_lookup(
+    conn: &mut Conn,
+    secret: &str,
+    from: &str,
+) -> anyhow::Result<Option<(Actor, Option<String>)>> {
     type Row = (i64, String, String, Option<i64>, Option<String>, Option<i64>, Option<String>);
-    let row: Option<Row> = conn
-        .query_row(
-            "SELECT t.id, t.kind, t.name, t.project_id, p.slug, t.last_used_at, t.last_used_from
+    let row: Option<Row> = q!(
+        "SELECT t.id, t.kind, t.name, t.project_id, p.slug, t.last_used_at, t.last_used_from
              FROM tokens t LEFT JOIN projects p ON p.id = t.project_id
              WHERE t.hash = ?1 AND t.revoked_at IS NULL",
-            [hash_secret(secret)],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
-        )
-        .optional()?;
+        hash_secret(secret)
+    )
+    .opt(conn)
+    .await
+    .and_then(|o| {
+        o.map(|r| -> anyhow::Result<_> {
+            let r = &r;
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
+        })
+        .transpose()
+    })?;
     let Some((id, kind, name, project_id, slug, last_at, last_from)) = row else { return Ok(None) };
     let now = now_ms();
     let elsewhere = match (last_at, last_from) {
         (Some(at), Some(prev)) if now - at < TWO_PLACES_MS && prev != from => Some(prev),
         _ => None,
     };
-    conn.execute("UPDATE tokens SET last_used_at = ?1, last_used_from = ?2 WHERE id = ?3", params![now, from, id])?;
+    q!("UPDATE tokens SET last_used_at = ?1, last_used_from = ?2 WHERE id = ?3", now, from, id).exec(conn).await?;
     let actor = match kind.as_str() {
         "device" => Actor::Device { token_id: id, name },
         "admin" => Actor::Admin { token_id: id, name },
@@ -428,8 +442,8 @@ pub struct Link {
 }
 
 /// Creates a one-time link secret, valid for `minutes`.
-pub fn create_login_link(
-    conn: &Connection,
+pub async fn create_login_link(
+    conn: &mut Conn,
     purpose: &str,
     person: Option<i64>,
     made_by: Option<i64>,
@@ -438,40 +452,39 @@ pub fn create_login_link(
     // The prefix lets the log's redaction recognise it anywhere.
     let secret = new_secret("af_lnk_");
     let now = now_ms();
-    conn.execute(
-        "INSERT INTO login_links (hash, purpose, created_at, expires_at, person_id, made_by) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![hash_secret(&secret), purpose, now, now + minutes * 60_000, person, made_by],
-    )?;
+    q!("INSERT INTO login_links (hash, purpose, created_at, expires_at, person_id, made_by) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", hash_secret(&secret), purpose, now, now + minutes * 60_000, person, made_by).exec(conn).await?;
     Ok(secret)
 }
 
-fn link_row(r: &rusqlite::Row) -> rusqlite::Result<Link> {
+fn link_row(r: &Row) -> anyhow::Result<Link> {
     Ok(Link { purpose: r.get(0)?, person: r.get(1)?, made_by: r.get(2)?, expires_at: r.get(3)? })
 }
 
 /// A link that still works, without using it up.
-pub fn peek_login_link(conn: &Connection, secret: &str) -> anyhow::Result<Option<Link>> {
-    Ok(conn
-        .query_row(
-            "SELECT purpose, person_id, made_by, expires_at FROM login_links
+pub async fn peek_login_link(conn: &mut Conn, secret: &str) -> anyhow::Result<Option<Link>> {
+    q!(
+        "SELECT purpose, person_id, made_by, expires_at FROM login_links
              WHERE hash = ?1 AND used_at IS NULL AND expires_at > ?2",
-            params![hash_secret(secret), now_ms()],
-            link_row,
-        )
-        .optional()?)
+        hash_secret(secret),
+        now_ms()
+    )
+    .opt(conn)
+    .await
+    .and_then(|o| o.map(|r| link_row(&r)).transpose())
 }
 
 /// Uses up a link. None if it's unknown, expired or already used.
-pub fn consume_login_link(conn: &Connection, secret: &str) -> anyhow::Result<Option<Link>> {
+pub async fn consume_login_link(conn: &mut Conn, secret: &str) -> anyhow::Result<Option<Link>> {
     let now = now_ms();
-    Ok(conn
-        .query_row(
-            "UPDATE login_links SET used_at = ?1 WHERE hash = ?2 AND used_at IS NULL AND expires_at > ?1
+    q!(
+        "UPDATE login_links SET used_at = ?1 WHERE hash = ?2 AND used_at IS NULL AND expires_at > ?1
              RETURNING purpose, person_id, made_by, expires_at",
-            params![now, hash_secret(secret)],
-            link_row,
-        )
-        .optional()?)
+        now,
+        hash_secret(secret)
+    )
+    .opt(conn)
+    .await
+    .and_then(|o| o.map(|r| link_row(&r)).transpose())
 }
 
 pub struct SessionLimits {
@@ -480,8 +493,8 @@ pub struct SessionLimits {
 }
 
 /// Starts a person's browser session and returns the cookie secret.
-pub fn create_session(
-    conn: &Connection,
+pub async fn create_session(
+    conn: &mut Conn,
     person: i64,
     method: &str,
     limits: &SessionLimits,
@@ -490,46 +503,59 @@ pub fn create_session(
 ) -> anyhow::Result<String> {
     let secret = new_secret("af_ses_");
     let now = now_ms();
-    conn.execute(
+    q!(
         "INSERT INTO web_sessions (hash, method, created_at, last_seen_at, expires_at, user_agent, ip, person_id)
          VALUES (?1, ?2, ?3, ?3, ?4, ?5, ?6, ?7)",
-        params![hash_secret(&secret), method, now, now + limits.max_ms, user_agent, ip, person],
-    )?;
+        hash_secret(&secret),
+        method,
+        now,
+        now + limits.max_ms,
+        user_agent,
+        ip,
+        person
+    )
+    .exec(conn)
+    .await?;
     Ok(secret)
 }
 
 /// Looks up a session cookie. Ends sessions that were idle too long.
-pub fn session_actor(conn: &Connection, secret: &str, limits: &SessionLimits) -> anyhow::Result<Option<Actor>> {
+pub async fn session_actor(conn: &mut Conn, secret: &str, limits: &SessionLimits) -> anyhow::Result<Option<Actor>> {
     let now = now_ms();
-    let row = conn
-        .query_row(
-            "SELECT s.id, s.method, s.last_seen_at, p.id, p.admin, p.username IS NOT NULL AND p.icon != '',
+    let row = q!(
+        "SELECT s.id, s.method, s.last_seen_at, p.id, p.admin, p.username IS NOT NULL AND p.icon != '',
                     COALESCE(p.username, CASE WHEN p.admin THEN 'the admin' ELSE 'person ' || p.id END)
              FROM web_sessions s
              JOIN people p ON p.id = s.person_id AND p.removed_at IS NULL
              WHERE s.hash = ?1 AND s.revoked_at IS NULL AND s.expires_at > ?2",
-            params![hash_secret(secret), now],
-            |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, i64>(3)?,
-                    r.get::<_, i64>(4)?,
-                    r.get::<_, bool>(5)?,
-                    r.get::<_, String>(6)?,
-                ))
-            },
-        )
-        .optional()?;
+        hash_secret(secret),
+        now
+    )
+    .opt(conn)
+    .await
+    .and_then(|o| {
+        o.map(|r| -> anyhow::Result<_> {
+            let r = &r;
+            Ok((
+                r.get::<i64>(0)?,
+                r.get::<String>(1)?,
+                r.get::<i64>(2)?,
+                r.get::<i64>(3)?,
+                r.get::<i64>(4)?,
+                r.get::<bool>(5)?,
+                r.get::<String>(6)?,
+            ))
+        })
+        .transpose()
+    })?;
     let Some((id, method, last_seen, person, admin, ready, name)) = row else { return Ok(None) };
     if now - last_seen > limits.idle_ms {
-        conn.execute("UPDATE web_sessions SET revoked_at = ?1 WHERE id = ?2", params![now, id])?;
+        q!("UPDATE web_sessions SET revoked_at = ?1 WHERE id = ?2", now, id).exec(conn).await?;
         return Ok(None);
     }
     // One write a minute is enough to keep the idle clock honest.
     if now - last_seen > 60_000 {
-        conn.execute("UPDATE web_sessions SET last_seen_at = ?1 WHERE id = ?2", params![now, id])?;
+        q!("UPDATE web_sessions SET last_seen_at = ?1 WHERE id = ?2", now, id).exec(conn).await?;
     }
     Ok(Some(Actor::Owner { session_id: id, method, person, admin: admin != 0, ready, name }))
 }
@@ -537,31 +563,35 @@ pub fn session_actor(conn: &Connection, secret: &str, limits: &SessionLimits) ->
 /// Whether a session still stands: not signed out, not expired, not idle for too long, its person
 /// not removed. For what outlives the request that checked the cookie (the Log's live stream);
 /// asking doesn't count as being there, so a tab left open ends with the idle limit.
-pub fn session_alive(conn: &Connection, session_id: i64, limits: &SessionLimits) -> anyhow::Result<bool> {
+pub async fn session_alive(conn: &mut Conn, session_id: i64, limits: &SessionLimits) -> anyhow::Result<bool> {
     let now = now_ms();
-    Ok(conn.query_row(
+    q!(
         "SELECT EXISTS (SELECT 1 FROM web_sessions s JOIN people p ON p.id = s.person_id AND p.removed_at IS NULL
                         WHERE s.id = ?1 AND s.revoked_at IS NULL AND s.expires_at > ?2 AND s.last_seen_at >= ?3)",
-        params![session_id, now, now - limits.idle_ms],
-        |r| r.get(0),
-    )?)
+        session_id,
+        now,
+        now - limits.idle_ms
+    )
+    .one(conn)
+    .await
 }
 
 /// [`create_login_link`] for a link a person makes in Settings (a device link, an invite), with
 /// its row id. A link is a way in without a passkey, so none is made for someone removed, signed
 /// out or set up again while they asked (see [`require_standing`]).
-pub fn create_login_link_as(
-    conn: &Connection,
+pub async fn create_login_link_as(
+    conn: &mut Conn,
     purpose: &str,
     person: Option<i64>,
     by: &Actor,
     minutes: i64,
 ) -> anyhow::Result<(String, i64)> {
-    let secret = create_login_link(conn, purpose, person, by.person(), minutes)?;
-    let id = conn.last_insert_rowid();
-    if let Err(e) = require_standing(conn, by) {
+    let secret = create_login_link(conn, purpose, person, by.person(), minutes).await?;
+    // SQLite's rowid: login_links is keyed by its hash (an id column comes with Postgres, M25.3).
+    let id: i64 = q!("SELECT rowid FROM login_links WHERE hash = ?1", hash_secret(&secret)).one(conn).await?;
+    if let Err(e) = require_standing(conn, by).await {
         // The table's key is the hash: the row id is its rowid.
-        conn.execute("DELETE FROM login_links WHERE rowid = ?1", [id])?;
+        q!("DELETE FROM login_links WHERE rowid = ?1", id).exec(conn).await?;
         return Err(e);
     }
     Ok((secret, id))
@@ -573,25 +603,26 @@ pub fn create_login_link_as(
 /// already revoked everything it found. Call it after that write, in the same database call: a
 /// removal that came first is seen here, and a later one finds what was written. Anyone else (a
 /// token, the server itself) passes.
-pub fn require_standing(conn: &Connection, by: &Actor) -> anyhow::Result<()> {
+pub async fn require_standing(conn: &mut Conn, by: &Actor) -> anyhow::Result<()> {
     let Actor::Owner { session_id, person, .. } = by else { return Ok(()) };
-    let stands: bool = conn.query_row(
+    let stands: bool = q!(
         "SELECT EXISTS (SELECT 1 FROM web_sessions s JOIN people p ON p.id = s.person_id AND p.removed_at IS NULL
                         WHERE s.id = ?1 AND s.person_id = ?2 AND s.revoked_at IS NULL)",
-        params![session_id, person],
-        |r| r.get(0),
-    )?;
+        session_id,
+        person
+    )
+    .one(conn)
+    .await?;
     if !stands {
         bail!("you were signed out or removed while this was under way; nothing was made");
     }
     Ok(())
 }
 
-pub fn end_session(conn: &Connection, session_id: i64) -> anyhow::Result<()> {
-    conn.execute(
-        "UPDATE web_sessions SET revoked_at = ?1 WHERE id = ?2 AND revoked_at IS NULL",
-        params![now_ms(), session_id],
-    )?;
+pub async fn end_session(conn: &mut Conn, session_id: i64) -> anyhow::Result<()> {
+    q!("UPDATE web_sessions SET revoked_at = ?1 WHERE id = ?2 AND revoked_at IS NULL", now_ms(), session_id)
+        .exec(conn)
+        .await?;
     Ok(())
 }
 
@@ -604,64 +635,61 @@ mod tests {
         SessionLimits { idle_ms: 60 * 60_000, max_ms: 24 * 60 * 60_000 }
     }
 
-    #[test]
-    fn token_lifecycle() {
+    #[tokio::test]
+    async fn token_lifecycle() -> anyhow::Result<()> {
         let db = Db::open_memory();
-        db.call_blocking(|c| {
-            c.execute("INSERT INTO projects (slug, name, created_at) VALUES ('vinculum', 'Vinculum', 0)", [])?;
-            assert!(create_token(c, TokenKind::Project, "vinculum agent", None).is_err());
-            assert!(create_token(c, TokenKind::Project, "x", Some("nope")).is_err());
-            assert!(create_token(c, TokenKind::Device, "x", Some("vinculum")).is_err());
+        let mut conn = db.conn().await?;
+        let c = &mut *conn;
+        q!("INSERT INTO projects (slug, name, created_at) VALUES ('vinculum', 'Vinculum', 0)").exec(c).await?;
+        assert!(create_token(c, TokenKind::Project, "vinculum agent", None).await.is_err());
+        assert!(create_token(c, TokenKind::Project, "x", Some("nope")).await.is_err());
+        assert!(create_token(c, TokenKind::Device, "x", Some("vinculum")).await.is_err());
 
-            let (id, secret) = create_token(c, TokenKind::Project, "vinculum agent", Some("vinculum"))?;
-            let actor = token_actor(c, &secret, "10.0.8.2")?.unwrap();
-            assert_eq!(actor.project(), Some("vinculum"));
-            assert!(actor.can_write_project(1));
-            assert!(!actor.can_write_project(2));
-            assert!(actor.require_owner().is_err());
-            assert!(token_actor(c, "af_prj_wrong", "x")?.is_none());
+        let (id, secret) = create_token(c, TokenKind::Project, "vinculum agent", Some("vinculum")).await?;
+        let actor = token_actor(c, &secret, "10.0.8.2").await?.unwrap();
+        assert_eq!(actor.project(), Some("vinculum"));
+        assert!(actor.can_write_project(1));
+        assert!(!actor.can_write_project(2));
+        assert!(actor.require_owner().is_err());
+        assert!(token_actor(c, "af_prj_wrong", "x").await?.is_none());
 
-            let info = list_tokens(c)?;
-            assert_eq!(info[0].last_used_from.as_deref(), Some("10.0.8.2"));
-            assert!(revoke_token(c, id)?);
-            assert!(token_actor(c, &secret, "x")?.is_none());
-            Ok(())
-        })
-        .unwrap();
+        let info = list_tokens(c).await?;
+        assert_eq!(info[0].last_used_from.as_deref(), Some("10.0.8.2"));
+        assert!(revoke_token(c, id).await?);
+        assert!(token_actor(c, &secret, "x").await?.is_none());
+        Ok(())
     }
 
-    #[test]
-    fn login_links_work_once() {
+    #[tokio::test]
+    async fn login_links_work_once() -> anyhow::Result<()> {
         let db = Db::open_memory();
-        db.call_blocking(|c| {
-            let link = create_login_link(c, purpose::SIGNIN, None, None, LINK_MINUTES)?;
-            assert_eq!(peek_login_link(c, &link)?.map(|l| l.purpose).as_deref(), Some("signin"), "peeking keeps it");
-            assert_eq!(consume_login_link(c, &link)?.map(|l| l.purpose).as_deref(), Some("signin"));
-            assert_eq!(consume_login_link(c, &link)?, None);
-            assert_eq!(peek_login_link(c, &link)?, None, "used up");
-            c.execute("UPDATE login_links SET used_at = NULL, expires_at = 0", [])?;
-            assert_eq!(consume_login_link(c, &link)?, None, "expired");
-            Ok(())
-        })
-        .unwrap();
+        let mut conn = db.conn().await?;
+        let c = &mut *conn;
+        let link = create_login_link(c, purpose::SIGNIN, None, None, LINK_MINUTES).await?;
+        assert_eq!(peek_login_link(c, &link).await?.map(|l| l.purpose).as_deref(), Some("signin"), "peeking keeps it");
+        assert_eq!(consume_login_link(c, &link).await?.map(|l| l.purpose).as_deref(), Some("signin"));
+        assert_eq!(consume_login_link(c, &link).await?, None);
+        assert_eq!(peek_login_link(c, &link).await?, None, "used up");
+        q!("UPDATE login_links SET used_at = NULL, expires_at = 0").exec(c).await?;
+        assert_eq!(consume_login_link(c, &link).await?, None, "expired");
+        Ok(())
     }
 
-    #[test]
-    fn sessions_expire_when_idle() {
+    #[tokio::test]
+    async fn sessions_expire_when_idle() -> anyhow::Result<()> {
         let db = Db::open_memory();
-        db.call_blocking(|c| {
-            let p = crate::people::create(c, true, None, webauthn_rs::prelude::Uuid::new_v4())?;
-            let s = create_session(c, p, "link", &limits(), Some("test"), None)?;
-            assert!(matches!(session_actor(c, &s, &limits())?, Some(Actor::Owner { admin: true, .. })));
-            let Some(Actor::Owner { session_id, .. }) = session_actor(c, &s, &limits())? else { unreachable!() };
-            assert!(session_alive(c, session_id, &limits())?);
-            c.execute("UPDATE web_sessions SET last_seen_at = 0", [])?;
-            // What outlives a request (the Log's stream) ends with the idle limit too, before any
-            // request has come to end the session.
-            assert!(!session_alive(c, session_id, &limits())?, "idle for too long, and still alive");
-            assert_eq!(session_actor(c, &s, &limits())?, None);
-            Ok(())
-        })
-        .unwrap();
+        let mut conn = db.conn().await?;
+        let c = &mut *conn;
+        let p = crate::people::create(c, true, None, webauthn_rs::prelude::Uuid::new_v4()).await?;
+        let s = create_session(c, p, "link", &limits(), Some("test"), None).await?;
+        assert!(matches!(session_actor(c, &s, &limits()).await?, Some(Actor::Owner { admin: true, .. })));
+        let Some(Actor::Owner { session_id, .. }) = session_actor(c, &s, &limits()).await? else { unreachable!() };
+        assert!(session_alive(c, session_id, &limits()).await?);
+        q!("UPDATE web_sessions SET last_seen_at = 0").exec(c).await?;
+        // What outlives a request (the Log's stream) ends with the idle limit too, before any
+        // request has come to end the session.
+        assert!(!session_alive(c, session_id, &limits()).await?, "idle for too long, and still alive");
+        assert_eq!(session_actor(c, &s, &limits()).await?, None);
+        Ok(())
     }
 }

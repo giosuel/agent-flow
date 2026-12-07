@@ -54,7 +54,7 @@ async fn welcome(
 ) -> AppResult<Response> {
     actor.require_owner()?;
     let me = actor.person().unwrap_or(0);
-    let person = state.db.call(move |c| people::get(c, me)).await?;
+    let person = state.db.run(async move |c| people::get(c, me).await).await?;
     let p = person.unwrap_or_else(|| people::Person {
         id: me,
         username: None,
@@ -90,7 +90,7 @@ struct ProfileForm {
 async fn save(state: &AppState, actor: &Actor, ip: &str, form: &ProfileForm) -> anyhow::Result<()> {
     let me = actor.person().unwrap_or(0);
     let (u, e, i) = (form.username.clone(), form.email.clone(), form.icon.clone());
-    state.db.call(move |c| people::set_profile(c, me, &u, &e, &i)).await?;
+    state.db.run(async move |c| people::set_profile(c, me, &u, &e, &i).await).await?;
     let entry =
         Entry::new(actor, Via::Page, Action::Write, format!("profile set: {}", form.username.trim().to_lowercase()))
             .ip(Some(ip.to_owned()));

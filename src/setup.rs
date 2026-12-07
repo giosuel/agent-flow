@@ -6,6 +6,7 @@
 //! the binary; from a plain binary it writes those too). Again later to see what's set; it never
 //! overwrites a config. `--dry-run` prints every step without doing it.
 
+use crate::q;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
@@ -170,8 +171,12 @@ fn import(from: &Path, to: &Path) -> anyhow::Result<()> {
         bail!("{} has no flow.db", from.display());
     }
     std::fs::create_dir_all(to)?;
-    let src = rusqlite::Connection::open(&db)?;
-    src.execute("VACUUM INTO ?1", [to.join("flow.db").to_string_lossy()])?;
+    let into = to.join("flow.db").to_string_lossy().into_owned();
+    crate::db::blocking(async move {
+        let mut src = crate::db::connect(&db, false).await?;
+        q!("VACUUM INTO ?1", into).exec(&mut src).await?;
+        anyhow::Ok(())
+    })?;
     /// (device, inode) of a file with several names → its first copy.
     type Linked = std::collections::HashMap<(u64, u64), PathBuf>;
     fn copy(from: &Path, to: &Path, linked: &mut Linked) -> anyhow::Result<()> {
@@ -322,18 +327,18 @@ mod tests {
         assert!(user("nobody-here", "viber:x:1000:1000::/home/viber:/bin/sh\n").is_err());
     }
 
-    #[test]
-    fn imports_a_single_user_folder() {
+    #[tokio::test]
+    async fn imports_a_single_user_folder() {
         let from = tempfile::tempdir().unwrap();
-        let db = crate::db::Db::open(&from.path().join("flow.db")).unwrap();
-        db.call_blocking(|c| crate::projects::create(c, "vinculum", "Vinculum", "t")).unwrap();
+        let db = crate::db::Db::open(&from.path().join("flow.db")).await.unwrap();
+        db.run(async |c| crate::projects::create(c, "vinculum", "Vinculum", "t").await).await.unwrap();
         std::fs::write(from.path().join("vapid.key"), "k").unwrap();
         std::fs::create_dir_all(from.path().join("builds/vinculum")).unwrap();
         std::fs::write(from.path().join("builds/vinculum/b.tar.zst"), "b").unwrap();
         let to = tempfile::tempdir().unwrap();
         import(from.path(), to.path()).unwrap();
-        let copy = rusqlite::Connection::open(to.path().join("flow.db")).unwrap();
-        let n: i64 = copy.query_row("SELECT count(*) FROM projects", [], |r| r.get(0)).unwrap();
+        let mut copy = crate::db::connect(&to.path().join("flow.db"), true).await.unwrap();
+        let n: i64 = q!("SELECT count(*) FROM projects").one(&mut copy).await.unwrap();
         assert_eq!(n, 1);
         assert_eq!(std::fs::read_to_string(to.path().join("vapid.key")).unwrap(), "k");
         assert!(to.path().join("builds/vinculum/b.tar.zst").exists());
@@ -341,11 +346,11 @@ mod tests {
 
     /// Review of #191, item 4: a backup's files folder is hard links to the notes and screenshots,
     /// and stays that after the import instead of becoming a full copy per backup.
-    #[test]
-    fn an_import_keeps_a_backups_hard_links() {
+    #[tokio::test]
+    async fn an_import_keeps_a_backups_hard_links() {
         use std::os::unix::fs::MetadataExt;
         let from = tempfile::tempdir().unwrap();
-        crate::db::Db::open(&from.path().join("flow.db")).unwrap();
+        crate::db::Db::open(&from.path().join("flow.db")).await.unwrap();
         let note = from.path().join("notes/vinculum/N-1.md");
         std::fs::create_dir_all(note.parent().unwrap()).unwrap();
         std::fs::write(&note, "report").unwrap();

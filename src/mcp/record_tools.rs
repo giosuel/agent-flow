@@ -13,6 +13,7 @@ use crate::activity::Action;
 use crate::projects;
 use crate::push::{self, Notification};
 use crate::records::{self, Kind, NewRecord, Patch, Query, Record};
+use crate::sql::Conn;
 use crate::util::{fmt_utc, now_ms};
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -308,13 +309,13 @@ pub struct AddToTest {
 }
 
 /// A build of the project named as "B-67" or "67".
-fn named_build(c: &rusqlite::Connection, slug: &str, b: &str) -> anyhow::Result<crate::records::Record> {
+async fn named_build(c: &mut Conn, slug: &str, b: &str) -> anyhow::Result<crate::records::Record> {
     let b = b.trim();
     let n = b.strip_prefix("B-").or_else(|| b.strip_prefix("b-")).unwrap_or(b);
     if n.is_empty() || !n.bytes().all(|x| x.is_ascii_digit()) {
         anyhow::bail!("build {b:?} isn't a build id, e.g. B-67");
     }
-    crate::records::find_str(c, &format!("{slug}/B-{n}"), None)
+    crate::records::find_str(c, &format!("{slug}/B-{n}"), None).await
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -549,8 +550,8 @@ fn check_item(t: &TaskItem) -> Result<(), String> {
 
 /// Adds one checked task to a step. Added while the step is under way (and not said to be
 /// planned), it's marked added, with where it came from ("found" unless said).
-fn add_one(
-    tx: &rusqlite::Connection,
+async fn add_one(
+    tx: &mut Conn,
     project_id: i64,
     m: Option<&projects::Milestone>,
     t: TaskItem,
@@ -603,19 +604,20 @@ fn add_one(
             data,
             ..Default::default()
         },
-    )?;
-    let started = if state == "doing" { crate::steps::task_started(tx, &r, actor)? } else { Vec::new() };
+    )
+    .await?;
+    let started = if state == "doing" { crate::steps::task_started(tx, &r, actor).await? } else { Vec::new() };
     Ok((r, started))
 }
 
 /// One task's update (update_task applies it to each of `ids`).
-fn update_one(
-    tx: &rusqlite::Connection,
+async fn update_one(
+    tx: &mut Conn,
     a: &crate::auth::Actor,
     id: &str,
     p: &UpdateTask,
 ) -> anyhow::Result<(Record, bool, Vec<String>)> {
-    let mut r = writable(tx, a, id)?;
+    let mut r = writable(tx, a, id).await?;
     if r.kind != Kind::Task {
         anyhow::bail!("{} isn't a task", r.ref_id);
     }
@@ -625,19 +627,19 @@ fn update_one(
             anyhow::bail!("say why it's archived, in note");
         }
         let changed = r.state != "archived";
-        let r = crate::steps::archive_record(tx, &r, &p.note, None, &a.name())?;
+        let r = crate::steps::archive_record(tx, &r, &p.note, None, &a.name()).await?;
         return Ok((r, changed, Vec::new()));
     }
     // Blocking it brings it back like any other state does: blocked while still marked as
     // archived, it came back as a todo that said it was archived once its question was answered.
     let blocks = p.blocked_by.as_deref().is_some_and(|b| !b.trim().is_empty());
     if r.state == "archived" && (p.state.is_some() || blocks) {
-        r = crate::steps::restore_record(tx, &r, &a.name())?;
+        r = crate::steps::restore_record(tx, &r, &a.name()).await?;
     }
     let milestone_id = match &p.milestone {
         Some(name) => {
             // Any step, concluded ones too (the owner, 2026-11-12: agents edit steps and tasks freely).
-            let m = projects::find_milestone(tx, r.project_id, name)?;
+            let m = projects::find_milestone(tx, r.project_id, name).await?;
             Some(Some(m.id))
         }
         None => None,
@@ -720,12 +722,13 @@ fn update_one(
             note: p.note.clone(),
             ..Default::default()
         },
-    )?;
+    )
+    .await?;
     if let Some(by) = &blocked_by {
-        r = crate::steps::block(tx, &r, by, &a.name())?;
+        r = crate::steps::block(tx, &r, by, &a.name()).await?;
         changed = true;
     }
-    let started = if to_doing { crate::steps::task_started(tx, &r, &a.name())? } else { Vec::new() };
+    let started = if to_doing { crate::steps::task_started(tx, &r, &a.name()).await? } else { Vec::new() };
     Ok((r, changed, started))
 }
 
@@ -740,13 +743,13 @@ fn one_or_many(id: &str, ids: &[String]) -> anyhow::Result<Vec<String>> {
     }
 }
 
-fn update_decision_one(
-    tx: &rusqlite::Connection,
+async fn update_decision_one(
+    tx: &mut Conn,
     a: &crate::auth::Actor,
     id: &str,
     p: &UpdateDecision,
 ) -> anyhow::Result<(Record, bool)> {
-    let d = writable(tx, a, id)?;
+    let d = writable(tx, a, id).await?;
     if d.kind != Kind::Decision {
         anyhow::bail!("{} isn't a decision", d.ref_id);
     }
@@ -773,7 +776,7 @@ fn update_decision_one(
         data.insert("said_at".into(), parse_date(at)?.into());
     }
     let milestone_id = match p.scope.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(s) => Some(projects::scope(tx, d.project_id, Some(s))?.map(|m| m.id)),
+        Some(s) => Some(projects::scope(tx, d.project_id, Some(s)).await?.map(|m| m.id)),
         None => None,
     };
     let (mut d, mut changed) = records::update(
@@ -789,22 +792,23 @@ fn update_decision_one(
             note: reason.to_owned(),
             ..Default::default()
         },
-    )?;
+    )
+    .await?;
     if let Some(by) = p.replaced_by.as_deref().map(str::trim).filter(|b| !b.is_empty()) {
-        let newer = records::find_str(tx, by, Some(&d.project))?;
+        let newer = records::find_str(tx, by, Some(&d.project)).await?;
         if newer.kind != Kind::Decision || newer.project_id != d.project_id {
             anyhow::bail!("replaced_by is a newer decision of the same project");
         }
-        changed |= records::link(tx, &newer, &d, "supersedes", &a.name())?;
-        d = records::get(tx, d.id)?;
+        changed |= records::link(tx, &newer, &d, "supersedes", &a.name()).await?;
+        d = records::get(tx, d.id).await?;
     }
     match p.state.as_deref() {
         Some("archived") if d.state != "archived" => {
-            d = crate::steps::archive_record(tx, &d, reason, None, &a.name())?;
+            d = crate::steps::archive_record(tx, &d, reason, None, &a.name()).await?;
             changed = true;
         }
         Some("current") => {
-            d = crate::steps::restore_record(tx, &d, &a.name())?;
+            d = crate::steps::restore_record(tx, &d, &a.name()).await?;
             changed = true;
         }
         _ => {}
@@ -814,8 +818,8 @@ fn update_decision_one(
 
 /// Records one decision (record_decision, and each of record_decisions). `earlier` maps "#n" to
 /// the decisions made before it in the same batch, so a batch can replace its own entries.
-fn decide(
-    tx: &rusqlite::Connection,
+async fn decide(
+    tx: &mut Conn,
     a: &crate::auth::Actor,
     project: &projects::Project,
     p: &RecordDecision,
@@ -831,26 +835,26 @@ fn decide(
         Some(s) => parse_date(s)?,
         None => now_ms(),
     };
-    let find = |id: &str| -> anyhow::Result<Record> {
+    async fn find(tx: &mut Conn, earlier: &[Record], slug: &str, id: &str) -> anyhow::Result<Record> {
         if let Some(n) = id.trim().strip_prefix('#').and_then(|n| n.parse::<usize>().ok()) {
             return earlier
                 .get(n.wrapping_sub(1))
                 .cloned()
                 .ok_or_else(|| anyhow::anyhow!("#{n} isn't an earlier decision of this batch"));
         }
-        records::find_str(tx, id, Some(&project.slug))
-    };
+        records::find_str(tx, id, Some(slug)).await
+    }
     let mut data = Map::new();
     data.insert("owner_words".into(), p.owner_words.trim().into());
     data.insert("said_at".into(), said_at.into());
     data.insert("source".into(), p.source.trim().into());
     // The question's scope when it answers one and none is given.
     let scope = match (&p.scope, &p.answers) {
-        (None, Some(q)) => match find(q) {
+        (None, Some(q)) => match find(tx, earlier, &project.slug, q).await {
             Ok(q) if q.kind == Kind::Question => q.milestone_id,
-            _ => projects::scope(tx, project.id, None)?.map(|m| m.id),
+            _ => projects::scope(tx, project.id, None).await?.map(|m| m.id),
         },
-        _ => projects::scope(tx, project.id, p.scope.as_deref())?.map(|m| m.id),
+        _ => projects::scope(tx, project.id, p.scope.as_deref()).await?.map(|m| m.id),
     };
     let d = records::create(
         tx,
@@ -865,31 +869,27 @@ fn decide(
             data,
             ..Default::default()
         },
-    )?;
+    )
+    .await?;
     if let Some(q) = &p.answers {
-        let q = find(q)?;
+        let q = find(tx, earlier, &project.slug, q).await?;
         // An answer given in chat closes the question too (the owner, 2026-11-12).
         if q.kind == Kind::Question && q.state == "open" {
-            records::answer_question(tx, &q, None, p.owner_words.trim(), &a.name())?;
+            records::answer_question(tx, &q, None, p.owner_words.trim(), &a.name()).await?;
         }
-        records::link(tx, &d, &q, "answers", &a.name())?;
+        records::link(tx, &d, &q, "answers", &a.name()).await?;
     }
     if let Some(old) = &p.supersedes {
-        let old = find(old)?;
+        let old = find(tx, earlier, &project.slug, old).await?;
         if old.kind != Kind::Decision {
             anyhow::bail!("{} isn't a decision", old.ref_id);
         }
-        records::link(tx, &d, &old, "supersedes", &a.name())?;
+        records::link(tx, &d, &old, "supersedes", &a.name()).await?;
     }
     Ok(d)
 }
 
-fn adr(
-    tx: &rusqlite::Connection,
-    a: &crate::auth::Actor,
-    project: &projects::Project,
-    p: &AddAdr,
-) -> anyhow::Result<Record> {
+async fn adr(tx: &mut Conn, a: &crate::auth::Actor, project: &projects::Project, p: &AddAdr) -> anyhow::Result<Record> {
     let mut data = Map::new();
     data.insert("repo".into(), p.repo.trim().into());
     data.insert("path".into(), p.path.trim().trim_start_matches('/').into());
@@ -901,10 +901,11 @@ fn adr(
         project.id,
         &a.name(),
         NewRecord { kind: Some(Kind::Adr), title: p.title.clone(), tags: p.tags.clone(), data, ..Default::default() },
-    )?;
+    )
+    .await?;
     if let Some(d) = &p.records {
-        let d = records::find_str(tx, d, Some(&project.slug))?;
-        records::link(tx, &r, &d, "records", &a.name())?;
+        let d = records::find_str(tx, d, Some(&project.slug)).await?;
+        records::link(tx, &r, &d, "records", &a.name()).await?;
     }
     Ok(r)
 }
@@ -944,11 +945,11 @@ impl FlowMcp {
         let outcome = self
             .state
             .db
-            .call(move |c| {
-                let tx = c.transaction()?;
-                let project = target_project(&tx, &a, p.project.as_deref(), true)?;
+            .run(async move |c| {
+                let mut tx = crate::sql::tx(c).await?;
+                let project = target_project(&mut tx, &a, p.project.as_deref(), true).await?;
                 let m = match p.milestone.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
-                    Some(name) => Some(projects::find_milestone(&tx, project.id, name)?),
+                    Some(name) => Some(projects::find_milestone(&mut tx, project.id, name).await?),
                     None => None,
                 };
                 let history = p.task.state.as_deref() == Some("done");
@@ -959,8 +960,8 @@ impl FlowMcp {
                     anyhow::bail!("{} is concluded; add the task to a step that isn't", m.name);
                 }
                 check_item(&p.task).map_err(|e| anyhow::anyhow!("the task needs {e}"))?;
-                let (r, started) = add_one(&tx, project.id, m.as_ref(), p.task, &a.name())?;
-                tx.commit()?;
+                let (r, started) = add_one(&mut tx, project.id, m.as_ref(), p.task, &a.name()).await?;
+                tx.commit().await?;
                 let mut reply = brief(&r);
                 if !started.is_empty() {
                     reply["started"] = started.into();
@@ -990,11 +991,11 @@ impl FlowMcp {
         let outcome = self
             .state
             .db
-            .call(move |c| {
-                let tx = c.transaction()?;
-                let project = target_project(&tx, &a, p.project.as_deref(), true)?;
+            .run(async move |c| {
+                let mut tx = crate::sql::tx(c).await?;
+                let project = target_project(&mut tx, &a, p.project.as_deref(), true).await?;
                 let m = match p.milestone.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
-                    Some(name) => Some(projects::find_milestone(&tx, project.id, name)?),
+                    Some(name) => Some(projects::find_milestone(&mut tx, project.id, name).await?),
                     None => None,
                 };
                 let history = p.tasks.iter().all(|t| t.state.as_deref() == Some("done"));
@@ -1024,14 +1025,14 @@ impl FlowMcp {
                 // The step is under way once one of them starts; read it fresh for each.
                 for t in p.tasks {
                     let m = match &m {
-                        Some(m) => Some(projects::get_milestone(&tx, m.id)?),
+                        Some(m) => Some(projects::get_milestone(&mut tx, m.id).await?),
                         None => None,
                     };
-                    let (r, started) = add_one(&tx, project.id, m.as_ref(), t, &a.name())?;
+                    let (r, started) = add_one(&mut tx, project.id, m.as_ref(), t, &a.name()).await?;
                     ids.push(r.short_id());
                     started_all.extend(started);
                 }
-                tx.commit()?;
+                tx.commit().await?;
                 let n = ids.len();
                 let name = m.as_ref().map(|m| m.name.clone()).unwrap_or_default();
                 let mut reply = json!({"ids": ids, "milestone": name});
@@ -1061,14 +1062,14 @@ impl FlowMcp {
         let outcome = self
             .state
             .db
-            .call(move |c| {
-                let tx = c.transaction()?;
-                let project = target_project(&tx, &a, p.project.as_deref(), true)?;
-                let m = projects::find_milestone(&tx, project.id, &p.milestone)?;
-                let tasks = crate::steps::tasks_of(&tx, m.id)?;
+            .run(async move |c| {
+                let mut tx = crate::sql::tx(c).await?;
+                let project = target_project(&mut tx, &a, p.project.as_deref(), true).await?;
+                let m = projects::find_milestone(&mut tx, project.id, &p.milestone).await?;
+                let tasks = crate::steps::tasks_of(&mut tx, m.id).await?;
                 let mut order: Vec<&Record> = Vec::new();
                 for id in &p.ids {
-                    let r = records::find_str(&tx, id, Some(&project.slug))?;
+                    let r = records::find_str(&mut tx, id, Some(&project.slug)).await?;
                     let Some(t) = tasks.iter().find(|t| t.id == r.id) else {
                         anyhow::bail!("{} isn't a task of {}", r.short_id(), m.name);
                     };
@@ -1087,15 +1088,16 @@ impl FlowMcp {
                     let pos = base + i as f64;
                     if t.position != Some(pos) {
                         records::update(
-                            &tx,
+                            &mut tx,
                             t,
                             &a.name(),
                             Patch { position: Some(pos), quiet: true, ..Default::default() },
-                        )?;
+                        )
+                        .await?;
                     }
                 }
                 let ids: Vec<String> = order.iter().map(|t| t.short_id()).collect();
-                tx.commit()?;
+                tx.commit().await?;
                 Ok(Outcome::new(json!({"milestone": m.name, "order": ids}))
                     .summary(format!("tasks of {} ordered", m.name))
                     .project(project.slug))
@@ -1117,9 +1119,9 @@ impl FlowMcp {
         let outcome = self
             .state
             .db
-            .call(move |c| {
-                let project = target_project(c, &a, None, true)?;
-                let on = crate::times::resolve_on(c, project.id, &project.slug, p.on.as_deref())?;
+            .run(async move |c| {
+                let project = target_project(c, &a, None, true).await?;
+                let on = crate::times::resolve_on(c, project.id, &project.slug, p.on.as_deref()).await?;
                 let t = crate::times::add(
                     c,
                     project.id,
@@ -1135,7 +1137,8 @@ impl FlowMcp {
                         job_id: None,
                     },
                     &a.name(),
-                )?;
+                )
+                .await?;
                 Ok(Outcome::new(json!({"on": t.on, "logged": t.what}))
                     .summary(format!("timing on {}", t.on))
                     .project(project.slug))
@@ -1157,9 +1160,9 @@ impl FlowMcp {
         let outcome = self
             .state
             .db
-            .call(move |c| {
-                let tx = c.transaction()?;
-                let project = target_project(&tx, &a, None, true)?;
+            .run(async move |c| {
+                let mut tx = crate::sql::tx(c).await?;
+                let project = target_project(&mut tx, &a, None, true).await?;
                 let category = crate::screenshots::category(&p.category)?;
                 if p.text.trim().is_empty() {
                     anyhow::bail!("a text note needs its text; a file goes up with `flow note <file>`");
@@ -1174,9 +1177,10 @@ impl FlowMcp {
                     data.insert("resurface".into(), text.into());
                     data.insert("resurface_at".into(), at.map(Value::from).unwrap_or(Value::Null));
                 }
-                let (target, step) = crate::notes::target(&tx, &project, p.record.as_deref().unwrap_or("").trim())?;
+                let (target, step) =
+                    crate::notes::target(&mut tx, &project, p.record.as_deref().unwrap_or("").trim()).await?;
                 let n = records::create(
-                    &tx,
+                    &mut tx,
                     project.id,
                     &a.name(),
                     NewRecord {
@@ -1187,11 +1191,12 @@ impl FlowMcp {
                         data,
                         ..Default::default()
                     },
-                )?;
+                )
+                .await?;
                 if let Some(target) = &target {
-                    records::link(&tx, &n, target, "relates", &a.name())?;
+                    records::link(&mut tx, &n, target, "relates", &a.name()).await?;
                 }
-                tx.commit()?;
+                tx.commit().await?;
                 Ok(Outcome::new(json!({"id": n.ref_id}))
                     .summary(format!("note {} added", n.short_id()))
                     .project(project.slug)
@@ -1213,9 +1218,9 @@ impl FlowMcp {
         let outcome = self
             .state
             .db
-            .call(move |c| {
-                let tx = c.transaction()?;
-                let n = writable(&tx, &a, &p.id)?;
+            .run(async move |c| {
+                let mut tx = crate::sql::tx(c).await?;
+                let n = writable(&mut tx, &a, &p.id).await?;
                 if n.kind != Kind::Note {
                     anyhow::bail!("{} isn't a note", n.ref_id);
                 }
@@ -1244,12 +1249,13 @@ impl FlowMcp {
                     }
                 }
                 let (n, changed) = records::update(
-                    &tx,
+                    &mut tx,
                     &n,
                     &a.name(),
                     Patch { title: p.name, body: p.text, state: p.state, data, note: p.note, ..Default::default() },
-                )?;
-                tx.commit()?;
+                )
+                .await?;
+                tx.commit().await?;
                 Ok(Outcome::new(json!({"id": n.ref_id, "state": n.state, "changed": changed}))
                     .summary(format!("note {} updated", n.short_id()))
                     .project(n.project.clone())
@@ -1271,9 +1277,9 @@ impl FlowMcp {
         let outcome = self
             .state
             .db
-            .call(move |c| {
-                let tx = c.transaction()?;
-                let r = writable(&tx, &a, &p.id)?;
+            .run(async move |c| {
+                let mut tx = crate::sql::tx(c).await?;
+                let r = writable(&mut tx, &a, &p.id).await?;
                 if r.kind != Kind::Screenshot {
                     anyhow::bail!("{} isn't a screenshot", r.ref_id);
                 }
@@ -1291,12 +1297,13 @@ impl FlowMcp {
                     }
                 }
                 let (r, changed) = records::update(
-                    &tx,
+                    &mut tx,
                     &r,
                     &a.name(),
                     Patch { title: p.name, body: p.description, data, ..Default::default() },
-                )?;
-                tx.commit()?;
+                )
+                .await?;
+                tx.commit().await?;
                 Ok(Outcome::new(
                     json!({"id": r.ref_id, "mockup_state": r.data.get("mockup_state"), "changed": changed}),
                 )
@@ -1324,18 +1331,18 @@ impl FlowMcp {
         let outcome = self
             .state
             .db
-            .call(move |c| {
-                let tx = c.transaction()?;
-                let q = writable(&tx, &a, &p.id)?;
+            .run(async move |c| {
+                let mut tx = crate::sql::tx(c).await?;
+                let q = writable(&mut tx, &a, &p.id).await?;
                 if q.kind != Kind::Question {
                     anyhow::bail!("{} isn't a question", q.ref_id);
                 }
                 if p.owner_words.trim().is_empty() {
                     anyhow::bail!("owner_words: quote what the owner said");
                 }
-                let (q, d) = records::answer_and_decide(&tx, &q, p.option, p.owner_words.trim(), &a.name(), p.decision.as_deref(), "owner, in chat")?;
-                let scope = projects::scope_name(&tx, d.milestone_id);
-                tx.commit()?;
+                let (q, d) = records::answer_and_decide(&mut tx, &q, p.option, p.owner_words.trim(), &a.name(), p.decision.as_deref(), "owner, in chat").await?;
+                let scope = projects::scope_name(&mut tx, d.milestone_id).await;
+                tx.commit().await?;
                 Ok(Outcome::new(json!({"question": q.ref_id, "state": q.state, "decision": d.ref_id, "scope": scope,
                     "check": "does this change an earlier decision? update_decision: edit, archive, scope or replaced_by"}))
                     .summary(format!("{} answered in chat; decision {}", q.short_id(), d.short_id()))
@@ -1362,17 +1369,17 @@ impl FlowMcp {
         let outcome = self
             .state
             .db
-            .call(move |c| {
-                let tx = c.transaction()?;
+            .run(async move |c| {
+                let mut tx = crate::sql::tx(c).await?;
                 let ids = one_or_many(&p.id, &p.ids)?;
                 let mut done = Vec::new();
                 let mut project = String::new();
                 for id in &ids {
-                    let (d, changed) = update_decision_one(&tx, &a, id, &p)?;
+                    let (d, changed) = update_decision_one(&mut tx, &a, id, &p).await?;
                     project = d.project.clone();
-                    done.push(json!({"id": d.ref_id, "state": d.state, "scope": projects::scope_name(&tx, d.milestone_id), "changed": changed}));
+                    done.push(json!({"id": d.ref_id, "state": d.state, "scope": projects::scope_name(&mut tx, d.milestone_id).await, "changed": changed}));
                 }
-                tx.commit()?;
+                tx.commit().await?;
                 let reply = if done.len() == 1 { done[0].clone() } else { json!({"decisions": done}) };
                 Ok(Outcome::new(reply).summary(format!("{} decision(s) updated", ids.len())).project(project))
             })
@@ -1394,7 +1401,7 @@ impl FlowMcp {
         let outcome = self
             .state
             .db
-            .call(move |c| {
+            .run(async move |c| {
                 let mut ids: Vec<String> = p.ids.clone();
                 if !p.id.trim().is_empty() {
                     ids.insert(0, p.id.clone());
@@ -1405,17 +1412,17 @@ impl FlowMcp {
                 if ids.len() > 50 {
                     anyhow::bail!("at most 50 tasks at once");
                 }
-                let tx = c.transaction()?;
+                let mut tx = crate::sql::tx(c).await?;
                 let mut out = Vec::new();
                 let mut started_all = Vec::new();
                 let mut any = false;
                 for id in &ids {
-                    let (r, changed, started) = update_one(&tx, &a, id, &p)?;
+                    let (r, changed, started) = update_one(&mut tx, &a, id, &p).await?;
                     any |= changed;
                     started_all.extend(started);
                     out.push(r);
                 }
-                tx.commit()?;
+                tx.commit().await?;
                 let first = out[0].clone();
                 let mut reply = if out.len() == 1 {
                     brief(&first)
@@ -1448,8 +1455,8 @@ impl FlowMcp {
         let outcome = self
             .state
             .db
-            .call(move |c| {
-                let tx = c.transaction()?;
+            .run(async move |c| {
+                let mut tx = crate::sql::tx(c).await?;
                 let ids = one_or_many(&p.id, &p.ids)?;
                 let reason = p.reason.trim();
                 if reason.is_empty() {
@@ -1458,25 +1465,25 @@ impl FlowMcp {
                 let mut done = Vec::new();
                 let mut project = String::new();
                 for id in &ids {
-                    let q = writable(&tx, &a, id)?;
+                    let q = writable(&mut tx, &a, id).await?;
                     if q.kind != Kind::Question {
                         anyhow::bail!("{} isn't a question", q.ref_id);
                     }
                     let milestone_id = match p.scope.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                        Some(s) => Some(projects::scope(&tx, q.project_id, Some(s))?.map(|m| m.id)),
+                        Some(s) => Some(projects::scope(&mut tx, q.project_id, Some(s)).await?.map(|m| m.id)),
                         None => None,
                     };
                     let (mut q, mut changed) = records::update(
-                        &tx,
+                        &mut tx,
                         &q,
                         &a.name(),
                         Patch { title: p.title.clone(), body: p.body.clone(), milestone_id, note: reason.to_owned(), ..Default::default() },
-                    )?;
+                    ).await?;
                     match p.state.as_deref() {
                         None => {}
                         Some("archived") => {
                             if q.state != "archived" {
-                                q = crate::steps::archive_record(&tx, &q, reason, None, &a.name())?;
+                                q = crate::steps::archive_record(&mut tx, &q, reason, None, &a.name()).await?;
                                 changed = true;
                             }
                         }
@@ -1484,7 +1491,7 @@ impl FlowMcp {
                             if q.state != "archived" {
                                 anyhow::bail!("{} is {}; only an archived question is brought back", q.short_id(), q.state);
                             }
-                            q = crate::steps::restore_record(&tx, &q, &a.name())?;
+                            q = crate::steps::restore_record(&mut tx, &q, &a.name()).await?;
                             if q.state != st {
                                 anyhow::bail!("{} comes back as {} (what it was)", q.short_id(), q.state);
                             }
@@ -1493,9 +1500,9 @@ impl FlowMcp {
                         Some(other) => anyhow::bail!("state {other:?}: archived, or open/answered to bring one back"),
                     }
                     project = q.project.clone();
-                    done.push(json!({"id": q.ref_id, "state": q.state, "scope": projects::scope_name(&tx, q.milestone_id), "changed": changed}));
+                    done.push(json!({"id": q.ref_id, "state": q.state, "scope": projects::scope_name(&mut tx, q.milestone_id).await, "changed": changed}));
                 }
-                tx.commit()?;
+                tx.commit().await?;
                 let reply = if done.len() == 1 { done[0].clone() } else { json!({"questions": done}) };
                 Ok(Outcome::new(reply).summary(format!("{} question(s) updated", ids.len())).project(project))
             })
@@ -1525,9 +1532,9 @@ impl FlowMcp {
         let outcome = self
             .state
             .db
-            .call(move |c| {
-                let tx = c.transaction()?;
-                let project = target_project(&tx, &a, None, true)?;
+            .run(async move |c| {
+                let mut tx = crate::sql::tx(c).await?;
+                let project = target_project(&mut tx, &a, None, true).await?;
                 if let Some(n) = p.recommended
                     && (n == 0 || n as usize > p.options.len())
                 {
@@ -1560,20 +1567,17 @@ impl FlowMcp {
                     }
                     data.insert("in_chat".into(), true.into());
                 }
-                let scope = projects::scope(&tx, project.id, p.scope.as_deref())?;
-                let related: Vec<Record> = p
-                    .related
-                    .iter()
-                    .map(|r| {
-                        let d = records::find_str(&tx, r, Some(&project.slug))?;
-                        if d.kind != Kind::Decision || d.project_id != project.id {
-                            anyhow::bail!("related: {} isn't a decision of {}", d.ref_id, project.slug);
-                        }
-                        Ok(d)
-                    })
-                    .collect::<anyhow::Result<_>>()?;
+                let scope = projects::scope(&mut tx, project.id, p.scope.as_deref()).await?;
+                let mut related: Vec<Record> = Vec::new();
+                for r in &p.related {
+                    let d = records::find_str(&mut tx, r, Some(&project.slug)).await?;
+                    if d.kind != Kind::Decision || d.project_id != project.id {
+                        anyhow::bail!("related: {} isn't a decision of {}", d.ref_id, project.slug);
+                    }
+                    related.push(d);
+                }
                 let q = records::create(
-                    &tx,
+                    &mut tx,
                     project.id,
                     &a.name(),
                     NewRecord {
@@ -1585,24 +1589,25 @@ impl FlowMcp {
                         data,
                         ..Default::default()
                     },
-                )?;
+                )
+                .await?;
                 for d in &related {
-                    records::link(&tx, &q, d, "relates", &a.name())?;
+                    records::link(&mut tx, &q, d, "relates", &a.name()).await?;
                 }
                 for b in &p.blocks {
-                    let target = records::find_str(&tx, b, Some(&project.slug))?;
+                    let target = records::find_str(&mut tx, b, Some(&project.slug)).await?;
                     // A task it blocks waits for the answer (the owner, 2026-11-12: "if its facing
                     // me, it always links to a question"); other records just get the link.
                     // One that was put away (archived, skipped) stays put away, with the link.
                     if target.kind == Kind::Task
                         && !matches!(target.state.as_str(), "done" | "parked" | "archived" | "skipped")
                     {
-                        crate::steps::block(&tx, &target, &q.ref_id, &a.name())?;
+                        crate::steps::block(&mut tx, &target, &q.ref_id, &a.name()).await?;
                     } else {
-                        records::link(&tx, &q, &target, "blocks", &a.name())?;
+                        records::link(&mut tx, &q, &target, "blocks", &a.name()).await?;
                     }
                 }
-                tx.commit()?;
+                tx.commit().await?;
                 Ok((
                     Outcome::new(json!({"id": q.ref_id, "state": "open", "going_ahead": going_ahead,
                         "scope": scope.as_ref().map(|m| m.name.clone()).unwrap_or_else(|| "project".into())}))
@@ -1651,11 +1656,14 @@ impl FlowMcp {
         let outcome = self
             .state
             .db
-            .call(move |c| {
-                let project = target_project(c, &a, None, true)?;
-                let build = p.build.as_deref().filter(|b| !b.trim().is_empty()).map(|b| named_build(c, &project.slug, b)).transpose()?;
-                let r = crate::totest::add(c, project.id, &a.name(), &p.title, &p.how, &p.category, build.as_ref())?;
-                Ok(Outcome::new(json!({"id": r.ref_id, "category": r.str("category"), "open": crate::totest::open_count(c, project.id)?}))
+            .run(async move |c| {
+                let project = target_project(c, &a, None, true).await?;
+                let build = match p.build.as_deref().filter(|b| !b.trim().is_empty()) {
+                    Some(b) => Some(named_build(c, &project.slug, b).await?),
+                    None => None,
+                };
+                let r = crate::totest::add(c, project.id, &a.name(), &p.title, &p.how, &p.category, build.as_ref()).await?;
+                Ok(Outcome::new(json!({"id": r.ref_id, "category": r.str("category"), "open": crate::totest::open_count(c, project.id).await?}))
                     .summary(format!("to test {}: {}", r.short_id(), r.title))
                     .project(project.slug)
                     .target(r.ref_id))
@@ -1677,18 +1685,18 @@ impl FlowMcp {
         let outcome = self
             .state
             .db
-            .call(move |c| {
+            .run(async move |c| {
                 if p.ids.is_empty() {
                     anyhow::bail!("name the items, e.g. [\"TT-3\"]");
                 }
-                let tx = c.transaction()?;
+                let mut tx = crate::sql::tx(c).await?;
                 let mut done = Vec::new();
                 for id in &p.ids {
-                    let item = writable(&tx, &a, id)?;
-                    let r = crate::totest::agent_resolve(&tx, &item, p.result.trim(), &p.note, &a.name())?;
+                    let item = writable(&mut tx, &a, id).await?;
+                    let r = crate::totest::agent_resolve(&mut tx, &item, p.result.trim(), &p.note, &a.name()).await?;
                     done.push(json!({"id": r.ref_id, "state": r.state}));
                 }
-                tx.commit()?;
+                tx.commit().await?;
                 let n = done.len();
                 Ok(Outcome::new(json!({"items": done})).summary(format!("{n} to test: {}", p.result.trim())))
             })
@@ -1707,9 +1715,9 @@ impl FlowMcp {
         let outcome = self
             .state
             .db
-            .call(move |c| {
-                let tx = c.transaction()?;
-                let q = writable(&tx, &a, &p.id)?;
+            .run(async move |c| {
+                let mut tx = crate::sql::tx(c).await?;
+                let q = writable(&mut tx, &a, &p.id).await?;
                 if q.kind != Kind::Question || q.state != "open" {
                     anyhow::bail!("{} isn't an open question", q.ref_id);
                 }
@@ -1717,14 +1725,15 @@ impl FlowMcp {
                     anyhow::bail!("say why it's withdrawn");
                 }
                 let (q, _) = records::update(
-                    &tx,
+                    &mut tx,
                     &q,
                     &a.name(),
                     Patch { state: Some("withdrawn".into()), note: p.reason, ..Default::default() },
-                )?;
+                )
+                .await?;
                 // The tasks it blocked go back to todo, as after an answer.
-                crate::steps::unblock_after_withdraw(&tx, &q, &a.name())?;
-                tx.commit()?;
+                crate::steps::unblock_after_withdraw(&mut tx, &q, &a.name()).await?;
+                tx.commit().await?;
                 Ok(Outcome::new(brief(&q))
                     .summary(format!("question {} withdrawn", q.short_id()))
                     .project(q.project.clone())
@@ -1746,11 +1755,11 @@ impl FlowMcp {
         let outcome = self
             .state
             .db
-            .call(move |c| {
-                let tx = c.transaction()?;
-                let project = target_project(&tx, &a, p.project.as_deref(), true)?;
-                let d = decide(&tx, &a, &project, &p, &[])?;
-                tx.commit()?;
+            .run(async move |c| {
+                let mut tx = crate::sql::tx(c).await?;
+                let project = target_project(&mut tx, &a, p.project.as_deref(), true).await?;
+                let d = decide(&mut tx, &a, &project, &p, &[]).await?;
+                tx.commit().await?;
                 Ok(Outcome::new(json!({"id": d.ref_id}))
                     .summary(format!("decision {} recorded", d.short_id()))
                     .project(project.slug)
@@ -1771,11 +1780,11 @@ impl FlowMcp {
         let outcome = self
             .state
             .db
-            .call(move |c| {
-                let tx = c.transaction()?;
-                let project = target_project(&tx, &a, p.project.as_deref(), true)?;
-                let r = adr(&tx, &a, &project, &p)?;
-                tx.commit()?;
+            .run(async move |c| {
+                let mut tx = crate::sql::tx(c).await?;
+                let project = target_project(&mut tx, &a, p.project.as_deref(), true).await?;
+                let r = adr(&mut tx, &a, &project, &p).await?;
+                tx.commit().await?;
                 Ok(Outcome::new(json!({"id": r.ref_id}))
                     .summary(format!("ADR {} added", r.short_id()))
                     .project(project.slug)
@@ -1798,19 +1807,20 @@ impl FlowMcp {
         let outcome = self
             .state
             .db
-            .call(move |c| {
+            .run(async move |c| {
                 if p.decisions.is_empty() || p.decisions.len() > 100 {
                     anyhow::bail!("give 1 to 100 decisions");
                 }
-                let tx = c.transaction()?;
-                let project = target_project(&tx, &a, p.project.as_deref(), true)?;
+                let mut tx = crate::sql::tx(c).await?;
+                let project = target_project(&mut tx, &a, p.project.as_deref(), true).await?;
                 let mut made: Vec<Record> = Vec::new();
                 for (i, d) in p.decisions.iter().enumerate() {
-                    let r = decide(&tx, &a, &project, d, &made)
+                    let r = decide(&mut tx, &a, &project, d, &made)
+                        .await
                         .map_err(|e| anyhow::anyhow!("nothing recorded; #{}: {e:#}", i + 1))?;
                     made.push(r);
                 }
-                tx.commit()?;
+                tx.commit().await?;
                 let ids: Vec<String> = made.iter().map(|r| r.short_id()).collect();
                 Ok(Outcome::new(json!({"ids": ids}))
                     .summary(format!("{} decisions recorded", ids.len()))
@@ -1832,19 +1842,20 @@ impl FlowMcp {
         let outcome = self
             .state
             .db
-            .call(move |c| {
+            .run(async move |c| {
                 if p.adrs.is_empty() || p.adrs.len() > 100 {
                     anyhow::bail!("give 1 to 100 ADRs");
                 }
-                let tx = c.transaction()?;
-                let project = target_project(&tx, &a, p.project.as_deref(), true)?;
+                let mut tx = crate::sql::tx(c).await?;
+                let project = target_project(&mut tx, &a, p.project.as_deref(), true).await?;
                 let mut ids = Vec::new();
                 for (i, x) in p.adrs.iter().enumerate() {
-                    let r =
-                        adr(&tx, &a, &project, x).map_err(|e| anyhow::anyhow!("nothing added; #{}: {e:#}", i + 1))?;
+                    let r = adr(&mut tx, &a, &project, x)
+                        .await
+                        .map_err(|e| anyhow::anyhow!("nothing added; #{}: {e:#}", i + 1))?;
                     ids.push(r.short_id());
                 }
-                tx.commit()?;
+                tx.commit().await?;
                 Ok(Outcome::new(json!({"ids": ids})).summary(format!("{} ADRs added", ids.len())).project(project.slug))
             })
             .await;
@@ -1863,28 +1874,37 @@ impl FlowMcp {
         let outcome = self
             .state
             .db
-            .call(move |c| {
+            .run(async move |c| {
                 if p.items.is_empty() || p.items.len() > 100 {
                     anyhow::bail!("give 1 to 100 items");
                 }
-                let tx = c.transaction()?;
-                let project = target_project(&tx, &a, None, true)?;
+                let mut tx = crate::sql::tx(c).await?;
+                let project = target_project(&mut tx, &a, None, true).await?;
                 let mut ids = Vec::new();
                 for (i, t) in p.items.iter().enumerate() {
-                    let build = t
-                        .build
-                        .as_deref()
-                        .filter(|b| !b.trim().is_empty())
-                        .map(|b| named_build(&tx, &project.slug, b))
-                        .transpose()
-                        .map_err(|e| anyhow::anyhow!("nothing added; #{}: {e:#}", i + 1))?;
-                    let r =
-                        crate::totest::add(&tx, project.id, &a.name(), &t.title, &t.how, &t.category, build.as_ref())
-                            .map_err(|e| anyhow::anyhow!("nothing added; #{}: {e:#}", i + 1))?;
+                    let build = match t.build.as_deref().filter(|b| !b.trim().is_empty()) {
+                        Some(b) => Some(
+                            named_build(&mut tx, &project.slug, b)
+                                .await
+                                .map_err(|e| anyhow::anyhow!("nothing added; #{}: {e:#}", i + 1))?,
+                        ),
+                        None => None,
+                    };
+                    let r = crate::totest::add(
+                        &mut tx,
+                        project.id,
+                        &a.name(),
+                        &t.title,
+                        &t.how,
+                        &t.category,
+                        build.as_ref(),
+                    )
+                    .await
+                    .map_err(|e| anyhow::anyhow!("nothing added; #{}: {e:#}", i + 1))?;
                     ids.push(r.short_id());
                 }
-                let open = crate::totest::open_count(&tx, project.id)?;
-                tx.commit()?;
+                let open = crate::totest::open_count(&mut tx, project.id).await?;
+                tx.commit().await?;
                 Ok(Outcome::new(json!({"ids": ids, "open": open}))
                     .summary(format!("{} to-test items added", ids.len()))
                     .project(project.slug))
@@ -1907,12 +1927,12 @@ impl FlowMcp {
         let outcome = self
             .state
             .db
-            .call(move |c| {
-                let tx = c.transaction()?;
-                let from = writable(&tx, &a, &p.from)?;
-                let to = records::find_str(&tx, &p.to, Some(&from.project))?;
-                let added = records::link(&tx, &from, &to, p.relation.trim(), &a.name())?;
-                tx.commit()?;
+            .run(async move |c| {
+                let mut tx = crate::sql::tx(c).await?;
+                let from = writable(&mut tx, &a, &p.from).await?;
+                let to = records::find_str(&mut tx, &p.to, Some(&from.project)).await?;
+                let added = records::link(&mut tx, &from, &to, p.relation.trim(), &a.name()).await?;
+                tx.commit().await?;
                 Ok(Outcome::new(json!({"linked": added}))
                     .summary(format!("{} {} {}", from.ref_id, p.relation.trim(), to.ref_id))
                     .project(from.project.clone())
@@ -1938,9 +1958,9 @@ impl FlowMcp {
         let outcome = self
             .state
             .db
-            .call(move |c| {
-                let r = records::find_str(c, &p.id, a.project())?;
-                let links: Vec<Value> = records::links_of(c, &r)?
+            .run(async move |c| {
+                let r = records::find_str(c, &p.id, a.project()).await?;
+                let links: Vec<Value> = records::links_of(c, &r).await?
                     .iter()
                     .map(|l| {
                         let mut v = json!({"relation": l.label, "record": l.other.ref_id, "title": l.other.title, "state": l.other.state});
@@ -1950,7 +1970,7 @@ impl FlowMcp {
                         v
                     })
                     .collect();
-                let history: Vec<Value> = records::revisions(c, r.id)?
+                let history: Vec<Value> = records::revisions(c, r.id).await?
                     .iter()
                     .map(|rv| json!({"rev": rv.rev, "at": fmt_utc(rv.at), "by": rv.author, "changes": rv.changes, "note": rv.note}))
                     .collect();
@@ -1992,9 +2012,9 @@ impl FlowMcp {
         let outcome = self
             .state
             .db
-            .call(move |c| {
+            .run(async move |c| {
                 let all = p.project.as_deref() == Some("all");
-                let project = if all { None } else { Some(target_project(c, &a, p.project.as_deref(), false)?) };
+                let project = if all { None } else { Some(target_project(c, &a, p.project.as_deref(), false).await?) };
                 let mut q = Query {
                     project_id: project.as_ref().map(|p| p.id),
                     tag: p.tag,
@@ -2013,11 +2033,11 @@ impl FlowMcp {
                 }
                 if let Some(m) = &p.milestone {
                     let project = project.as_ref().ok_or_else(|| anyhow::anyhow!("milestone needs a project"))?;
-                    let m = projects::find_milestone_any(c, project.id, m, p.include_archived)?;
+                    let m = projects::find_milestone_any(c, project.id, m, p.include_archived).await?;
                     q.milestone_ids.push(m.id);
-                    let mut all = projects::milestones(c, project.id)?;
+                    let mut all = projects::milestones(c, project.id).await?;
                     if p.include_archived {
-                        all.extend(projects::archived_milestones(c, project.id)?);
+                        all.extend(projects::archived_milestones(c, project.id).await?);
                     }
                     q.milestone_ids.extend(all.iter().filter(|s| s.parent_id == Some(m.id)).map(|s| s.id));
                 }
@@ -2028,7 +2048,7 @@ impl FlowMcp {
                 let limit = q.limit.clamp(1, 1000);
                 let offset = p.offset.unwrap_or(0).max(0) as usize;
                 q.limit = 0;
-                let everything = records::query(c, &q)?;
+                let everything = records::query(c, &q).await?;
                 let total = everything.len();
                 let found: Vec<Record> = everything.into_iter().skip(offset).take(limit as usize).collect();
                 let more = offset + found.len() < total;
@@ -2073,13 +2093,13 @@ impl FlowMcp {
         let outcome = self
             .state
             .db
-            .call(move |c| {
-                let project = target_project(c, &a, None, true)?;
+            .run(async move |c| {
+                let project = target_project(c, &a, None, true).await?;
                 if p.title.trim().is_empty() {
                     anyhow::bail!("say what needs the owner");
                 }
                 let url = match &p.about {
-                    Some(id) => records::find_str(c, id, Some(&project.slug))?.url(),
+                    Some(id) => records::find_str(c, id, Some(&project.slug)).await?.url(),
                     None => format!("/p/{}", project.slug),
                 };
                 records::event(
@@ -2089,7 +2109,8 @@ impl FlowMcp {
                     "owner.notified",
                     &format!("Urgent: {}", p.title.trim()),
                     &a.name(),
-                )?;
+                )
+                .await?;
                 let n = Notification {
                     title: format!("{}: {}", project.name, p.title.trim()),
                     body: p.body.trim().into(),

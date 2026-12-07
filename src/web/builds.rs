@@ -10,7 +10,6 @@ use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Form, Json, Router};
 use futures::StreamExt;
-use rusqlite::Connection;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
@@ -20,7 +19,9 @@ use crate::activity::{self, Action, Entry, Via};
 use crate::auth::Actor;
 use crate::builds::{self, Manifest};
 use crate::push::{self, Notification};
+use crate::q;
 use crate::records::{self, Kind, NewRecord, Query as RQuery, Record};
+use crate::sql::Conn;
 use crate::util::new_secret;
 use crate::{mcp, projects};
 
@@ -147,13 +148,13 @@ fn parse_features(s: &str) -> anyhow::Result<Vec<Value>> {
 }
 
 /// The product belongs to the caller's project: its `build_product`, or its slug.
-fn product_project(
-    c: &Connection,
+async fn product_project(
+    c: &mut Conn,
     actor: &Actor,
     product: &str,
     project: Option<&str>,
 ) -> anyhow::Result<projects::Project> {
-    let p = mcp::target_project(c, actor, project, true)?;
+    let p = mcp::target_project(c, actor, project, true).await?;
     let own = if p.build_product.is_empty() { p.slug.clone() } else { p.build_product.clone() };
     if own != product {
         anyhow::bail!(
@@ -225,14 +226,15 @@ async fn upload(
         }
     };
     let (a, product, project_arg) = (actor.clone(), q.product.clone(), q.project.clone());
-    let project = match state.db.call(move |c| product_project(c, &a, &product, project_arg.as_deref())).await {
-        Ok(p) => p,
-        Err(e) => return json_error(StatusCode::FORBIDDEN, format!("{e:#}")),
-    };
+    let project =
+        match state.db.run(async move |c| product_project(c, &a, &product, project_arg.as_deref()).await).await {
+            Ok(p) => p,
+            Err(e) => return json_error(StatusCode::FORBIDDEN, format!("{e:#}")),
+        };
     // A taken number is refused before the upload, not after 2 GB of it.
     if let Some(n) = q.number {
         let pid = project.id;
-        match state.db.call(move |c| number_taken(c, pid, n)).await {
+        match state.db.run(async move |c| number_taken(c, pid, n).await).await {
             Ok(false) => {}
             Ok(true) => return json_error(StatusCode::CONFLICT, format!("build #{n} exists already")),
             Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
@@ -339,7 +341,7 @@ async fn make_build(
     // A withdrawn build's files are gone, but its name is never given again: the owner's machines
     // keep the builds they ran by name, and would start the withdrawn one instead (07-10).
     let product = q.product.clone();
-    let used = match state.db.call(move |c| names_of(c, &product)).await {
+    let used = match state.db.run(async move |c| names_of(c, &product).await).await {
         Ok(u) => u,
         Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
     };
@@ -388,7 +390,7 @@ async fn make_build(
         .db
         // The build and its To test items together: a failure removes the archive below, and
         // then no record may stay either.
-        .write(move |c| {
+        .run_write(async move |c| {
             let mut data = Map::new();
             data.insert("product".into(), q.product.clone().into());
             data.insert("name".into(), nm.clone().into());
@@ -419,10 +421,11 @@ async fn make_build(
                     created_at: built_at.map(|t| (t.unix_timestamp_nanos() / 1_000_000) as i64),
                     ..Default::default()
                 },
-            )?;
+            )
+            .await?;
             let category: String = r.title.chars().take(40).collect();
             for (title, what) in &to_try {
-                crate::totest::add(c, p.id, &a.name(), title, what, &category, Some(&r))?;
+                crate::totest::add(c, p.id, &a.name(), title, what, &category, Some(&r)).await?;
             }
             Ok(r)
         })
@@ -451,21 +454,24 @@ async fn make_build(
 }
 
 /// Every name a build of this product has had, withdrawn ones included.
-fn names_of(c: &Connection, product: &str) -> anyhow::Result<std::collections::HashSet<String>> {
-    let mut stmt = c.prepare(
+async fn names_of(c: &mut Conn, product: &str) -> anyhow::Result<std::collections::HashSet<String>> {
+    let names = q!(
         "SELECT json_extract(data, '$.name') FROM records
          WHERE kind = 'build' AND json_extract(data, '$.product') = ?1 AND json_extract(data, '$.name') IS NOT NULL",
-    )?;
-    let names = stmt.query_map([product], |r| r.get::<_, String>(0))?.collect::<Result<_, _>>()?;
+        product
+    )
+    .col::<String>(c)
+    .await
+    .map(|v| v.into_iter().map(anyhow::Ok))?
+    .collect::<Result<_, _>>()?;
     Ok(names)
 }
 
-fn number_taken(c: &Connection, project_id: i64, number: i64) -> anyhow::Result<bool> {
-    Ok(c.query_row(
-        "SELECT count(*) FROM records WHERE project_id = ?1 AND kind = 'build' AND number = ?2",
-        rusqlite::params![project_id, number],
-        |r| r.get::<_, i64>(0),
-    )? > 0)
+async fn number_taken(c: &mut Conn, project_id: i64, number: i64) -> anyhow::Result<bool> {
+    Ok(q!("SELECT count(*) FROM records WHERE project_id = ?1 AND kind = 'build' AND number = ?2", project_id, number)
+        .one::<i64>(c)
+        .await?
+        > 0)
 }
 
 pub fn notify_build(state: &AppState, project_name: &str, r: &Record) {
@@ -500,12 +506,13 @@ fn pick_entry(m: &Manifest, entry: &str, linux: bool) -> anyhow::Result<String> 
 }
 
 /// A product's builds: only those of the project that publishes as it now.
-fn builds_of(c: &Connection, product: &str) -> anyhow::Result<Vec<Record>> {
-    let Some(owner) = projects::by_build_product(c, product)? else { return Ok(Vec::new()) };
+async fn builds_of(c: &mut Conn, product: &str) -> anyhow::Result<Vec<Record>> {
+    let Some(owner) = projects::by_build_product(c, product).await? else { return Ok(Vec::new()) };
     let mut list: Vec<Record> = records::query(
         c,
         &RQuery { project_id: Some(owner.id), kinds: vec![Kind::Build], limit: 0, ..Default::default() },
-    )?
+    )
+    .await?
     .into_iter()
     .filter(|r| r.str("product") == product && r.state != "withdrawn")
     .collect();
@@ -525,14 +532,14 @@ fn summary(r: &Record) -> Value {
 async fn products(State(state): State<AppState>) -> Response {
     let res = state
         .db
-        .call(|c| {
-            let all = records::query(c, &RQuery { kinds: vec![Kind::Build], limit: 0, ..Default::default() })?;
+        .run(async |c| {
+            let all = records::query(c, &RQuery { kinds: vec![Kind::Build], limit: 0, ..Default::default() }).await?;
             let mut by: std::collections::BTreeMap<String, (usize, Option<Record>)> = Default::default();
             let mut owners: std::collections::HashMap<String, Option<i64>> = Default::default();
             for r in all.into_iter().filter(|r| r.state != "withdrawn") {
                 let product = r.str("product").to_owned();
                 if !owners.contains_key(&product) {
-                    owners.insert(product.clone(), projects::by_build_product(c, &product)?.map(|p| p.id));
+                    owners.insert(product.clone(), projects::by_build_product(c, &product).await?.map(|p| p.id));
                 }
                 if owners[&product] != Some(r.project_id) {
                     continue;
@@ -556,7 +563,7 @@ async fn products(State(state): State<AppState>) -> Response {
 }
 
 async fn list(State(state): State<AppState>, Path(product): Path<String>) -> Response {
-    match state.db.call(move |c| builds_of(c, &product)).await {
+    match state.db.run(async move |c| builds_of(c, &product).await).await {
         Ok(list) => Json(json!({"builds": list.iter().map(summary).collect::<Vec<_>>()})).into_response(),
         Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
     }
@@ -564,7 +571,8 @@ async fn list(State(state): State<AppState>, Path(product): Path<String>) -> Res
 
 /// The build, or the error response to send instead (boxed: a Response is large).
 async fn find_build(state: &AppState, product: String, number: i64) -> Result<Record, Box<Response>> {
-    match state.db.call(move |c| Ok(builds_of(c, &product)?.into_iter().find(|r| r.number == number))).await {
+    match state.db.run(async move |c| Ok(builds_of(c, &product).await?.into_iter().find(|r| r.number == number))).await
+    {
         Ok(Some(r)) => Ok(r),
         Ok(None) => Err(Box::new(json_error(StatusCode::NOT_FOUND, "no such build"))),
         Err(e) => Err(Box::new(json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))),
@@ -629,8 +637,8 @@ async fn archive(
 // Feedback
 
 /// One piece of feedback, linked to its build. `by` is the person who gave it.
-fn add_feedback(
-    tx: &Connection,
+async fn add_feedback(
+    tx: &mut Conn,
     build: &Record,
     title: &str,
     state: &str,
@@ -651,8 +659,9 @@ fn add_feedback(
             data,
             ..Default::default()
         },
-    )?;
-    records::link(tx, &fb, build, "feedback_on", by)?;
+    )
+    .await?;
+    records::link(tx, &fb, build, "feedback_on", by).await?;
     Ok(fb)
 }
 
@@ -672,9 +681,9 @@ async fn feedback(
     let form2 = form.clone();
     let result = state
         .db
-        .call(move |c| {
-            let tx = c.transaction()?;
-            let build = records::find_str(&tx, &format!("{s}/{i}"), None)?;
+        .run(async move |c| {
+            let mut tx = crate::sql::tx(c).await?;
+            let build = records::find_str(&mut tx, &format!("{s}/{i}"), None).await?;
             if build.kind != Kind::Build {
                 anyhow::bail!("{} isn't a build", build.ref_id);
             }
@@ -709,10 +718,10 @@ async fn feedback(
                     _ => continue,
                 };
                 let title = f.get("title").and_then(Value::as_str).unwrap_or("Feature");
-                made.push(add_feedback(&tx, &build, title, state, &val(format!("n{n}")), &who)?);
+                made.push(add_feedback(&mut tx, &build, title, state, &val(format!("n{n}")), &who).await?);
             }
             if !note.trim().is_empty() {
-                made.push(add_feedback(&tx, &build, "General note", "note", note.trim(), &who)?);
+                made.push(add_feedback(&mut tx, &build, "General note", "note", note.trim(), &who).await?);
             }
             if made.is_empty() {
                 anyhow::bail!("mark at least one feature, or write a note");
@@ -720,13 +729,14 @@ async fn feedback(
             let mut data = Map::new();
             data.insert("ready_for_feedback".into(), false.into());
             records::update(
-                &tx,
+                &mut tx,
                 &build,
                 &who,
                 records::Patch { state: Some("tried".into()), data, quiet: true, ..Default::default() },
-            )?;
+            )
+            .await?;
             records::event(
-                &tx,
+                &mut tx,
                 Some(build.project_id),
                 Some(build.id),
                 "build.feedback",
@@ -740,8 +750,9 @@ async fn feedback(
                     if note.trim().is_empty() { String::new() } else { format!(". \"{}\"", note.trim()) }
                 ),
                 &who,
-            )?;
-            tx.commit()?;
+            )
+            .await?;
+            tx.commit().await?;
             Ok(build)
         })
         .await;
@@ -768,9 +779,9 @@ async fn download(
     let s = slug.clone();
     let found = state
         .db
-        .call(move |c| {
+        .run(async move |c| {
             let Ok(rref) = records::RecordRef::parse(&format!("{s}/{id}")) else { return Ok(None) };
-            Ok(records::try_find(c, &rref, None)?.filter(|r| r.kind == Kind::Build))
+            Ok(records::try_find(c, &rref, None).await?.filter(|r| r.kind == Kind::Build))
         })
         .await;
     let Ok(Some(r)) = found else { return StatusCode::NOT_FOUND.into_response() };

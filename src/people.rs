@@ -4,10 +4,12 @@
 //! and records stay shared, and what each person does is recorded with their username.
 
 use anyhow::{Context, bail};
-use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use webauthn_rs::prelude::Uuid;
 
+use crate::q;
+use crate::sql::Conn;
+use crate::sql::Row;
 use crate::util::now_ms;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -42,72 +44,78 @@ impl Person {
 
 const COLUMNS: &str = "id, username, email, icon, admin, invited_by, created_at";
 
-fn row(r: &rusqlite::Row) -> rusqlite::Result<Person> {
+fn row(r: &Row) -> anyhow::Result<Person> {
     Ok(Person {
         id: r.get(0)?,
         username: r.get(1)?,
         email: r.get(2)?,
         icon: r.get(3)?,
-        admin: r.get::<_, i64>(4)? != 0,
+        admin: r.get::<i64>(4)? != 0,
         invited_by: r.get(5)?,
         created_at: r.get(6)?,
     })
 }
 
 /// A person who hasn't been removed.
-pub fn get(conn: &Connection, id: i64) -> anyhow::Result<Option<Person>> {
-    Ok(conn
-        .query_row(&format!("SELECT {COLUMNS} FROM people WHERE id = ?1 AND removed_at IS NULL"), [id], row)
-        .optional()?)
+pub async fn get(conn: &mut Conn, id: i64) -> anyhow::Result<Option<Person>> {
+    q!(format!("SELECT {COLUMNS} FROM people WHERE id = ?1 AND removed_at IS NULL"), id)
+        .opt(conn)
+        .await
+        .and_then(|o| o.map(|r| row(&r)).transpose())
 }
 
-pub fn by_username(conn: &Connection, username: &str) -> anyhow::Result<Option<Person>> {
-    Ok(conn
-        .query_row(
-            &format!("SELECT {COLUMNS} FROM people WHERE username = ?1 COLLATE NOCASE AND removed_at IS NULL"),
-            [username.trim()],
-            row,
-        )
-        .optional()?)
+pub async fn by_username(conn: &mut Conn, username: &str) -> anyhow::Result<Option<Person>> {
+    q!(
+        format!("SELECT {COLUMNS} FROM people WHERE username = ?1 COLLATE NOCASE AND removed_at IS NULL"),
+        username.trim()
+    )
+    .opt(conn)
+    .await
+    .and_then(|o| o.map(|r| row(&r)).transpose())
 }
 
 /// Everyone on this AgentFlow, the admin first.
-pub fn list(conn: &Connection) -> anyhow::Result<Vec<Person>> {
-    let mut stmt =
-        conn.prepare(&format!("SELECT {COLUMNS} FROM people WHERE removed_at IS NULL ORDER BY admin DESC, id"))?;
-    let rows = stmt.query_map([], row)?;
-    Ok(rows.collect::<Result<_, _>>()?)
+pub async fn list(conn: &mut Conn) -> anyhow::Result<Vec<Person>> {
+    let rows = q!(format!("SELECT {COLUMNS} FROM people WHERE removed_at IS NULL ORDER BY admin DESC, id"))
+        .rows(conn)
+        .await
+        .map(|v| v.into_iter().map(|r| row(&r)))?;
+    rows.collect::<Result<_, _>>()
 }
 
-pub fn admin(conn: &Connection) -> anyhow::Result<Option<Person>> {
-    Ok(conn
-        .query_row(&format!("SELECT {COLUMNS} FROM people WHERE admin = 1 AND removed_at IS NULL"), [], row)
-        .optional()?)
+pub async fn admin(conn: &mut Conn) -> anyhow::Result<Option<Person>> {
+    q!(format!("SELECT {COLUMNS} FROM people WHERE admin = 1 AND removed_at IS NULL"))
+        .opt(conn)
+        .await
+        .and_then(|o| o.map(|r| row(&r)).transpose())
 }
 
 /// Adds a person: the admin (only while there's none) or someone the admin invited.
-pub fn create(conn: &Connection, admin: bool, invited_by: Option<i64>, webauthn_id: Uuid) -> anyhow::Result<i64> {
-    if admin && self::admin(conn)?.is_some() {
+pub async fn create(conn: &mut Conn, admin: bool, invited_by: Option<i64>, webauthn_id: Uuid) -> anyhow::Result<i64> {
+    if admin && self::admin(conn).await?.is_some() {
         bail!("this AgentFlow already has an admin");
     }
-    conn.execute(
+    let new_id = q!(
         "INSERT INTO people (admin, webauthn_id, invited_by, created_at) VALUES (?1, ?2, ?3, ?4)",
-        params![admin as i64, webauthn_id.to_string(), invited_by, now_ms()],
-    )?;
-    Ok(conn.last_insert_rowid())
+        admin as i64,
+        webauthn_id.to_string(),
+        invited_by,
+        now_ms()
+    )
+    .insert(conn)
+    .await?;
+    Ok(new_id)
 }
 
 /// The person's WebAuthn user handle; made the first time it's needed.
-pub fn webauthn_id(conn: &Connection, id: i64) -> anyhow::Result<Uuid> {
-    let stored: String = conn
-        .query_row("SELECT webauthn_id FROM people WHERE id = ?1", [id], |r| r.get(0))
-        .optional()?
-        .context("no such person")?;
+pub async fn webauthn_id(conn: &mut Conn, id: i64) -> anyhow::Result<Uuid> {
+    let stored: String =
+        q!("SELECT webauthn_id FROM people WHERE id = ?1", id).opt_one(conn).await?.context("no such person")?;
     if let Ok(u) = Uuid::parse_str(&stored) {
         return Ok(u);
     }
     let u = Uuid::new_v4();
-    conn.execute("UPDATE people SET webauthn_id = ?1 WHERE id = ?2", params![u.to_string(), id])?;
+    q!("UPDATE people SET webauthn_id = ?1 WHERE id = ?2", u.to_string(), id).exec(conn).await?;
     Ok(u)
 }
 
@@ -117,10 +125,10 @@ pub fn webauthn_id(conn: &Connection, id: i64) -> anyhow::Result<Uuid> {
 /// subscriptions (the security review) and the tokens they approved (the second review). Their
 /// profile, projects, records and the other people stay. Returns how many passkeys and browsers
 /// went.
-pub fn reset_admin(conn: &Connection, admin_id: i64) -> anyhow::Result<(usize, usize)> {
-    let keys = conn.execute("DELETE FROM passkeys WHERE person_id = ?1", [admin_id])?;
-    let browsers = cut_off(conn, admin_id)?;
-    Ok((keys, browsers))
+pub async fn reset_admin(conn: &mut Conn, admin_id: i64) -> anyhow::Result<(usize, usize)> {
+    let keys = q!("DELETE FROM passkeys WHERE person_id = ?1", admin_id).exec(conn).await?;
+    let browsers = cut_off(conn, admin_id).await?;
+    Ok((keys as usize, browsers))
 }
 
 /// Which of the tokens a person approved go with them. All of them, until the owner answers
@@ -130,12 +138,13 @@ pub const CUT_OFF_KINDS: &[&str] = &["device", "admin", "project", "builder"];
 
 /// The working tokens a person approved that stop when they're removed or set up again: what the
 /// Remove confirmation and `flow server setup` name.
-pub fn tokens_to_cut(conn: &Connection, id: i64) -> anyhow::Result<Vec<crate::auth::TokenInfo>> {
-    let ids: Vec<i64> = conn
-        .prepare("SELECT id FROM tokens WHERE approved_by = ?1 AND revoked_at IS NULL")?
-        .query_map([id], |r| r.get(0))?
+pub async fn tokens_to_cut(conn: &mut Conn, id: i64) -> anyhow::Result<Vec<crate::auth::TokenInfo>> {
+    let ids: Vec<i64> = q!("SELECT id FROM tokens WHERE approved_by = ?1 AND revoked_at IS NULL", id)
+        .col(conn)
+        .await
+        .map(|v| v.into_iter().map(anyhow::Ok))?
         .collect::<Result<_, _>>()?;
-    let all = crate::auth::list_tokens(conn)?;
+    let all = crate::auth::list_tokens(conn).await?;
     Ok(all.into_iter().filter(|t| ids.contains(&t.id) && CUT_OFF_KINDS.contains(&t.kind.as_str())).collect())
 }
 
@@ -152,82 +161,89 @@ pub fn cut_line(tokens: &[crate::auth::TokenInfo]) -> String {
 /// sessions, their unused links (for them or made by them), their push subscriptions, and what
 /// they approved (the second review): the tokens, the requests still waiting from the machines
 /// they connected, results not fetched yet, and their unused setup codes.
-fn cut_off(conn: &Connection, id: i64) -> anyhow::Result<usize> {
+async fn cut_off(conn: &mut Conn, id: i64) -> anyhow::Result<usize> {
     let now = now_ms();
-    let tokens = tokens_to_cut(conn, id)?;
+    let tokens = tokens_to_cut(conn, id).await?;
     for t in &tokens {
         // Through revoke_token: a builder's open connection ends with its token.
-        crate::auth::revoke_token(conn, t.id)?;
+        crate::auth::revoke_token(conn, t.id).await?;
     }
     let why = "the person who approved it was removed or set up again";
     for t in tokens.iter().filter(|t| t.kind == "device") {
-        conn.execute(
+        q!(
             "UPDATE approvals SET state = 'denied', error = ?1, decided_at = ?2
              WHERE state = 'pending' AND requested_by = ?3",
-            params![why, now, t.name],
-        )?;
+            why,
+            now,
+            t.name
+        )
+        .exec(conn)
+        .await?;
     }
     // Only results that hold a token: an import or a project they added is done,
     // and saying "failed" to the terminal that asked would be wrong.
-    conn.execute(
+    q!(
         "UPDATE approvals SET state = 'failed', error = ?1, result = NULL
          WHERE decided_by = ?2 AND result IS NOT NULL
            AND action IN ('connect', 'token_create', 'token_rotate', 'project_create', 'builder_create')",
-        params![why, id],
-    )?;
-    conn.execute(
+        why,
+        id
+    )
+    .exec(conn)
+    .await?;
+    q!(
         "UPDATE setup_codes SET used_at = ?1, used_by = 'nobody: its maker was removed'
          WHERE made_by = ?2 AND used_at IS NULL",
-        params![now, id],
-    )?;
-    let browsers = conn.execute(
-        "UPDATE web_sessions SET revoked_at = ?1 WHERE person_id = ?2 AND revoked_at IS NULL",
-        params![now, id],
-    )?;
-    conn.execute(
-        "UPDATE login_links SET used_at = ?1 WHERE used_at IS NULL AND (person_id = ?2 OR made_by = ?2)",
-        params![now, id],
-    )?;
-    conn.execute("DELETE FROM push_subscriptions WHERE person_id = ?1", [id])?;
-    Ok(browsers)
+        now,
+        id
+    )
+    .exec(conn)
+    .await?;
+    let browsers = q!("UPDATE web_sessions SET revoked_at = ?1 WHERE person_id = ?2 AND revoked_at IS NULL", now, id)
+        .exec(conn)
+        .await?;
+    q!("UPDATE login_links SET used_at = ?1 WHERE used_at IS NULL AND (person_id = ?2 OR made_by = ?2)", now, id)
+        .exec(conn)
+        .await?;
+    q!("DELETE FROM push_subscriptions WHERE person_id = ?1", id).exec(conn).await?;
+    Ok(browsers as usize)
 }
 
 /// The admin removes someone (the security review: there was no way to): they can't sign in any
 /// more, everything that could let them back in goes, and their name stays on what they did (it
 /// isn't given to anyone else). The admin can't be removed; `setup` makes them anew instead.
-pub fn remove(conn: &Connection, id: i64) -> anyhow::Result<()> {
-    let p = get(conn, id)?.context("no such person")?;
+pub async fn remove(conn: &mut Conn, id: i64) -> anyhow::Result<()> {
+    let p = get(conn, id).await?.context("no such person")?;
     if p.admin {
         bail!("the admin can't be removed; `sudo flow server setup` makes the admin anew");
     }
-    conn.execute("DELETE FROM passkeys WHERE person_id = ?1", [id])?;
-    cut_off(conn, id)?;
-    conn.execute("UPDATE people SET removed_at = ?1 WHERE id = ?2", params![now_ms(), id])?;
+    q!("DELETE FROM passkeys WHERE person_id = ?1", id).exec(conn).await?;
+    cut_off(conn, id).await?;
+    q!("UPDATE people SET removed_at = ?1 WHERE id = ?2", now_ms(), id).exec(conn).await?;
     Ok(())
 }
 
 /// How many passkeys and signed-in browsers a person has, for the setup command's warning.
-pub fn counts(conn: &Connection, id: i64) -> anyhow::Result<(i64, i64)> {
-    let keys = conn.query_row("SELECT count(*) FROM passkeys WHERE person_id = ?1", [id], |r| r.get(0))?;
-    let browsers = conn.query_row(
+pub async fn counts(conn: &mut Conn, id: i64) -> anyhow::Result<(i64, i64)> {
+    let keys = q!("SELECT count(*) FROM passkeys WHERE person_id = ?1", id).one(conn).await?;
+    let browsers = q!(
         "SELECT count(*) FROM web_sessions WHERE person_id = ?1 AND revoked_at IS NULL AND expires_at > ?2",
-        params![id, now_ms()],
-        |r| r.get(0),
-    )?;
+        id,
+        now_ms()
+    )
+    .one(conn)
+    .await?;
     Ok((keys, browsers))
 }
 
-/// Whose name this is or was: every username a person ever had stays theirs, renamed or removed
-/// (the second review), since authors are kept as text.
-pub fn name_owner(conn: &Connection, name: &str) -> anyhow::Result<Option<i64>> {
-    Ok(conn
-        .query_row(
-            "SELECT person_id FROM people_names WHERE name = ?1
-             UNION SELECT id FROM people WHERE username = ?1 COLLATE NOCASE LIMIT 1",
-            [name.trim()],
-            |r| r.get(0),
-        )
-        .optional()?)
+pub async fn name_owner(c: &mut Conn, name: &str) -> anyhow::Result<Option<i64>> {
+    q!(
+        "SELECT person_id FROM people_names WHERE name = ?1
+         UNION SELECT id FROM people WHERE username = ?1 COLLATE NOCASE LIMIT 1",
+        name.trim()
+    )
+    .opt_one(c)
+    .await
 }
 
 /// How authors read for the person looking (D-269, D-272): "you" for themselves, a person's
@@ -241,16 +257,17 @@ pub struct Names {
 }
 
 impl Names {
-    pub fn load(conn: &Connection, me: Option<i64>) -> anyhow::Result<Names> {
-        let everyone = list(conn)?;
+    pub async fn load(conn: &mut Conn, me: Option<i64>) -> anyhow::Result<Names> {
+        let everyone = list(conn).await?;
         let admin = everyone.iter().find(|p| p.admin).map(|p| p.name()).unwrap_or_else(|| "the admin".into());
-        let mut people: std::collections::HashMap<String, (i64, String)> = conn
-            .prepare(
-                "SELECT n.name, p.id, p.icon FROM people_names n JOIN people p ON p.id = n.person_id
-                 UNION SELECT username, id, icon FROM people WHERE username IS NOT NULL",
-            )?
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, (r.get(1)?, r.get(2)?))))?
-            .collect::<Result<_, _>>()?;
+        let mut people: std::collections::HashMap<String, (i64, String)> = std::collections::HashMap::new();
+        for r in q!("SELECT n.name, p.id, p.icon FROM people_names n JOIN people p ON p.id = n.person_id
+             UNION SELECT username, id, icon FROM people WHERE username IS NOT NULL")
+        .rows(conn)
+        .await?
+        {
+            people.insert(r.get::<String>(0)?, (r.get(1)?, r.get(2)?));
+        }
         // The stand-ins of people who haven't picked a name yet.
         for p in everyone {
             people.entry(p.name()).or_insert((p.id, p.icon));
@@ -343,7 +360,7 @@ pub fn check_email(raw: &str) -> anyhow::Result<String> {
 }
 
 /// Sets a person's username, email and icon (the first sign-in, Settings › Profile).
-pub fn set_profile(conn: &Connection, id: i64, username: &str, email: &str, icon: &str) -> anyhow::Result<()> {
+pub async fn set_profile(conn: &mut Conn, id: i64, username: &str, email: &str, icon: &str) -> anyhow::Result<()> {
     let username = check_username(username)?;
     let email = check_email(email)?;
     if !crate::web::avatars::is_avatar(icon) {
@@ -351,42 +368,46 @@ pub fn set_profile(conn: &Connection, id: i64, username: &str, email: &str, icon
     }
     // Only a change of name is checked against projects and tokens: someone whose name clashes
     // already (from before these checks) still changes their icon or email.
-    let current: Option<String> =
-        conn.query_row("SELECT username FROM people WHERE id = ?1", [id], |r| r.get(0)).optional()?.flatten();
+    let current: Option<String> = q!("SELECT username FROM people WHERE id = ?1", id).opt_one(conn).await?.flatten();
     let renamed = current.as_deref() != Some(username.as_str());
     // A project's agent signs with the project's slug: a person of the same name would be mistaken
     // for it.
-    let project: Option<i64> = conn
-        .query_row("SELECT id FROM projects WHERE slug = ?1 COLLATE NOCASE", [&username], |r| r.get(0))
-        .optional()?;
+    let project: Option<i64> =
+        q!("SELECT id FROM projects WHERE slug = ?1 COLLATE NOCASE", &username).opt_one(conn).await?;
     if renamed && project.is_some() {
         bail!("{username:?} is a project's name; pick another");
     }
-    if by_username(conn, &username)?.is_some_and(|p| p.id != id) {
+    if by_username(conn, &username).await?.is_some_and(|p| p.id != id) {
         bail!("someone here is already called {username:?}");
     }
     // A name someone had before (they renamed themselves, or were removed) is on what they did:
     // only they take it again.
-    if name_owner(conn, &username)?.is_some_and(|p| p != id) {
+    if name_owner(conn, &username).await?.is_some_and(|p| p != id) {
         bail!("{username:?} was someone's name here before; pick another");
     }
     // A machine, the consultant and a builder write under their token's name, and what they
     // wrote keeps it after the token is revoked: a revoked token's name isn't free either.
-    let token: bool = conn.query_row(
+    let token: bool = q!(
         "SELECT EXISTS (SELECT 1 FROM tokens WHERE kind IN ('device', 'admin', 'builder')
                         AND name = ?1 COLLATE NOCASE)",
-        [&username],
-        |r| r.get(0),
-    )?;
+        &username
+    )
+    .one(conn)
+    .await?;
     if renamed && token {
         bail!("{username:?} is a token's name; pick another");
     }
-    let n = conn.execute(
+    let n = q!(
         "UPDATE people SET username = ?1, email = ?2, icon = ?3 WHERE id = ?4 AND removed_at IS NULL",
-        params![username, email, icon, id],
-    )?;
+        username,
+        email,
+        icon,
+        id
+    )
+    .exec(conn)
+    .await?;
     if n == 1 {
-        conn.execute("INSERT OR IGNORE INTO people_names (name, person_id) VALUES (?1, ?2)", params![username, id])?;
+        q!("INSERT OR IGNORE INTO people_names (name, person_id) VALUES (?1, ?2)", username, id).exec(conn).await?;
     }
     Ok(())
 }
@@ -396,72 +417,76 @@ mod tests {
     use super::*;
     use crate::db::Db;
 
-    #[test]
-    fn one_admin_and_the_people_they_invite() {
+    #[tokio::test]
+    async fn one_admin_and_the_people_they_invite() -> anyhow::Result<()> {
         let db = Db::open_memory();
-        db.call_blocking(|c| {
-            assert!(admin(c)?.is_none());
-            let a = create(c, true, None, Uuid::new_v4())?;
-            assert!(create(c, true, None, Uuid::new_v4()).is_err(), "only one admin");
-            let m = create(c, false, Some(a), Uuid::new_v4())?;
-            let everyone = list(c)?;
-            assert_eq!(everyone.iter().map(|p| p.id).collect::<Vec<_>>(), vec![a, m], "the admin first");
-            assert_eq!(get(c, a)?.unwrap().name(), "the admin");
-            assert_eq!(get(c, m)?.unwrap().name(), format!("person {m}"));
-            assert!(!get(c, m)?.unwrap().has_profile());
-            let u = webauthn_id(c, a)?;
-            assert_eq!(webauthn_id(c, a)?, u, "the same handle every time");
-            // Profiles: a username of letters, digits and dashes, a plausible email, one of the icons.
-            assert!(set_profile(c, a, "Gio Suel", "me@giosuel.ch", "owl").is_err());
-            assert!(set_profile(c, a, "you", "me@giosuel.ch", "owl").is_err());
-            assert!(set_profile(c, a, "giosuel", "me", "owl").is_err());
-            assert!(set_profile(c, a, "giosuel", "me@giosuel.ch", "dragon").is_err());
-            set_profile(c, a, "GioSuel", "me@giosuel.ch", "owl")?;
-            assert_eq!(get(c, a)?.unwrap().username.as_deref(), Some("giosuel"));
-            assert!(get(c, a)?.unwrap().has_profile());
-            assert!(set_profile(c, m, "giosuel", "m@x.org", "fox").is_err(), "taken");
-            c.execute("INSERT INTO projects (slug, name, created_at) VALUES ('lituus', 'Lituus', 0)", [])?;
-            assert!(set_profile(c, m, "lituus", "m@x.org", "fox").is_err(), "a project's name");
-            set_profile(c, m, "mira", "m@x.org", "fox")?;
-            Ok(())
-        })
-        .unwrap();
+        let mut conn = db.conn().await?;
+        let c = &mut *conn;
+        assert!(admin(c).await?.is_none());
+        let a = create(c, true, None, Uuid::new_v4()).await?;
+        assert!(create(c, true, None, Uuid::new_v4()).await.is_err(), "only one admin");
+        let m = create(c, false, Some(a), Uuid::new_v4()).await?;
+        let everyone = list(c).await?;
+        assert_eq!(everyone.iter().map(|p| p.id).collect::<Vec<_>>(), vec![a, m], "the admin first");
+        assert_eq!(get(c, a).await?.unwrap().name(), "the admin");
+        assert_eq!(get(c, m).await?.unwrap().name(), format!("person {m}"));
+        assert!(!get(c, m).await?.unwrap().has_profile());
+        let u = webauthn_id(c, a).await?;
+        assert_eq!(webauthn_id(c, a).await?, u, "the same handle every time");
+        // Profiles: a username of letters, digits and dashes, a plausible email, one of the icons.
+        assert!(set_profile(c, a, "Gio Suel", "me@giosuel.ch", "owl").await.is_err());
+        assert!(set_profile(c, a, "you", "me@giosuel.ch", "owl").await.is_err());
+        assert!(set_profile(c, a, "giosuel", "me", "owl").await.is_err());
+        assert!(set_profile(c, a, "giosuel", "me@giosuel.ch", "dragon").await.is_err());
+        set_profile(c, a, "GioSuel", "me@giosuel.ch", "owl").await?;
+        assert_eq!(get(c, a).await?.unwrap().username.as_deref(), Some("giosuel"));
+        assert!(get(c, a).await?.unwrap().has_profile());
+        assert!(set_profile(c, m, "giosuel", "m@x.org", "fox").await.is_err(), "taken");
+        q!("INSERT INTO projects (slug, name, created_at) VALUES ('lituus', 'Lituus', 0)").exec(c).await?;
+        assert!(set_profile(c, m, "lituus", "m@x.org", "fox").await.is_err(), "a project's name");
+        set_profile(c, m, "mira", "m@x.org", "fox").await?;
+        Ok(())
     }
 
     /// Setting the admin up again cuts off what they approved, like removing someone does (the
     /// second review); tokens nobody approved in a browser stay.
-    #[test]
-    fn the_admin_set_up_again_loses_the_tokens_they_approved() {
-        use crate::auth::{TokenKind, create_token, create_token_by, token_actor};
+    #[tokio::test]
+    async fn the_admin_set_up_again_loses_the_tokens_they_approved() {
+        use super::{create, reset_admin, tokens_to_cut};
+        use crate::auth::TokenKind;
+        use crate::auth::{create_token, create_token_by, token_actor};
         let db = Db::open_memory();
-        db.call_blocking(|c| {
-            let a = create(c, true, None, Uuid::new_v4())?;
-            c.execute("INSERT INTO projects (slug, name, created_at) VALUES ('lituus', 'Lituus', 0)", [])?;
-            let (_, machine) = create_token_by(c, TokenKind::Device, "viber@mothman", None, Some(a))?;
-            let (_, agent) = create_token_by(c, TokenKind::Project, "Lituus", Some("lituus"), Some(a))?;
-            let (_, old) = create_token(c, TokenKind::Device, "viber@old", None)?;
-            let cut: Vec<String> = tokens_to_cut(c, a)?.iter().map(|t| t.whose()).collect();
+        db.run(async |c| {
+            let a = create(c, true, None, Uuid::new_v4()).await?;
+            q!("INSERT INTO projects (slug, name, created_at) VALUES ('lituus', 'Lituus', 0)").exec(c).await?;
+            let (_, machine) = create_token_by(c, TokenKind::Device, "viber@mothman", None, Some(a)).await?;
+            let (_, agent) = create_token_by(c, TokenKind::Project, "Lituus", Some("lituus"), Some(a)).await?;
+            let (_, old) = create_token(c, TokenKind::Device, "viber@old", None).await?;
+            let cut: Vec<String> = tokens_to_cut(c, a).await?.iter().map(|t| t.whose()).collect();
             assert_eq!(cut, vec!["the machine viber@mothman", "the project lituus"]);
             // A request waiting from the machine they connected is void too.
-            let (_, poll) = crate::approvals::create(c, "connect", &serde_json::json!({}), "m", "viber@mothman", None)?;
+            let (_, poll) =
+                crate::approvals::create(c, "connect", &serde_json::json!({}), "m", "viber@mothman", None).await?;
             // Results the terminal hasn't fetched yet: a token goes, a project added stays done.
-            let unfetched = |c: &Connection, action: &str, args: serde_json::Value| -> anyhow::Result<String> {
-                let (code, poll) = crate::approvals::create(c, action, &args, "m", "viber@old", None)?;
-                let ap = crate::approvals::decide(c, &code, true, Some(a))?;
-                crate::approvals::finish(c, ap.id, &Ok(serde_json::json!({"made": "x"})))?;
-                Ok(poll)
-            };
-            let token = unfetched(c, "token_create", serde_json::json!({"kind": "admin", "name": "helper"}))?;
-            let added = unfetched(c, "project_add", serde_json::json!({"slug": "newp", "name": "New"}))?;
-            reset_admin(c, a)?;
-            assert_eq!(crate::approvals::poll(c, &token)?.unwrap()["state"], "failed");
-            assert_eq!(crate::approvals::poll(c, &added)?.unwrap()["result"]["made"], "x", "done, and said so");
-            assert!(token_actor(c, &machine, "x")?.is_none() && token_actor(c, &agent, "x")?.is_none());
-            assert!(token_actor(c, &old, "x")?.is_some(), "from before approvers were kept");
-            assert_eq!(crate::approvals::poll(c, &poll)?.unwrap()["state"], "denied");
-            assert!(tokens_to_cut(c, a)?.is_empty());
+            let unfetched =
+                async |c: &mut crate::sql::Conn, action: &str, args: serde_json::Value| -> anyhow::Result<String> {
+                    let (code, poll) = crate::approvals::create(c, action, &args, "m", "viber@old", None).await?;
+                    let ap = crate::approvals::decide(c, &code, true, Some(a)).await?;
+                    crate::approvals::finish(c, ap.id, &Ok(serde_json::json!({"made": "x"}))).await?;
+                    Ok(poll)
+                };
+            let token = unfetched(c, "token_create", serde_json::json!({"kind": "admin", "name": "helper"})).await?;
+            let added = unfetched(c, "project_add", serde_json::json!({"slug": "newp", "name": "New"})).await?;
+            reset_admin(c, a).await?;
+            assert_eq!(crate::approvals::poll(c, &token).await?.unwrap()["state"], "failed");
+            assert_eq!(crate::approvals::poll(c, &added).await?.unwrap()["result"]["made"], "x", "done, and said so");
+            assert!(token_actor(c, &machine, "x").await?.is_none() && token_actor(c, &agent, "x").await?.is_none());
+            assert!(token_actor(c, &old, "x").await?.is_some(), "from before approvers were kept");
+            assert_eq!(crate::approvals::poll(c, &poll).await?.unwrap()["state"], "denied");
+            assert!(tokens_to_cut(c, a).await?.is_empty());
             Ok(())
         })
+        .await
         .unwrap();
     }
 }

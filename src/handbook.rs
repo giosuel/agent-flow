@@ -12,10 +12,11 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
-use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::q;
+use crate::sql::Conn;
 use crate::util::now_ms;
 
 /// One text file can't be bigger than this.
@@ -78,39 +79,46 @@ pub fn is_page(path: &str) -> bool {
 }
 
 /// Every file's path, pages first in the page's order, then the rest.
-pub fn paths(conn: &Connection) -> anyhow::Result<Vec<String>> {
-    let mut st = conn.prepare("SELECT path FROM handbook_files")?;
-    let mut all: Vec<String> = st.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+pub async fn paths(conn: &mut Conn) -> anyhow::Result<Vec<String>> {
+    let mut all: Vec<String> = q!("SELECT path FROM handbook_files")
+        .col(conn)
+        .await
+        .map(|v| v.into_iter().map(anyhow::Ok))?
+        .collect::<Result<_, _>>()?;
     all.sort_by_key(|p| (!is_page(p), p == "README.md", p.clone()));
     Ok(all)
 }
 
-pub fn pages(conn: &Connection) -> anyhow::Result<Vec<String>> {
-    Ok(paths(conn)?.into_iter().filter(|p| is_page(p)).collect())
+pub async fn pages(conn: &mut Conn) -> anyhow::Result<Vec<String>> {
+    Ok(paths(conn).await?.into_iter().filter(|p| is_page(p)).collect())
 }
 
-pub fn read(conn: &Connection, path: &str) -> anyhow::Result<File> {
+pub async fn read(conn: &mut Conn, path: &str) -> anyhow::Result<File> {
     check_path(path)?;
-    let binary: bool = conn
-        .query_row("SELECT bin IS NOT NULL FROM handbook_files WHERE path = ?1", [path], |r| r.get(0))
-        .optional()?
-        .unwrap_or(false);
+    let binary: bool =
+        q!("SELECT bin IS NOT NULL FROM handbook_files WHERE path = ?1", path).opt_one(conn).await?.unwrap_or(false);
     if binary {
         bail!("{path} is a binary file (an image); it's in the copy on every machine");
     }
-    conn.query_row("SELECT text, rev, updated_at, author FROM handbook_files WHERE path = ?1", [path], |r| {
-        let text: String = r.get(0)?;
-        Ok(File {
-            name: path.to_owned(),
-            sections: split(&text),
-            text,
-            rev: r.get(1)?,
-            updated_at: r.get(2)?,
-            author: r.get(3)?,
-        })
-    })
-    .optional()?
-    .with_context(|| format!("the handbook has no {path}"))
+    q!("SELECT text, rev, updated_at, author FROM handbook_files WHERE path = ?1", path)
+        .opt(conn)
+        .await
+        .and_then(|o| {
+            o.map(|r| -> anyhow::Result<_> {
+                let r = &r;
+                let text: String = r.get(0)?;
+                Ok(File {
+                    name: path.to_owned(),
+                    sections: split(&text),
+                    text,
+                    rev: r.get(1)?,
+                    updated_at: r.get(2)?,
+                    author: r.get(3)?,
+                })
+            })
+            .transpose()
+        })?
+        .with_context(|| format!("the handbook has no {path}"))
 }
 
 /// Splits at `##` headings (and deeper ones stay inside their `##` section). Code blocks are
@@ -171,16 +179,16 @@ pub enum SaveError {
     Other(#[from] anyhow::Error),
 }
 
-impl From<rusqlite::Error> for SaveError {
-    fn from(e: rusqlite::Error) -> Self {
+impl From<sqlx::Error> for SaveError {
+    fn from(e: sqlx::Error) -> Self {
         SaveError::Other(e.into())
     }
 }
 
 /// Writes a file as a new revision: a new file when `version` is empty and there's none; else only
 /// over the version the editor read. An empty text removes the file. Returns the new revision.
-pub fn save(
-    conn: &Connection,
+pub async fn save(
+    conn: &mut Conn,
     path: &str,
     version: &str,
     text: &str,
@@ -195,11 +203,23 @@ pub fn save(
     // The version check and the next revision's number are read inside the transaction that
     // writes: read before it, two saves of one file at once both passed the check and took the
     // same number, and the later one replaced the earlier without the "newer version" refusal.
-    crate::db::atomic(conn, |tx| save_in(tx, path, version, &text, author, what))
+    {
+        let mut tx = crate::sql::tx(conn).await?;
+        let out = save_in(&mut tx, path, version, &text, author, what).await?;
+        tx.commit().await?;
+        Ok(out)
+    }
 }
 
-fn save_in(tx: &Connection, path: &str, version: &str, text: &str, author: &str, what: &str) -> Result<i64, SaveError> {
-    let cur = read(tx, path).ok();
+async fn save_in(
+    tx: &mut Conn,
+    path: &str,
+    version: &str,
+    text: &str,
+    author: &str,
+    what: &str,
+) -> Result<i64, SaveError> {
+    let cur = read(tx, path).await.ok();
     match &cur {
         Some(c) if c.version() != version => return Err(SaveError::Stale),
         Some(c) if c.text == text => return Err(SaveError::Unchanged),
@@ -208,18 +228,32 @@ fn save_in(tx: &Connection, path: &str, version: &str, text: &str, author: &str,
     }
     let rev = cur.as_ref().map(|c| c.rev).unwrap_or(0) + 1;
     let now = now_ms();
-    tx.execute(
+    q!(
         "INSERT INTO handbook_revs (path, rev, at, author, what, text) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![path, rev, now, author, what, text],
-    )?;
+        path,
+        rev,
+        now,
+        author,
+        what,
+        text
+    )
+    .exec(tx)
+    .await?;
     if text.trim().is_empty() {
-        tx.execute("DELETE FROM handbook_files WHERE path = ?1", [path])?;
+        q!("DELETE FROM handbook_files WHERE path = ?1", path).exec(tx).await?;
     } else {
-        tx.execute(
+        q!(
             "INSERT INTO handbook_files (path, text, rev, updated_at, author, what) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT (path) DO UPDATE SET text = ?2, bin = NULL, rev = ?3, updated_at = ?4, author = ?5, what = ?6",
-            params![path, text, rev, now, author, what],
-        )?;
+            path,
+            text,
+            rev,
+            now,
+            author,
+            what
+        )
+        .exec(tx)
+        .await?;
     }
     Ok(rev)
 }
@@ -232,45 +266,55 @@ pub struct Rev {
     pub what: String,
 }
 
-pub fn revisions(conn: &Connection, path: &str, limit: i64) -> anyhow::Result<Vec<Rev>> {
-    let mut st =
-        conn.prepare("SELECT rev, at, author, what FROM handbook_revs WHERE path = ?1 ORDER BY rev DESC LIMIT ?2")?;
-    let rows = st.query_map(params![path, limit], |r| {
-        Ok(Rev { rev: r.get(0)?, at: r.get(1)?, author: r.get(2)?, what: r.get(3)? })
-    })?;
-    Ok(rows.collect::<Result<_, _>>()?)
+pub async fn revisions(conn: &mut Conn, path: &str, limit: i64) -> anyhow::Result<Vec<Rev>> {
+    let rows =
+        q!("SELECT rev, at, author, what FROM handbook_revs WHERE path = ?1 ORDER BY rev DESC LIMIT ?2", path, limit)
+            .rows(conn)
+            .await
+            .map(|v| {
+                v.into_iter().map(|r| -> anyhow::Result<_> {
+                    let r = &r;
+                    Ok(Rev { rev: r.get(0)?, at: r.get(1)?, author: r.get(2)?, what: r.get(3)? })
+                })
+            })?;
+    rows.collect::<Result<_, _>>()
 }
 
-pub fn revision_text(conn: &Connection, path: &str, rev: i64) -> anyhow::Result<Option<String>> {
-    Ok(conn
-        .query_row("SELECT text FROM handbook_revs WHERE path = ?1 AND rev = ?2", params![path, rev], |r| r.get(0))
-        .optional()?)
+pub async fn revision_text(conn: &mut Conn, path: &str, rev: i64) -> anyhow::Result<Option<String>> {
+    q!("SELECT text FROM handbook_revs WHERE path = ?1 AND rev = ?2", path, rev).opt_one(conn).await
 }
 
 /// Writes a binary file (an image) as a new revision, over whatever is there.
-pub fn save_bin(conn: &Connection, path: &str, bytes: &[u8], author: &str, what: &str) -> anyhow::Result<i64> {
+pub async fn save_bin(conn: &mut Conn, path: &str, bytes: &[u8], author: &str, what: &str) -> anyhow::Result<i64> {
     check_path(path)?;
     if bytes.len() > MAX_BIN {
         bail!("a binary handbook file can be {} MB at most", MAX_BIN / 1024 / 1024);
     }
     // The next revision's number is read inside the transaction, as in `save`.
-    crate::db::atomic(conn, |tx| save_bin_in(tx, path, bytes, author, what))
+    {
+        let mut tx = crate::sql::tx(conn).await?;
+        let out = save_bin_in(&mut tx, path, bytes, author, what).await?;
+        tx.commit().await?;
+        Ok(out)
+    }
 }
 
-fn save_bin_in(tx: &Connection, path: &str, bytes: &[u8], author: &str, what: &str) -> anyhow::Result<i64> {
-    let rev: i64 =
-        tx.query_row("SELECT rev FROM handbook_files WHERE path = ?1", [path], |r| r.get(0)).optional()?.unwrap_or(0)
-            + 1;
+async fn save_bin_in(tx: &mut Conn, path: &str, bytes: &[u8], author: &str, what: &str) -> anyhow::Result<i64> {
+    let rev: i64 = q!("SELECT rev FROM handbook_files WHERE path = ?1", path).opt_one(tx).await?.unwrap_or(0) + 1;
     let now = now_ms();
-    tx.execute(
+    q!(
         "INSERT INTO handbook_revs (path, rev, at, author, what, text, bin) VALUES (?1, ?2, ?3, ?4, ?5, '', ?6)",
-        params![path, rev, now, author, what, bytes],
-    )?;
-    tx.execute(
-        "INSERT INTO handbook_files (path, text, bin, rev, updated_at, author, what) VALUES (?1, '', ?2, ?3, ?4, ?5, ?6)
-         ON CONFLICT (path) DO UPDATE SET text = '', bin = ?2, rev = ?3, updated_at = ?4, author = ?5, what = ?6",
-        params![path, bytes, rev, now, author, what],
-    )?;
+        path,
+        rev,
+        now,
+        author,
+        what,
+        bytes
+    )
+    .exec(tx)
+    .await?;
+    q!("INSERT INTO handbook_files (path, text, bin, rev, updated_at, author, what) VALUES (?1, '', ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT (path) DO UPDATE SET text = '', bin = ?2, rev = ?3, updated_at = ?4, author = ?5, what = ?6", path, bytes, rev, now, author, what).exec(tx).await?;
     Ok(rev)
 }
 
@@ -278,12 +322,16 @@ fn save_bin_in(tx: &Connection, path: &str, bytes: &[u8], author: &str, what: &s
 pub type Files = Vec<(String, Vec<u8>)>;
 
 /// Every file's bytes and a fingerprint of them all, for the copies on machines.
-pub fn bundle(conn: &Connection) -> anyhow::Result<(String, Files)> {
-    let mut st = conn.prepare("SELECT path, text, bin FROM handbook_files ORDER BY path")?;
-    let files: Vec<(String, Vec<u8>)> = st
-        .query_map([], |r| {
-            let bin: Option<Vec<u8>> = r.get(2)?;
-            Ok((r.get(0)?, bin.unwrap_or(r.get::<_, String>(1)?.into_bytes())))
+pub async fn bundle(conn: &mut Conn) -> anyhow::Result<(String, Files)> {
+    let files: Vec<(String, Vec<u8>)> = q!("SELECT path, text, bin FROM handbook_files ORDER BY path")
+        .rows(conn)
+        .await
+        .map(|v| {
+            v.into_iter().map(|r| -> anyhow::Result<_> {
+                let r = &r;
+                let bin: Option<Vec<u8>> = r.get(2)?;
+                Ok((r.get(0)?, bin.unwrap_or(r.get::<String>(1)?.into_bytes())))
+            })
         })?
         .collect::<Result<_, _>>()?;
     let mut h = Sha256::new();
@@ -332,15 +380,15 @@ pub fn server_dir(data_dir: &Path) -> PathBuf {
 }
 
 /// Writes the server's own copy of the files.
-pub fn mirror(conn: &Connection, data_dir: &Path) -> anyhow::Result<()> {
-    let (version, files) = bundle(conn)?;
+pub async fn mirror(conn: &mut Conn, data_dir: &Path) -> anyhow::Result<()> {
+    let (version, files) = bundle(conn).await?;
     write_out(&server_dir(data_dir), &version, &files)
 }
 
 /// Brings the files in once, from the old ai-handbook checkout, when the handbook is still empty:
 /// every text file of the tree, `.git` and dot files left out. Returns how many came in.
-pub fn import(conn: &Connection, from: &Path) -> anyhow::Result<usize> {
-    let have: i64 = conn.query_row("SELECT count(*) FROM handbook_revs", [], |r| r.get(0))?;
+pub async fn import(conn: &mut Conn, from: &Path) -> anyhow::Result<usize> {
+    let have: i64 = q!("SELECT count(*) FROM handbook_revs").one(conn).await?;
     if have > 0 || !from.is_dir() {
         return Ok(0);
     }
@@ -350,8 +398,8 @@ pub fn import(conn: &Connection, from: &Path) -> anyhow::Result<usize> {
     let what = "brought in from the ai-handbook repository";
     for (path, bytes) in found {
         let done = match String::from_utf8(bytes) {
-            Ok(text) => save(conn, &path, "", &text, "import", what).is_ok(),
-            Err(e) => save_bin(conn, &path, e.as_bytes(), "import", what).is_ok(),
+            Ok(text) => save(conn, &path, "", &text, "import", what).await.is_ok(),
+            Err(e) => save_bin(conn, &path, e.as_bytes(), "import", what).await.is_ok(),
         };
         if done {
             n += 1;
@@ -418,10 +466,10 @@ mod tests {
         assert!(is_page("OWNER.md") && !is_page("templates/x.md") && !is_page("x.sh"));
     }
 
-    #[test]
-    fn saves_are_revisions_and_refuse_stale_edits_and_files_are_written_out() {
+    #[tokio::test]
+    async fn saves_are_revisions_and_refuse_stale_edits_and_files_are_written_out() {
         let db = crate::db::Db::open_memory();
-        db.call_blocking(|c| {
+        db.run(async |c| {
             // Imported once from a checkout: text files, dot files and .git left out.
             let src = tempfile::tempdir()?;
             std::fs::write(src.path().join("MACHINE.md"), TEXT)?;
@@ -431,35 +479,42 @@ mod tests {
             std::fs::write(src.path().join(".git/config"), "x")?;
             std::fs::write(src.path().join(".env"), "x")?;
             std::fs::write(src.path().join("logo.png"), [0x89, b'P', b'N', b'G', 0xff, 0x00])?;
-            assert_eq!(import(c, src.path())?, 3);
-            assert!(read(c, "logo.png").is_err(), "binary files aren't pages");
-            assert_eq!(import(c, src.path())?, 0, "only once");
-            assert_eq!(pages(c)?, ["MACHINE.md"]);
-            let g = read(c, "MACHINE.md")?;
+            assert_eq!(super::import(c, src.path()).await?, 3);
+            assert!(super::read(c, "logo.png").await.is_err(), "binary files aren't pages");
+            assert_eq!(super::import(c, src.path()).await?, 0, "only once");
+            assert_eq!(super::pages(c).await?, ["MACHINE.md"]);
+            let g = super::read(c, "MACHINE.md").await?;
             let new = replace_section(&g, 2, "## Ports\n\nUse 10.0.8.1 or 127.0.0.1.")?;
-            assert_eq!(save(c, "MACHINE.md", &g.version(), &new, "owner", "Ports").unwrap(), 2);
-            assert!(matches!(save(c, "MACHINE.md", &g.version(), TEXT, "owner", "x"), Err(SaveError::Stale)));
-            let now = read(c, "MACHINE.md")?;
-            assert!(matches!(save(c, "MACHINE.md", &now.version(), &new, "owner", "x"), Err(SaveError::Unchanged)));
-            assert_eq!(revisions(c, "MACHINE.md", 10)?.len(), 2);
-            assert_eq!(revision_text(c, "MACHINE.md", 1)?.as_deref(), Some(TEXT));
+            assert_eq!(super::save(c, "MACHINE.md", &g.version(), &new, "owner", "Ports").await.unwrap(), 2);
+            assert!(matches!(
+                super::save(c, "MACHINE.md", &g.version(), TEXT, "owner", "x").await,
+                Err(SaveError::Stale)
+            ));
+            let now = super::read(c, "MACHINE.md").await?;
+            assert!(matches!(
+                super::save(c, "MACHINE.md", &now.version(), &new, "owner", "x").await,
+                Err(SaveError::Unchanged)
+            ));
+            assert_eq!(super::revisions(c, "MACHINE.md", 10).await?.len(), 2);
+            assert_eq!(super::revision_text(c, "MACHINE.md", 1).await?.as_deref(), Some(TEXT));
             // Written out; a removed file goes from the folder too.
             let out = tempfile::tempdir()?;
-            let (v, files) = bundle(c)?;
+            let (v, files) = super::bundle(c).await?;
             write_out(out.path(), &v, &files)?;
             assert!(std::fs::read_to_string(out.path().join("MACHINE.md"))?.contains("127.0.0.1"));
             assert!(out.path().join("templates/w/run.sh").exists());
             assert_eq!(std::fs::read(out.path().join("logo.png"))?, [0x89, b'P', b'N', b'G', 0xff, 0x00]);
             std::fs::write(out.path().join("mine.txt"), "kept")?;
-            save(c, "templates/w/run.sh", &read(c, "templates/w/run.sh")?.version(), "", "consultant", "removed")
-                .unwrap();
-            let (v2, files) = bundle(c)?;
+            let version = super::read(c, "templates/w/run.sh").await?.version();
+            super::save(c, "templates/w/run.sh", &version, "", "consultant", "removed").await.unwrap();
+            let (v2, files) = super::bundle(c).await?;
             assert_ne!(v, v2);
             write_out(out.path(), &v2, &files)?;
             assert!(!out.path().join("templates/w/run.sh").exists() && out.path().join("mine.txt").exists());
             assert_eq!(std::fs::read_to_string(out.path().join(".version"))?, v2);
             Ok(())
         })
+        .await
         .unwrap();
     }
 }

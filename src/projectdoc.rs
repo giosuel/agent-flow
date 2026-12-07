@@ -6,11 +6,12 @@
 //! owner, 2026-11-18: "just the whole document"). Every edit is a revision.
 
 use anyhow::bail;
-use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
+use crate::q;
 use crate::records::event;
+use crate::sql::Conn;
 use crate::util::now_ms;
 
 /// It's read at the start of every session: about 4,000 tokens at most.
@@ -33,19 +34,28 @@ impl Doc {
     }
 }
 
-pub fn get(conn: &Connection, project_id: i64) -> anyhow::Result<Doc> {
-    Ok(conn
-        .query_row(
-            "SELECT text, rev, updated_at, author, what FROM project_docs WHERE project_id = ?1",
-            [project_id],
-            |r| Ok(Doc { text: r.get(0)?, rev: r.get(1)?, updated_at: r.get(2)?, author: r.get(3)?, what: r.get(4)? }),
-        )
-        .optional()?
+pub async fn get(conn: &mut Conn, project_id: i64) -> anyhow::Result<Doc> {
+    Ok(q!("SELECT text, rev, updated_at, author, what FROM project_docs WHERE project_id = ?1", project_id)
+        .opt(conn)
+        .await
+        .and_then(|o| {
+            o.map(|r| -> anyhow::Result<_> {
+                let r = &r;
+                Ok(Doc { text: r.get(0)?, rev: r.get(1)?, updated_at: r.get(2)?, author: r.get(3)?, what: r.get(4)? })
+            })
+            .transpose()
+        })?
         .unwrap_or_default())
 }
 
 /// Replaces the document, as a new revision. Returns it, and whether anything changed.
-pub fn set(conn: &Connection, project_id: i64, text: &str, author: &str, what: &str) -> anyhow::Result<(Doc, bool)> {
+pub async fn set(
+    conn: &mut Conn,
+    project_id: i64,
+    text: &str,
+    author: &str,
+    what: &str,
+) -> anyhow::Result<(Doc, bool)> {
     let text = crate::activity::redact(text.trim_end());
     let text = if text.is_empty() { String::new() } else { format!("{text}\n") };
     if text.len() > MAX_BYTES {
@@ -57,27 +67,46 @@ pub fn set(conn: &Connection, project_id: i64, text: &str, author: &str, what: &
         );
     }
     // The revision's number, the revision, the document and its event: one unit.
-    crate::db::atomic(conn, |conn| set_in(conn, project_id, &text, author, what))
+    {
+        let mut tx = crate::sql::tx(conn).await?;
+        let out = set_in(&mut tx, project_id, &text, author, what).await?;
+        tx.commit().await?;
+        Ok(out)
+    }
 }
 
-fn set_in(conn: &Connection, project_id: i64, text: &str, author: &str, what: &str) -> anyhow::Result<(Doc, bool)> {
-    let old = get(conn, project_id)?;
+async fn set_in(conn: &mut Conn, project_id: i64, text: &str, author: &str, what: &str) -> anyhow::Result<(Doc, bool)> {
+    let old = get(conn, project_id).await?;
     if old.text == text {
         return Ok((old, false));
     }
     let rev = old.rev + 1;
     let now = now_ms();
-    conn.execute(
+    q!(
         "INSERT INTO project_doc_revs (project_id, rev, at, author, what, text) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![project_id, rev, now, author, what, text],
-    )?;
-    conn.execute(
+        project_id,
+        rev,
+        now,
+        author,
+        what,
+        text
+    )
+    .exec(conn)
+    .await?;
+    q!(
         "INSERT INTO project_docs (project_id, text, rev, updated_at, author, what) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
          ON CONFLICT (project_id) DO UPDATE SET text = ?2, rev = ?3, updated_at = ?4, author = ?5, what = ?6",
-        params![project_id, text, rev, now, author, what],
-    )?;
-    event(conn, Some(project_id), None, "doc.updated", &format!("Project document: {what}"), author)?;
-    Ok((get(conn, project_id)?, true))
+        project_id,
+        text,
+        rev,
+        now,
+        author,
+        what
+    )
+    .exec(conn)
+    .await?;
+    event(conn, Some(project_id), None, "doc.updated", &format!("Project document: {what}"), author).await?;
+    Ok((get(conn, project_id).await?, true))
 }
 
 /// The document's `##` sections: (title, text with its heading). Text before the first heading is
@@ -129,24 +158,25 @@ pub struct Rev {
     pub what: String,
 }
 
-pub fn revisions(conn: &Connection, project_id: i64, limit: i64) -> anyhow::Result<Vec<Rev>> {
-    let mut stmt = conn.prepare(
+pub async fn revisions(conn: &mut Conn, project_id: i64, limit: i64) -> anyhow::Result<Vec<Rev>> {
+    let rows = q!(
         "SELECT rev, at, author, what FROM project_doc_revs WHERE project_id = ?1 ORDER BY rev DESC LIMIT ?2",
-    )?;
-    let rows = stmt.query_map(params![project_id, limit], |r| {
-        Ok(Rev { rev: r.get(0)?, at: r.get(1)?, author: r.get(2)?, what: r.get(3)? })
+        project_id,
+        limit
+    )
+    .rows(conn)
+    .await
+    .map(|v| {
+        v.into_iter().map(|r| -> anyhow::Result<_> {
+            let r = &r;
+            Ok(Rev { rev: r.get(0)?, at: r.get(1)?, author: r.get(2)?, what: r.get(3)? })
+        })
     })?;
-    Ok(rows.collect::<Result<_, _>>()?)
+    rows.collect::<Result<_, _>>()
 }
 
-pub fn revision_text(conn: &Connection, project_id: i64, rev: i64) -> anyhow::Result<Option<String>> {
-    Ok(conn
-        .query_row(
-            "SELECT text FROM project_doc_revs WHERE project_id = ?1 AND rev = ?2",
-            params![project_id, rev],
-            |r| r.get(0),
-        )
-        .optional()?)
+pub async fn revision_text(conn: &mut Conn, project_id: i64, rev: i64) -> anyhow::Result<Option<String>> {
+    q!("SELECT text FROM project_doc_revs WHERE project_id = ?1 AND rev = ?2", project_id, rev).opt_one(conn).await
 }
 
 /// A section both sides changed since the version the owner started from.
@@ -270,8 +300,8 @@ mod tests {
     use super::*;
     use crate::db::Db;
 
-    #[test]
-    fn sections_edit_and_revisions() {
+    #[tokio::test]
+    async fn sections_edit_and_revisions() {
         let doc = "Intro line.\n\n## How to work\n\n- Conventional Commits\n\n## Roadmap\n\n- M3 now\n";
         let d = edit_section(doc, "roadmap", "- M3 now\n- M4 next").unwrap();
         assert!(d.contains("## Roadmap\n\n- M3 now\n- M4 next") && d.contains("## How to work"), "{d}");
@@ -283,20 +313,21 @@ mod tests {
         assert!(edit_section(&d, "", "x").is_err());
 
         let db = Db::open_memory();
-        db.call_blocking(|c| {
-            let p = crate::projects::create(c, "lumen", "Lumen", "owner")?;
-            assert_eq!(get(c, p.id)?.rev, 0);
-            let (d1, changed) = set(c, p.id, "## Roadmap\n\n- M3", "lumen", "section Roadmap")?;
+        db.run(async |c| {
+            let p = crate::projects::create(c, "lumen", "Lumen", "owner").await?;
+            assert_eq!(super::get(c, p.id).await?.rev, 0);
+            let (d1, changed) = super::set(c, p.id, "## Roadmap\n\n- M3", "lumen", "section Roadmap").await?;
             assert!(changed && d1.rev == 1);
-            let (_, changed) = set(c, p.id, "## Roadmap\n\n- M3\n", "lumen", "same")?;
+            let (_, changed) = super::set(c, p.id, "## Roadmap\n\n- M3\n", "lumen", "same").await?;
             assert!(!changed);
-            let (d2, _) = set(c, p.id, "## Roadmap\n\n- M4", "owner", "the whole document")?;
+            let (d2, _) = super::set(c, p.id, "## Roadmap\n\n- M4", "owner", "the whole document").await?;
             assert_eq!(d2.rev, 2);
-            assert_eq!(revisions(c, p.id, 10)?.len(), 2);
-            assert_eq!(revision_text(c, p.id, 1)?.as_deref(), Some("## Roadmap\n\n- M3\n"));
-            assert!(set(c, p.id, &"x".repeat(MAX_BYTES + 1), "lumen", "too much").is_err());
+            assert_eq!(super::revisions(c, p.id, 10).await?.len(), 2);
+            assert_eq!(super::revision_text(c, p.id, 1).await?.as_deref(), Some("## Roadmap\n\n- M3\n"));
+            assert!(super::set(c, p.id, &"x".repeat(MAX_BYTES + 1), "lumen", "too much").await.is_err());
             Ok(())
         })
+        .await
         .unwrap();
     }
 

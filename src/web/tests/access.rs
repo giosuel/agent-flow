@@ -40,9 +40,11 @@ async fn login_link_signs_in_once() {
     let s = TestServer::start().await;
     let admin = s.admin().await;
     let link =
-        s.db.call(move |c| auth::create_login_link(c, auth::purpose::SIGNIN, Some(admin), None, auth::LINK_MINUTES))
-            .await
-            .unwrap();
+        s.db.run(async move |c| {
+            auth::create_login_link(c, auth::purpose::SIGNIN, Some(admin), None, auth::LINK_MINUTES).await
+        })
+        .await
+        .unwrap();
     // Opening the link only shows a confirmation; a link preview can't use it up.
     let page = s.http.get(s.url(&format!("/login/link/{link}"))).send().await.unwrap().text().await.unwrap();
     assert!(page.contains("Sign in on this device?"));
@@ -467,10 +469,10 @@ async fn add_project_hands_out_the_commands_or_a_setup_code() {
         .await
         .unwrap();
     assert!(shown.contains("id=\"setup-code\"") && shown.contains("cd ~/speculum-tool"), "{shown}");
-    let p = s.db.call(|c| crate::projects::require(c, "speculum-tool")).await.unwrap();
+    let p = s.db.run(async |c| crate::projects::require(c, "speculum-tool").await).await.unwrap();
     assert!(p.checkout.is_empty(), "no folder until it's set up");
     let tokens: i64 =
-        s.db.call(move |c| Ok(c.query_row("SELECT count(*) FROM tokens WHERE project_id = ?1", [p.id], |r| r.get(0))?))
+        s.db.run(async move |c| Ok(q!("SELECT count(*) FROM tokens WHERE project_id = ?1", p.id).one(c).await?))
             .await
             .unwrap();
     assert_eq!(tokens, 0, "the setup code brings the token");
@@ -504,11 +506,18 @@ async fn flow_sync_sends_each_call_once_for_its_project() {
     std::io::Write::write_all(&mut f, line("m3", "2026-11-13T01:02:00Z").as_bytes()).unwrap();
     assert_eq!(send(token.clone(), file.clone(), s.base.clone()).await.unwrap(), 1);
     let rows: Vec<(String, Option<String>)> =
-        s.db.call(|c| {
-            let mut st = c.prepare(
-                "SELECT u.message_id, p.slug FROM usage u LEFT JOIN projects p ON p.id = u.project_id ORDER BY 1",
-            )?;
-            let v = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<Vec<_>, _>>()?;
+        s.db.run(async |c| {
+            let v =
+                q!("SELECT u.message_id, p.slug FROM usage u LEFT JOIN projects p ON p.id = u.project_id ORDER BY 1")
+                    .rows(c)
+                    .await
+                    .map(|v| {
+                        v.into_iter().map(|r| -> anyhow::Result<_> {
+                            let r = &r;
+                            Ok((r.get(0)?, r.get(1)?))
+                        })
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
             Ok(v)
         })
         .await
@@ -562,9 +571,15 @@ async fn a_builders_token_is_only_for_building() {
     let token = got["result"]["token"].as_str().unwrap().to_owned();
     assert!(token.starts_with("af_bld_"), "{got}");
     assert_eq!(got["result"]["min_threads"], 4.0, "a quarter of its threads");
-    let (kind,): (String,) = s
-        .db
-        .call(|c| Ok(c.query_row("SELECT kind FROM build_servers WHERE name = 'testbox'", [], |r| Ok((r.get(0)?,)))?))
+    let (kind,): (String,) =
+        s.db.run(async |c| {
+            q!("SELECT kind FROM build_servers WHERE name = 'testbox'").row(c).await.and_then(
+                |r| -> anyhow::Result<_> {
+                    let r = &r;
+                    Ok((r.get(0)?,))
+                },
+            )
+        })
         .await
         .unwrap();
     assert_eq!(kind, "daemon");
@@ -627,7 +642,7 @@ async fn a_builders_token_is_only_for_building() {
     assert_eq!(res.status(), StatusCode::OK, "the token works under the new name");
     let (n, t, k): (String, f64, i64) = s
         .db
-        .call(|c| Ok(c.query_row("SELECT b.name, b.min_threads, b.keep_days FROM build_servers b JOIN tokens t ON t.name = b.name AND t.kind = 'builder'", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?))
+        .run(async |c| Ok(q!("SELECT b.name, b.min_threads, b.keep_days FROM build_servers b JOIN tokens t ON t.name = b.name AND t.kind = 'builder'").row(c).await.and_then(|r| -> anyhow::Result<_> { let r = &r; Ok((r.get(0)?, r.get(1)?, r.get(2)?)) })?))
         .await
         .unwrap();
     assert_eq!((n.as_str(), t, k), ("box-2", 6.0, 7));
@@ -649,11 +664,8 @@ async fn with_a_proxy_secret_a_local_process_cant_name_its_address() {
         }
         req.json(&json!({"action": "connect", "machine": "viber@mothman"})).send()
     };
-    let from = || {
-        s.db.call(|c| {
-            Ok(c.query_row("SELECT ip FROM approvals ORDER BY id DESC LIMIT 1", [], |r| r.get::<_, String>(0))?)
-        })
-    };
+    let from =
+        || s.db.run(async |c| Ok(q!("SELECT ip FROM approvals ORDER BY id DESC LIMIT 1").one::<String>(c).await?));
     // Any local process reaches the listener like the proxy does; without the secret its
     // X-Forwarded-For isn't believed.
     assert_eq!(ask(None).await.unwrap().status(), StatusCode::OK);
@@ -672,7 +684,7 @@ async fn anonymous_requests_dont_fill_the_log_or_the_database() {
         s.http.post(s.url("/api/setup/redeem")).json(&json!({"code": "nope", "machine": "m"})).send().await.unwrap();
     }
     // 20 a minute for the requests and 20 for the refused codes (twice, if the minute turned).
-    let rows: i64 = s.db.call(|c| Ok(c.query_row("SELECT count(*) FROM log", [], |r| r.get(0))?)).await.unwrap();
+    let rows: i64 = s.db.run(async |c| Ok(q!("SELECT count(*) FROM log").one(c).await?)).await.unwrap();
     assert!((1..=80).contains(&rows), "{rows} rows from one anonymous address in a minute");
 
     // A connect request carries no arguments, and nothing near the 2 MB a JSON body may have.
@@ -681,7 +693,7 @@ async fn anonymous_requests_dont_fill_the_log_or_the_database() {
     };
     assert_eq!(ask(json!({"p": "x"})).await.unwrap().status(), StatusCode::BAD_REQUEST);
     assert_eq!(ask(json!({"p": "x".repeat(100_000)})).await.unwrap().status(), StatusCode::PAYLOAD_TOO_LARGE);
-    let kept: i64 = s.db.call(|c| Ok(c.query_row("SELECT count(*) FROM approvals", [], |r| r.get(0))?)).await.unwrap();
+    let kept: i64 = s.db.run(async |c| Ok(q!("SELECT count(*) FROM approvals").one(c).await?)).await.unwrap();
     assert_eq!(kept, 0);
 }
 
@@ -715,9 +727,9 @@ async fn rotate_is_offered_only_where_the_token_file_is() {
     crate::tokens::write_token_file_here(&s.state.config.token_dir().join("herelocal.token"), &local).unwrap();
     s.token(TokenKind::Project, Some("faraway")).await;
     let builder =
-        s.db.call(|c| {
-            c.execute("UPDATE projects SET machine = 'not-this-host' WHERE slug = 'herelocal'", [])?;
-            Ok(auth::create_token(c, TokenKind::Builder, "bigbox", None)?.0)
+        s.db.run(async |c| {
+            q!("UPDATE projects SET machine = 'not-this-host' WHERE slug = 'herelocal'").exec(c).await?;
+            Ok(auth::create_token(c, TokenKind::Builder, "bigbox", None).await?.0)
         })
         .await
         .unwrap();
@@ -751,6 +763,7 @@ enum Rule {
     /// Not asserted here.
     Any,
 }
+use crate::q;
 use Rule::{Any, No, Yes};
 
 /// (method, route as the router names it, no credentials, a builder's token, another project's
@@ -1084,15 +1097,17 @@ async fn every_route_refuses_who_it_should() {
 
     // A job of "mine", for the rows of a job's routes (review of #194, item 3).
     let job =
-        s.db.call(|c| {
-            let mine = crate::projects::require(c, "mine")?;
-            c.execute(
+        s.db.run(async |c| {
+            let mine = crate::projects::require(c, "mine").await?;
+            let new_id = q!(
                 "INSERT INTO remote_jobs (server, project_id, actor, dir, subdir, command, fetch, gpu, state, reason,
                                           created_at, manifest, bundle, setup, name, finished_at)
                  VALUES ('hq', ?1, 'mine', '/x', '', '[\"true\"]', '[]', 0, 'done', '', 1, '', '', 0, 'Matrix', 2)",
-                [mine.id],
-            )?;
-            Ok(c.last_insert_rowid())
+                mine.id
+            )
+            .insert(c)
+            .await?;
+            Ok(new_id)
         })
         .await
         .unwrap();

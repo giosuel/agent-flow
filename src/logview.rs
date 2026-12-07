@@ -9,8 +9,9 @@
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
+use crate::q;
+use crate::sql::Conn;
 use anyhow::Context;
-use rusqlite::{Connection, Row, params_from_iter};
 use serde::{Deserialize, Serialize};
 
 pub const READS_KEPT_DAYS: i64 = 90;
@@ -36,7 +37,7 @@ pub struct LogRow {
 const COLUMNS: &str =
     "seq, at, actor_kind, actor, project, via, action, summary, target, status, duration_ms, ip, detail, severity";
 
-fn from_row(r: &Row) -> rusqlite::Result<LogRow> {
+fn from_row(r: &crate::sql::Row) -> anyhow::Result<LogRow> {
     Ok(LogRow {
         seq: r.get(0)?,
         at: r.get(1)?,
@@ -160,8 +161,8 @@ impl Filter {
         f
     }
 
-    fn sql(&self) -> (String, Vec<rusqlite::types::Value>) {
-        use rusqlite::types::Value as V;
+    fn sql(&self) -> (String, Vec<crate::sql::Arg>) {
+        use crate::sql::Arg as V;
         let mut sql = String::from(" WHERE 1 = 1");
         let mut args: Vec<V> = Vec::new();
         for (col, v, neg) in &self.fields {
@@ -180,11 +181,11 @@ impl Filter {
             ));
         }
         if let Some(from) = self.from {
-            args.push(V::Integer(from));
+            args.push(V::Int(from));
             sql.push_str(&format!(" AND at >= ?{}", args.len()));
         }
         if let Some(to) = self.to {
-            args.push(V::Integer(to));
+            args.push(V::Int(to));
             sql.push_str(&format!(" AND at < ?{}", args.len()));
         }
         (sql, args)
@@ -219,66 +220,94 @@ impl Filter {
 }
 
 /// A page of entries, newest first, older than `before` (a seq) when given.
-pub fn page(conn: &Connection, f: &Filter, before: Option<i64>, limit: i64) -> anyhow::Result<Vec<LogRow>> {
+pub async fn page(conn: &mut Conn, f: &Filter, before: Option<i64>, limit: i64) -> anyhow::Result<Vec<LogRow>> {
     let (mut sql, mut args) = f.sql();
     if let Some(b) = before {
-        args.push(rusqlite::types::Value::Integer(b));
+        args.push(crate::sql::Arg::Int(b));
         sql.push_str(&format!(" AND seq < ?{}", args.len()));
     }
-    let mut stmt =
-        conn.prepare(&format!("SELECT {COLUMNS} FROM log{sql} ORDER BY seq DESC LIMIT {}", limit.clamp(1, 500)))?;
-    let rows = stmt.query_map(params_from_iter(args), from_row)?;
-    Ok(rows.collect::<Result<_, _>>()?)
+    let rows = q!(format!("SELECT {COLUMNS} FROM log{sql} ORDER BY seq DESC LIMIT {}", limit.clamp(1, 500)))
+        .bind_all(args)
+        .rows(conn)
+        .await
+        .map(|v| v.into_iter().map(|r| from_row(&r)))?;
+    rows.collect::<Result<_, _>>()
 }
 
 /// Entries after `after` (a seq), oldest first: the live stream.
-pub fn newer(conn: &Connection, f: &Filter, after: i64) -> anyhow::Result<Vec<LogRow>> {
+pub async fn newer(conn: &mut Conn, f: &Filter, after: i64) -> anyhow::Result<Vec<LogRow>> {
     let (mut sql, mut args) = f.sql();
-    args.push(rusqlite::types::Value::Integer(after));
+    args.push(crate::sql::Arg::Int(after));
     sql.push_str(&format!(" AND seq > ?{}", args.len()));
-    let mut stmt = conn.prepare(&format!("SELECT {COLUMNS} FROM log{sql} ORDER BY seq LIMIT 200"))?;
-    let rows = stmt.query_map(params_from_iter(args), from_row)?;
-    Ok(rows.collect::<Result<_, _>>()?)
+    let rows = q!(format!("SELECT {COLUMNS} FROM log{sql} ORDER BY seq LIMIT 200"))
+        .bind_all(args)
+        .rows(conn)
+        .await
+        .map(|v| v.into_iter().map(|r| from_row(&r)))?;
+    rows.collect::<Result<_, _>>()
 }
 
-pub fn latest_seq(conn: &Connection) -> anyhow::Result<i64> {
-    Ok(conn.query_row("SELECT coalesce(max(seq), 0) FROM log", [], |r| r.get(0))?)
+pub async fn latest_seq(conn: &mut Conn) -> anyhow::Result<i64> {
+    q!("SELECT coalesce(max(seq), 0) FROM log").one(conn).await
 }
 
 /// How many matching entries each category has, the category itself left out of the filter (the
 /// tabs).
-pub fn category_counts(conn: &Connection, f: &Filter) -> anyhow::Result<Vec<(String, i64)>> {
+pub async fn category_counts(conn: &mut Conn, f: &Filter) -> anyhow::Result<Vec<(String, i64)>> {
     let mut f = f.clone();
     f.fields.retain(|(c, _, _)| c != "cat");
     let (sql, args) = f.sql();
-    let mut stmt = conn.prepare(&format!("SELECT {CATEGORY_SQL} AS c, count(*) FROM log{sql} GROUP BY c"))?;
-    let rows = stmt.query_map(params_from_iter(args), |r| Ok((r.get(0)?, r.get(1)?)))?;
-    Ok(rows.collect::<Result<_, _>>()?)
+    let rows = q!(format!("SELECT {CATEGORY_SQL} AS c, count(*) FROM log{sql} GROUP BY c"))
+        .bind_all(args)
+        .rows(conn)
+        .await
+        .map(|v| {
+            v.into_iter().map(|r| -> anyhow::Result<_> {
+                let r = &r;
+                Ok((r.get(0)?, r.get(1)?))
+            })
+        })?;
+    rows.collect::<Result<_, _>>()
 }
 
 /// How many matching entries have each value of `column` (the sidebar).
-pub fn facet(conn: &Connection, f: &Filter, column: &str) -> anyhow::Result<Vec<(String, i64)>> {
+pub async fn facet(conn: &mut Conn, f: &Filter, column: &str) -> anyhow::Result<Vec<(String, i64)>> {
     let col = FIELDS.iter().find(|(_, c)| *c == column).map(|(_, c)| *c).context("unknown field")?;
     let (sql, args) = f.sql();
-    let mut stmt = conn
-        .prepare(&format!("SELECT coalesce({col}, ''), count(*) FROM log{sql} GROUP BY 1 ORDER BY 2 DESC LIMIT 12"))?;
-    let rows = stmt.query_map(params_from_iter(args), |r| Ok((r.get(0)?, r.get(1)?)))?;
-    Ok(rows.collect::<Result<_, _>>()?)
+    let rows = q!(format!("SELECT coalesce({col}, ''), count(*) FROM log{sql} GROUP BY 1 ORDER BY 2 DESC LIMIT 12"))
+        .bind_all(args)
+        .rows(conn)
+        .await
+        .map(|v| {
+            v.into_iter().map(|r| -> anyhow::Result<_> {
+                let r = &r;
+                Ok((r.get(0)?, r.get(1)?))
+            })
+        })?;
+    rows.collect::<Result<_, _>>()
 }
 
 /// Counts in `buckets` equal slices of [from, to) (the timeline).
-pub fn histogram(conn: &Connection, f: &Filter, from: i64, to: i64, buckets: i64) -> anyhow::Result<Vec<i64>> {
+pub async fn histogram(conn: &mut Conn, f: &Filter, from: i64, to: i64, buckets: i64) -> anyhow::Result<Vec<i64>> {
     let width = ((to - from) / buckets).max(1);
     let mut f = f.clone();
     f.from = Some(from);
     f.to = Some(to);
     let (sql, mut args) = f.sql();
-    args.push(rusqlite::types::Value::Integer(from));
-    args.push(rusqlite::types::Value::Integer(width));
+    args.push(crate::sql::Arg::Int(from));
+    args.push(crate::sql::Arg::Int(width));
     let n = args.len();
-    let mut stmt = conn.prepare(&format!("SELECT (at - ?{}) / ?{n}, count(*) FROM log{sql} GROUP BY 1", n - 1))?;
     let mut out = vec![0; buckets as usize];
-    let rows = stmt.query_map(params_from_iter(args), |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?;
+    let rows = q!(format!("SELECT (at - ?{}) / ?{n}, count(*) FROM log{sql} GROUP BY 1", n - 1))
+        .bind_all(args)
+        .rows(conn)
+        .await
+        .map(|v| {
+            v.into_iter().map(|r| -> anyhow::Result<_> {
+                let r = &r;
+                Ok((r.get::<i64>(0)?, r.get::<i64>(1)?))
+            })
+        })?;
     for row in rows {
         let (i, c) = row?;
         // The width is rounded down, so the range's last moments fall one past the end; they
@@ -389,7 +418,7 @@ fn month_of(ms: i64) -> String {
 /// Moves reads older than 90 days into the month's archive file, then removes them from the
 /// database. Each run appends one zstd frame; readers handle any number of frames. Returns how
 /// many rows moved.
-pub fn archive_old_reads(conn: &mut Connection, data_dir: &Path, now: i64) -> anyhow::Result<usize> {
+pub async fn archive_old_reads(conn: &mut Conn, data_dir: &Path, now: i64) -> anyhow::Result<usize> {
     // Months archived before their counts (or their lowest seq) were kept get them, once.
     for month in months(data_dir) {
         if stored_count(data_dir, &month).is_none_or(|t| t.reads > 0 && t.first.is_none()) {
@@ -398,10 +427,11 @@ pub fn archive_old_reads(conn: &mut Connection, data_dir: &Path, now: i64) -> an
     }
     let cutoff = now - READS_KEPT_DAYS * 86_400_000;
     let rows: Vec<LogRow> = {
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {COLUMNS} FROM log WHERE action = 'read' AND at < ?1 ORDER BY seq LIMIT 50000"
-        ))?;
-        let rows = stmt.query_map([cutoff], from_row)?;
+        let rows =
+            q!(format!("SELECT {COLUMNS} FROM log WHERE action = 'read' AND at < ?1 ORDER BY seq LIMIT 50000"), cutoff)
+                .rows(conn)
+                .await
+                .map(|v| v.into_iter().map(|r| from_row(&r)))?;
         rows.collect::<Result<_, _>>()?
     };
     if rows.is_empty() {
@@ -438,10 +468,10 @@ pub fn archive_old_reads(conn: &mut Connection, data_dir: &Path, now: i64) -> an
         };
         store_count(data_dir, month, Tally { reads: had.reads + list.len() as u64, first });
     }
-    let tx = conn.transaction()?;
+    let mut tx = crate::sql::tx(conn).await?;
     let last = rows.last().map(|r| r.seq).unwrap_or(0);
-    tx.execute("DELETE FROM log WHERE action = 'read' AND at < ?1 AND seq <= ?2", [cutoff, last])?;
-    tx.commit()?;
+    q!("DELETE FROM log WHERE action = 'read' AND at < ?1 AND seq <= ?2", cutoff, last).exec(&mut tx).await?;
+    tx.commit().await?;
     Ok(rows.len())
 }
 
@@ -527,7 +557,8 @@ pub fn search_archive(data_dir: &Path, f: &Filter, before: Option<i64>, limit: u
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::activity::{Action, Entry, Via, write_conn};
+    use crate::activity::write_conn;
+    use crate::activity::{Action, Entry, Via};
     use crate::auth::Actor;
     use crate::db::Db;
 
@@ -548,10 +579,10 @@ mod tests {
         assert!(f.fields.is_empty() && f.words == vec!["seq:1;drop"]);
     }
 
-    #[test]
-    fn a_backslash_is_searched_as_itself() {
+    #[tokio::test]
+    async fn a_backslash_is_searched_as_itself() {
         let db = Db::open_memory();
-        db.call_blocking(|c| {
+        db.run(async |c| {
             let owner = Actor::Owner {
                 session_id: 1,
                 method: "passkey".into(),
@@ -561,29 +592,30 @@ mod tests {
                 name: "giosuel".into(),
             };
             let (path, plain) = (r"copied C:\Users\x", "copied C:Users");
-            write_conn(c, &Entry::new(&owner, Via::Page, Action::Write, path))?;
-            write_conn(c, &Entry::new(&owner, Via::Page, Action::Write, plain))?;
+            write_conn(c, &Entry::new(&owner, Via::Page, Action::Write, path)).await?;
+            write_conn(c, &Entry::new(&owner, Via::Page, Action::Write, plain)).await?;
             for (q, found) in
                 [(r"c:\users", vec![path]), (r"users\", vec![path]), ("c:users", vec![plain]), ("100%", vec![])]
             {
                 let f = Filter::parse(q);
-                let rows = page(c, &f, None, 10)?;
+                let rows = super::page(c, &f, None, 10).await?;
                 assert_eq!(rows.iter().map(|r| r.summary.as_str()).collect::<Vec<_>>(), found, "{q}");
                 // The archive's test agrees.
-                let all = page(c, &Filter::default(), None, 10)?;
+                let all = super::page(c, &Filter::default(), None, 10).await?;
                 let archived: Vec<&str> = all.iter().filter(|r| f.matches(r)).map(|r| r.summary.as_str()).collect();
                 assert_eq!(archived, found, "{q} in the archive");
             }
             Ok(())
         })
+        .await
         .unwrap();
     }
 
-    #[test]
-    fn pages_facets_and_the_archive() {
+    #[tokio::test]
+    async fn pages_facets_and_the_archive() {
         let db = Db::open_memory();
         let dir = tempfile::tempdir().unwrap();
-        db.call_blocking(|c| {
+        db.run(async |c| {
             let owner = Actor::Owner {
                 session_id: 1,
                 method: "passkey".into(),
@@ -599,48 +631,49 @@ mod tests {
                     if i % 3 == 0 { Action::Write } else { Action::Read },
                     format!("GET /p/{i}"),
                 );
-                write_conn(c, &e)?;
+                write_conn(c, &e).await?;
             }
             let f = Filter::parse("-action:read");
-            assert_eq!(page(c, &f, None, 100)?.len(), 10);
-            let facets = facet(c, &Filter::default(), "action")?;
+            assert_eq!(super::page(c, &f, None, 100).await?.len(), 10);
+            let facets = super::facet(c, &Filter::default(), "action").await?;
             assert_eq!(facets[0], ("read".into(), 20));
-            let first = page(c, &Filter::default(), None, 5)?;
-            let older = page(c, &Filter::default(), Some(first.last().unwrap().seq), 5)?;
+            let first = super::page(c, &Filter::default(), None, 5).await?;
+            let older = super::page(c, &Filter::default(), Some(first.last().unwrap().seq), 5).await?;
             assert!(older[0].seq < first[4].seq);
             let now = crate::util::now_ms();
-            let h = histogram(c, &Filter::default(), now - 3_600_000, now + 1, 12)?;
+            let h = super::histogram(c, &Filter::default(), now - 3_600_000, now + 1, 12).await?;
             assert_eq!(h.iter().sum::<i64>(), 30);
             // Entries in the very last moment of the range count too.
-            let h = histogram(c, &Filter::default(), now - 3_600_000, now + 1, 7)?;
+            let h = super::histogram(c, &Filter::default(), now - 3_600_000, now + 1, 7).await?;
             assert_eq!(h.iter().sum::<i64>(), 30);
 
             // Pretend the reads are old: they move to the archive, nothing else does, and a
             // search still finds them.
-            c.execute("UPDATE log SET at = at - 100 * 86400000 WHERE action = 'read'", [])?;
-            let moved = archive_old_reads(c, dir.path(), now)?;
+            q!("UPDATE log SET at = at - 100 * 86400000 WHERE action = 'read'").exec(c).await?;
+            let moved = super::archive_old_reads(c, dir.path(), now).await?;
             assert_eq!(moved, 20);
-            assert_eq!(page(c, &Filter::default(), None, 100)?.len(), 10, "writes stay");
-            assert_eq!(archive_old_reads(c, dir.path(), now)?, 0);
+            assert_eq!(super::page(c, &Filter::default(), None, 100).await?.len(), 10, "writes stay");
+            assert_eq!(super::archive_old_reads(c, dir.path(), now).await?, 0);
             let found = search_archive(dir.path(), &Filter::parse("/p/4"), None, 50)?;
             assert_eq!(found.len(), 1);
             assert_eq!(archive_months(dir.path()).iter().map(|(_, n)| n).sum::<u64>(), 20);
             // A second run appends another frame; both are read.
-            write_conn(c, &Entry::new(&owner, Via::Page, Action::Read, "GET /late"))?;
-            c.execute("UPDATE log SET at = at - 100 * 86400000 WHERE summary = 'GET /late'", [])?;
-            archive_old_reads(c, dir.path(), now)?;
+            write_conn(c, &Entry::new(&owner, Via::Page, Action::Read, "GET /late")).await?;
+            q!("UPDATE log SET at = at - 100 * 86400000 WHERE summary = 'GET /late'").exec(c).await?;
+            super::archive_old_reads(c, dir.path(), now).await?;
             assert_eq!(search_archive(dir.path(), &Filter::default(), None, 100)?.len(), 21);
             Ok(())
         })
+        .await
         .unwrap();
     }
 
-    #[test]
-    fn paging_back_skips_the_archive_months_after_the_page() {
+    #[tokio::test]
+    async fn paging_back_skips_the_archive_months_after_the_page() {
         let db = Db::open_memory();
         let dir = tempfile::tempdir().unwrap();
         let now = crate::util::now_ms();
-        db.call_blocking(|c| {
+        db.run(async |c| {
             let owner = Actor::Owner {
                 session_id: 1,
                 method: "passkey".into(),
@@ -652,16 +685,14 @@ mod tests {
             // Three reads in each of three months, oldest first.
             for (days, summary) in [(200, "GET /a"), (160, "GET /b"), (120, "GET /c")] {
                 for _ in 0..3 {
-                    write_conn(c, &Entry::new(&owner, Via::Page, Action::Read, summary))?;
+                    write_conn(c, &Entry::new(&owner, Via::Page, Action::Read, summary)).await?;
                 }
-                c.execute(
-                    "UPDATE log SET at = ?1 WHERE summary = ?2",
-                    rusqlite::params![now - days * 86_400_000, summary],
-                )?;
+                q!("UPDATE log SET at = ?1 WHERE summary = ?2", now - days * 86_400_000, summary).exec(c).await?;
             }
-            assert_eq!(archive_old_reads(c, dir.path(), now)?, 9);
+            assert_eq!(super::archive_old_reads(c, dir.path(), now).await?, 9);
             Ok(())
         })
+        .await
         .unwrap();
         let months = archive_months(dir.path());
         assert_eq!(months.iter().map(|(_, n)| *n).collect::<Vec<_>>(), vec![3, 3, 3]);
@@ -669,7 +700,7 @@ mod tests {
         for (m, n) in &months {
             std::fs::write(count_file(dir.path(), m), n.to_string()).unwrap();
         }
-        db.call_blocking(|c| archive_old_reads(c, dir.path(), now)).unwrap();
+        db.run(async |c| super::archive_old_reads(c, dir.path(), now).await).await.unwrap();
         let first =
             stored_count(dir.path(), &months[1].0).and_then(|t| t.first).expect("the middle month's lowest seq");
         // A page older than the middle month's first read: the two newer months can't hold any of
@@ -681,11 +712,11 @@ mod tests {
         assert_eq!(rows.iter().map(|r| r.summary.as_str()).collect::<Vec<_>>(), vec!["GET /a"; 3]);
     }
 
-    #[test]
-    fn the_footer_counts_without_reading_the_archive() {
+    #[tokio::test]
+    async fn the_footer_counts_without_reading_the_archive() {
         let db = Db::open_memory();
         let dir = tempfile::tempdir().unwrap();
-        db.call_blocking(|c| {
+        db.run(async |c| {
             let owner = Actor::Owner {
                 session_id: 1,
                 method: "passkey".into(),
@@ -695,12 +726,13 @@ mod tests {
                 name: "giosuel".into(),
             };
             for i in 0..5 {
-                write_conn(c, &Entry::new(&owner, Via::Page, Action::Read, format!("GET /p/{i}")))?;
+                write_conn(c, &Entry::new(&owner, Via::Page, Action::Read, format!("GET /p/{i}"))).await?;
             }
-            c.execute("UPDATE log SET at = at - 100 * 86400000", [])?;
-            assert_eq!(archive_old_reads(c, dir.path(), crate::util::now_ms())?, 5);
+            q!("UPDATE log SET at = at - 100 * 86400000").exec(c).await?;
+            assert_eq!(super::archive_old_reads(c, dir.path(), crate::util::now_ms()).await?, 5);
             Ok(())
         })
+        .await
         .unwrap();
         // Every view shows the counts; they come from beside the files, not from decompressing
         // every month.

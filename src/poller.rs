@@ -12,6 +12,7 @@ use crate::activity::{self, Action, Entry, Via};
 use crate::auth::Actor;
 use crate::github::PrInfo;
 use crate::push::{self, Notification};
+use crate::q;
 use crate::records::{self, Kind, Query};
 use crate::web::AppState;
 use crate::{projects, prs};
@@ -50,7 +51,7 @@ async fn warn(state: &AppState, project: &str, what: String) {
 
 /// One round over every active project with a repository.
 pub async fn poll_once(state: &AppState) -> anyhow::Result<()> {
-    let list = state.db.call(|c| projects::list(c)).await?;
+    let list = state.db.run(async |c| projects::list(c).await).await?;
     for p in list.into_iter().filter(|p| p.status == "active" && !p.repo.is_empty()) {
         if let Err(e) = poll_project(state, &p).await {
             warn(state, &p.slug, format!("GitHub poll of {} failed: {e:#}", p.repo)).await;
@@ -81,16 +82,12 @@ pub async fn poll_project(state: &AppState, p: &projects::Project) -> anyhow::Re
     let (pid, lines) = (p.id, unfollowed.clone());
     let mut news: Vec<String> = state
         .db
-        .write(move |c| {
+        .run_write(async move |c| {
             let mut new = Vec::new();
             for line in lines {
-                let told: bool = c.query_row(
-                    "SELECT EXISTS (SELECT 1 FROM events WHERE project_id = ?1 AND kind = 'pr.not_followed' AND summary = ?2)",
-                    rusqlite::params![pid, line],
-                    |r| r.get(0),
-                )?;
+                let told: bool = q!("SELECT EXISTS (SELECT 1 FROM events WHERE project_id = ?1 AND kind = 'pr.not_followed' AND summary = ?2)", pid, line).one(c).await?;
                 if !told {
-                    records::event(c, Some(pid), None, "pr.not_followed", &line, prs::GITHUB)?;
+                    records::event(c, Some(pid), None, "pr.not_followed", &line, prs::GITHUB).await?;
                     new.push(line);
                 }
             }
@@ -115,7 +112,7 @@ pub async fn poll_project(state: &AppState, p: &projects::Project) -> anyhow::Re
     let pid = p.id;
     let known_open: Vec<(i64, String)> = state
         .db
-        .call(move |c| {
+        .run(async move |c| {
             let open = records::query(
                 c,
                 &Query {
@@ -124,7 +121,8 @@ pub async fn poll_project(state: &AppState, p: &projects::Project) -> anyhow::Re
                     states: vec!["open".into()],
                     ..Default::default()
                 },
-            )?;
+            )
+            .await?;
             Ok(open.into_iter().map(|r| (r.number, r.str("repo").to_owned())).collect())
         })
         .await?;
@@ -140,7 +138,7 @@ pub async fn poll_project(state: &AppState, p: &projects::Project) -> anyhow::Re
     match state.github.tags(&p.repo).await {
         Ok(tags) => {
             let repo = p.repo.clone();
-            state.db.call(move |c| prs::set_repo_tags(c, pid, &repo, &tags)).await?
+            state.db.run(async move |c| prs::set_repo_tags(c, pid, &repo, &tags).await).await?
         }
         Err(e) => warn(state, &p.slug, format!("reading the tags of {} failed: {e:#}", p.repo)).await,
     }
@@ -152,10 +150,10 @@ pub async fn apply(state: &AppState, p: &projects::Project, repo: &str, info: Pr
     let (project, repo) = (p.clone(), repo.to_owned());
     let (r, res) = state
         .db
-        .call(move |c| {
-            let tx = c.transaction()?;
-            let out = prs::sync(&tx, &project, &repo, &info, prs::GITHUB)?;
-            tx.commit()?;
+        .run(async move |c| {
+            let mut tx = crate::sql::tx(c).await?;
+            let out = prs::upsert(&mut tx, &project, &repo, &info, prs::GITHUB).await?;
+            tx.commit().await?;
             Ok(out)
         })
         .await?;
@@ -188,14 +186,15 @@ pub fn notify_ready(state: &AppState, project_name: &str, pr: &records::Record) 
 pub async fn check_pushed_tags(state: &AppState) -> anyhow::Result<()> {
     let waiting = state
         .db
-        .call(|c| {
+        .run(async |c| {
             let list = records::query(
                 c,
                 &Query { kinds: vec![Kind::Release], states: vec!["waiting".into()], limit: 0, ..Default::default() },
-            )?;
+            )
+            .await?;
             let mut out = Vec::new();
             for r in list.into_iter().filter(|r| !r.str("tag").is_empty()) {
-                let repo = projects::get_by_id(c, r.project_id)?.repo.trim().to_owned();
+                let repo = projects::get_by_id(c, r.project_id).await?.repo.trim().to_owned();
                 if projects::looks_like_repo(&repo) {
                     out.push((repo, r));
                 }
@@ -210,18 +209,14 @@ pub async fn check_pushed_tags(state: &AppState) -> anyhow::Result<()> {
             Ok(true) => {
                 state
                     .db
-                    .write(move |c| {
+                    .run_write(async move |c| {
                         // Still waiting: a press may have finished meanwhile. And not while its
                         // Push tag button runs: that tag is the button's, and its `finish` marks
                         // the release in a moment (this would call it "pushed outside AgentFlow").
-                        let r = records::get(c, r.id)?;
-                        let pressed: bool = c.query_row(
-                            "SELECT EXISTS (SELECT 1 FROM actions WHERE record_id = ?1 AND kind = 'tag' AND state = 'running')",
-                            [r.id],
-                            |row| row.get(0),
-                        )?;
+                        let r = records::get(c, r.id).await?;
+                        let pressed: bool = q!("SELECT EXISTS (SELECT 1 FROM actions WHERE record_id = ?1 AND kind = 'tag' AND state = 'running')", r.id).one(c).await?;
                         if r.state == "waiting" && !pressed {
-                            crate::actions::mark_tagged(c, &r, prs::GITHUB)?;
+                            crate::actions::mark_tagged(c, &r, prs::GITHUB).await?;
                             records::event(
                                 c,
                                 Some(r.project_id),
@@ -229,7 +224,7 @@ pub async fn check_pushed_tags(state: &AppState) -> anyhow::Result<()> {
                                 "release.tagged",
                                 &format!("{tag} is on GitHub already (pushed outside AgentFlow): marked tagged"),
                                 prs::GITHUB,
-                            )?;
+                            ).await?;
                         }
                         Ok(())
                     })
@@ -245,22 +240,25 @@ pub async fn check_pushed_tags(state: &AppState) -> anyhow::Result<()> {
 async fn check_releases(state: &AppState) -> anyhow::Result<()> {
     let ready = state
         .db
-        .write(|c| {
+        .run_write(async |c| {
             let waiting = records::query(
                 c,
                 &Query { kinds: vec![Kind::Release], states: vec!["waiting".into()], limit: 0, ..Default::default() },
-            )?;
+            )
+            .await?;
             let mut out = Vec::new();
             for r in waiting {
-                if r.data.get("notified_ready").and_then(Value::as_bool).unwrap_or(false) || !prs::release_ready(c, &r)?
+                if r.data.get("notified_ready").and_then(Value::as_bool).unwrap_or(false)
+                    || !prs::release_ready(c, &r).await?
                 {
                     continue;
                 }
                 let mut data = serde_json::Map::new();
                 data.insert("notified_ready".into(), true.into());
                 let (r, _) =
-                    records::update(c, &r, prs::GITHUB, records::Patch { data, quiet: true, ..Default::default() })?;
-                let name = projects::get_by_id(c, r.project_id)?.name;
+                    records::update(c, &r, prs::GITHUB, records::Patch { data, quiet: true, ..Default::default() })
+                        .await?;
+                let name = projects::get_by_id(c, r.project_id).await?.name;
                 records::event(
                     c,
                     Some(r.project_id),
@@ -268,7 +266,8 @@ async fn check_releases(state: &AppState) -> anyhow::Result<()> {
                     "release.ready",
                     &format!("{} can be tagged: every PR is merged", r.str("tag")),
                     prs::GITHUB,
-                )?;
+                )
+                .await?;
                 out.push((name, r));
             }
             Ok(out)
@@ -290,7 +289,7 @@ async fn check_releases(state: &AppState) -> anyhow::Result<()> {
 
 /// Checks every watched PR and issue on other people's repositories.
 pub async fn poll_contributions(state: &AppState) -> anyhow::Result<()> {
-    let list = state.db.call(|c| crate::contributions::watched(c)).await?;
+    let list = state.db.run(async |c| crate::contributions::watched(c).await).await?;
     for r in list {
         let (repo, number) =
             (r.str("repo").to_owned(), r.data.get("number").and_then(serde_json::Value::as_i64).unwrap_or(0));
@@ -300,7 +299,10 @@ pub async fn poll_contributions(state: &AppState) -> anyhow::Result<()> {
             // drafted a reply (or the owner sent one) since the list was read.
             Ok(info) => state
                 .db
-                .write(move |c| crate::contributions::update(c, &records::get(c, r.id)?, &info))
+                .run_write(async move |c| {
+                    let current = records::get(c, r.id).await?;
+                    crate::contributions::update(c, &current, &info).await
+                })
                 .await
                 .map(|_| ()),
             Err(e) => Err(e),

@@ -47,7 +47,11 @@ async fn usage_api(
         _ => return json_error(StatusCode::FORBIDDEN, "not for this token"),
     };
     let now = crate::util::now_ms();
-    match state.db.call(move |c| crate::usage_report::report(c, project, now, &crate::tz::Tz::default())).await {
+    match state
+        .db
+        .run(async move |c| crate::usage_report::report(c, project, now, &crate::tz::Tz::default()).await)
+        .await
+    {
         Ok(v) => Json(v).into_response(),
         Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
     }
@@ -67,7 +71,11 @@ async fn plan(State(state): State<AppState>, Extension(actor): Extension<Actor>,
         return json_error(StatusCode::FORBIDDEN, "flow statusline runs with a project's token");
     };
     let now = crate::util::now_ms();
-    match state.db.call(move |c| crate::plan::store(c, &b.rate_limits, now, Some(project_id), &b.machine)).await {
+    match state
+        .db
+        .run(async move |c| crate::plan::store(c, &b.rate_limits, now, Some(project_id), &b.machine).await)
+        .await
+    {
         Ok(stored) => {
             for x in &stored.crossed {
                 let what = if x.five { "The 5-hour window" } else { "The week" };
@@ -109,7 +117,7 @@ async fn split(
     if b.calls.len() > 100_000 {
         return json_error(StatusCode::BAD_REQUEST, "at most 100000 calls at once");
     }
-    match state.db.call(move |c| crate::usage::fill_split(c, project_id, &b.calls)).await {
+    match state.db.run(async move |c| crate::usage::fill_split(c, project_id, &b.calls).await).await {
         Ok(n) => Json(json!({"filled": n})).into_response(),
         Err(e) => json_error(StatusCode::BAD_REQUEST, format!("{e:#}")),
     }
@@ -150,7 +158,7 @@ async fn state_of(
         Ok(k) => k,
         Err(e) => return json_error(StatusCode::BAD_REQUEST, format!("{e:#}")),
     };
-    match state.db.call(move |c| crate::usage::file_state(c, std::path::Path::new(&key))).await {
+    match state.db.run(async move |c| crate::usage::file_state(c, std::path::Path::new(&key)).await).await {
         Ok((offset, first_at)) => Json(json!({"offset": offset, "first_at": first_at})).into_response(),
         Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
     }
@@ -184,8 +192,8 @@ async fn upload(
     let from = b.from;
     let stored = state
         .db
-        .call(move |c| {
-            let (offset, _) = crate::usage::file_state(c, std::path::Path::new(&key))?;
+        .run(async move |c| {
+            let (offset, _) = crate::usage::file_state(c, std::path::Path::new(&key)).await?;
             // From 0 again: the file was rewritten from the start; the calls' ids keep anything
             // from counting twice.
             if offset != from && from != 0 {
@@ -194,9 +202,9 @@ async fn upload(
             if read.offset < from {
                 anyhow::bail!("a round can't end before it starts");
             }
-            read.confine(c, project_id)?;
-            let calls = crate::usage::store_as(c, &read, Some(project_id))?;
-            crate::projects::seen(c, project_id)?;
+            read.confine(c, project_id).await?;
+            let calls = crate::usage::store_as(c, &read, Some(project_id)).await?;
+            crate::projects::seen(c, project_id).await?;
             Ok(Ok((calls, read.offset)))
         })
         .await;

@@ -13,7 +13,9 @@ use super::{AppError, AppResult, AppState, ClientIp, json_error};
 use crate::activity::{self, Action, Entry, Via};
 use crate::auth::Actor;
 use crate::outgoing::{self, DraftIn, Env};
+use crate::q;
 use crate::records::{self, Kind, RecordRef};
+use crate::sql::Conn;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -92,9 +94,9 @@ async fn about(
     }
     let found = state
         .db
-        .call(move |c| {
+        .run(async move |c| {
             let Ok(rref) = RecordRef::parse(&format!("{slug}/{id}")) else { return Ok(None) };
-            Ok(records::try_find(c, &rref, None)?.filter(|r| r.kind == Kind::Contribution))
+            Ok(records::try_find(c, &rref, None).await?.filter(|r| r.kind == Kind::Contribution))
         })
         .await;
     let Ok(Some(r)) = found else { return json_error(StatusCode::NOT_FOUND, "no such contribution") };
@@ -128,9 +130,9 @@ struct DraftForm {
 async fn find(state: &AppState, slug: String, id: String) -> AppResult<records::Record> {
     state
         .db
-        .call(move |c| {
+        .run(async move |c| {
             let Ok(rref) = RecordRef::parse(&format!("{slug}/{id}")) else { return Ok(None) };
-            Ok(records::try_find(c, &rref, None)?.filter(|r| r.kind == Kind::Contribution))
+            Ok(records::try_find(c, &rref, None).await?.filter(|r| r.kind == Kind::Contribution))
         })
         .await?
         .ok_or(AppError::NotFound)
@@ -207,12 +209,12 @@ async fn changes(
         .db
         // One write: the state check, the owner's edits and the new state. As separate
         // statements, this racing a Send wrote "draft" over "approved".
-        .write(move |c| {
-            let r = records::get(c, rid)?;
+        .run_write(async move |c| {
+            let r = records::get(c, rid).await?;
             if outgoing::fingerprint(&r) != fp {
                 anyhow::bail!("changed");
             }
-            outgoing::ask_changes(c, &r, &f.title, &f.body, &f.note, &who)
+            outgoing::ask_changes(c, &r, &f.title, &f.body, &f.note, &who).await
         })
         .await;
     match done {
@@ -240,7 +242,13 @@ async fn drop_it(
     let r = find(&state, slug, id).await?;
     let (rid, who) = (r.id, actor.name());
     // One write, as in `changes`.
-    let done = state.db.write(move |c| outgoing::drop_draft(c, &records::get(c, rid)?, &f.note, &who)).await;
+    let done = state
+        .db
+        .run_write(async move |c| {
+            let current = records::get(c, rid).await?;
+            outgoing::drop_draft(c, &current, &f.note, &who).await
+        })
+        .await;
     match done {
         Ok(_) => {
             activity::write(&state.db, log(&actor, &ip, &r, format!("dropped the draft {}", r.short_id()))).await;
@@ -289,7 +297,7 @@ pub struct DraftView {
 /// Most diff lines shown on the page.
 const DIFF_LINES: usize = 3000;
 
-pub fn draft_view(c: &rusqlite::Connection, r: &records::Record, now: i64) -> anyhow::Result<Option<DraftView>> {
+pub async fn draft_view(c: &mut Conn, r: &records::Record, now: i64) -> anyhow::Result<Option<DraftView>> {
     let Some(p) = outgoing::pending(r) else { return Ok(None) };
     let s = |k: &str| p.data.get(k).and_then(serde_json::Value::as_str).unwrap_or("").to_owned();
     let code: Option<outgoing::Code> = p.data.get("code").and_then(|c| serde_json::from_value(c.clone()).ok());
@@ -307,7 +315,7 @@ pub fn draft_view(c: &rusqlite::Connection, r: &records::Record, now: i64) -> an
         crate::util::ago(drafted_at, now),
         if p.version > 1 { format!(" · version {}", p.version) } else { String::new() }
     );
-    let checks = outgoing::checks(c, r, &p)?;
+    let checks = outgoing::checks(c, r, &p).await?;
     let (mut diff, mut diff_more) = (Vec::new(), 0);
     if let Some(text) = outgoing::diff_text(&p) {
         for (i, line) in text.lines().enumerate() {
@@ -337,7 +345,7 @@ pub fn draft_view(c: &rusqlite::Connection, r: &records::Record, now: i64) -> an
     };
     let task = match s("task").as_str() {
         "" => None,
-        t => records::try_find(c, &RecordRef::parse(t)?, Some(&r.project))?.map(|t| (t.ref_id.clone(), t.url())),
+        t => records::try_find(c, &RecordRef::parse(t)?, Some(&r.project)).await?.map(|t| (t.ref_id.clone(), t.url())),
     };
     let (send_label, on_send) = match p.kind {
         outgoing::DraftType::Pr => (
@@ -402,7 +410,7 @@ pub fn draft_view(c: &rusqlite::Connection, r: &records::Record, now: i64) -> an
 }
 
 /// The message after one of the three buttons, from `?draft=`.
-pub fn notice(c: &rusqlite::Connection, r: &records::Record, code: &str) -> anyhow::Result<Option<(bool, String)>> {
+pub async fn notice(c: &mut Conn, r: &records::Record, code: &str) -> anyhow::Result<Option<(bool, String)>> {
     Ok(Some(match code {
         "sent" => {
             let reply = r.data.get("reply").filter(|v| v.get("state").and_then(serde_json::Value::as_str) == Some("sent"));
@@ -415,12 +423,7 @@ pub fn notice(c: &rusqlite::Connection, r: &records::Record, code: &str) -> anyh
         "changed" => (false, "The draft changed since you opened it, so nothing was sent. This is the new version.".into()),
         "nonote" => (false, "Write what should change first. Nothing was sent.".into()),
         "failed" => {
-            let last: Option<String> = c
-                .query_row(
-                    "SELECT summary FROM events WHERE record_id = ?1 AND kind = 'contribution.failed' ORDER BY seq DESC LIMIT 1",
-                    [r.id],
-                    |row| row.get(0),
-                )
+            let last: Option<String> = q!("SELECT summary FROM events WHERE record_id = ?1 AND kind = 'contribution.failed' ORDER BY seq DESC LIMIT 1", r.id).one(c).await
                 .ok();
             (false, last.unwrap_or_else(|| "That didn't work; nothing was sent. See the log.".into()))
         }

@@ -5,14 +5,15 @@ use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::post;
 use axum::{Extension, Form, Router};
-use rusqlite::Connection;
 use serde::Deserialize;
 
 use super::{AppError, AppResult, AppState, ClientIp};
 use crate::actions::{self, ActionRow};
 use crate::activity::{self, Action, Entry, Via};
 use crate::auth::Actor;
+use crate::q;
 use crate::records::{self, Kind, Record};
+use crate::sql::Conn;
 use crate::util::ago;
 use crate::{poller, projects, prs};
 
@@ -36,11 +37,11 @@ pub struct ButtonView {
     pub result: String,
 }
 
-pub fn view(c: &Connection, a: &ActionRow, now: i64) -> anyhow::Result<ButtonView> {
-    let why = actions::enabled(c, a)?.err().unwrap_or_default();
+pub async fn view(c: &mut Conn, a: &ActionRow, now: i64) -> anyhow::Result<ButtonView> {
+    let why = actions::enabled(c, a).await?.err().unwrap_or_default();
     Ok(ButtonView {
         id: a.id,
-        confirm: actions::confirm(c, a)?,
+        confirm: actions::confirm(c, a).await?,
         label: a.label.clone(),
         hash: a.hash(),
         command: a.command.clone(),
@@ -63,8 +64,12 @@ pub fn view(c: &Connection, a: &ActionRow, now: i64) -> anyhow::Result<ButtonVie
     })
 }
 
-pub fn views(c: &Connection, record_id: i64, now: i64) -> anyhow::Result<Vec<ButtonView>> {
-    actions::for_record(c, record_id)?.iter().map(|a| view(c, a, now)).collect()
+pub async fn views(c: &mut Conn, record_id: i64, now: i64) -> anyhow::Result<Vec<ButtonView>> {
+    let mut out = Vec::new();
+    for a in actions::for_record(c, record_id).await? {
+        out.push(view(c, &a, now).await?);
+    }
+    Ok(out)
 }
 
 /// A PR in the Pull requests tab: one read-only line in merge order (the owner, 2026-11-26, Q-37,
@@ -87,8 +92,8 @@ pub struct PrLine {
 }
 
 /// The project's open PRs in merge order, drafts last.
-pub fn pr_lines(c: &Connection, project_id: i64) -> anyhow::Result<Vec<PrLine>> {
-    let order = prs::merge_order(c, project_id)?;
+pub async fn pr_lines(c: &mut Conn, project_id: i64) -> anyhow::Result<Vec<PrLine>> {
+    let order = prs::merge_order(c, project_id).await?;
     let of = |n: i64| order.iter().find(|o| o.record.number == n);
     let url_of = |n: i64| of(n).map(|o| o.record.str("url").to_owned());
     let is_draft = |r: &Record| r.data.get("draft").and_then(serde_json::Value::as_bool).unwrap_or(false);
@@ -112,14 +117,17 @@ pub fn pr_lines(c: &Connection, project_id: i64) -> anyhow::Result<Vec<PrLine>> 
     };
     // "The agent was told" only when it was: a PR that conflicted before AgentFlow announced
     // conflicts, or a draft's problems, weren't news (03-5).
-    let told = |r: &Record, kind: &str| -> anyhow::Result<&'static str> {
-        let was: bool = c.query_row(
+    async fn told(c: &mut Conn, r: &Record, kind: &str) -> anyhow::Result<&'static str> {
+        let was: bool = q!(
             "SELECT EXISTS (SELECT 1 FROM events WHERE project_id = ?1 AND record_id = ?2 AND kind = ?3)",
-            rusqlite::params![r.project_id, r.id, kind],
-            |row| row.get(0),
-        )?;
+            r.project_id,
+            r.id,
+            kind
+        )
+        .one(c)
+        .await?;
         Ok(if was { "the agent was told" } else { "" })
-    };
+    }
     let mut lines = Vec::new();
     let mut position = 0;
     for o in &order {
@@ -140,10 +148,10 @@ pub fn pr_lines(c: &Connection, project_id: i64) -> anyhow::Result<Vec<PrLine>> 
                     None => ("ready".to_owned(), tone("ready"), ""),
                 },
                 Err(_) if r.str("ci") == "failing" => {
-                    ("CI failing".to_owned(), tone("failing"), told(r, "pr.ci_failed")?)
+                    ("CI failing".to_owned(), tone("failing"), told(c, r, "pr.ci_failed").await?)
                 }
                 Err(_) if r.str("mergeable") == "conflicting" => {
-                    ("conflicts".to_owned(), tone("failing"), told(r, "pr.conflicting")?)
+                    ("conflicts".to_owned(), tone("failing"), told(c, r, "pr.conflicting").await?)
                 }
                 Err(_) if r.str("ci") == "pending" => ("CI running".to_owned(), tone("running"), ""),
                 Err(why) => (why, tone("waiting"), ""),
@@ -182,13 +190,13 @@ pub struct TagLine {
 pub const TAGS_SHOWN: i64 = 8;
 
 /// The repository's newest tags for the Releases card, and how many it has in all.
-pub fn tag_lines(
-    c: &Connection,
+pub async fn tag_lines(
+    c: &mut Conn,
     project_id: i64,
     repo: &str,
     tz: &crate::tz::Tz,
 ) -> anyhow::Result<(Vec<TagLine>, i64)> {
-    let (tags, total) = prs::repo_tags(c, project_id, TAGS_SHOWN)?;
+    let (tags, total) = prs::repo_tags(c, project_id, TAGS_SHOWN).await?;
     let repo = repo.trim();
     Ok((
         tags.into_iter()
@@ -214,7 +222,7 @@ pub struct ReleaseRow {
     pub buttons: Vec<ButtonView>,
 }
 
-pub fn release_rows(c: &Connection, project_id: i64, now: i64) -> anyhow::Result<Vec<ReleaseRow>> {
+pub async fn release_rows(c: &mut Conn, project_id: i64, now: i64) -> anyhow::Result<Vec<ReleaseRow>> {
     let mut out = Vec::new();
     let list = records::query(
         c,
@@ -224,7 +232,8 @@ pub fn release_rows(c: &Connection, project_id: i64, now: i64) -> anyhow::Result
             states: vec!["waiting".into(), "planned".into()],
             ..Default::default()
         },
-    )?;
+    )
+    .await?;
     for r in list {
         let waits: Vec<String> = r
             .data
@@ -232,12 +241,14 @@ pub fn release_rows(c: &Connection, project_id: i64, now: i64) -> anyhow::Result
             .and_then(|v| v.as_array())
             .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
             .unwrap_or_default();
-        let open_prs: Vec<(String, String)> = waits
-            .iter()
-            .filter_map(|w| records::find_str(c, w, None).ok())
-            .filter(|x| x.state != "merged")
-            .map(|x| (format!("#{}", x.number), x.url()))
-            .collect();
+        let mut open_prs: Vec<(String, String)> = Vec::new();
+        for w in &waits {
+            if let Ok(x) = records::find_str(c, w, None).await
+                && x.state != "merged"
+            {
+                open_prs.push((format!("#{}", x.number), x.url()));
+            }
+        }
         out.push(ReleaseRow {
             tag: r.str("tag").to_owned(),
             title: r.title.clone(),
@@ -248,7 +259,7 @@ pub fn release_rows(c: &Connection, project_id: i64, now: i64) -> anyhow::Result
                 (n, k) => format!("Waiting for {k} of its {n} PRs:"),
             },
             open_prs,
-            buttons: views(c, r.id, now)?,
+            buttons: views(c, r.id, now).await?,
         });
     }
     Ok(out)
@@ -283,7 +294,7 @@ async fn press(state: &AppState, actor: &Actor, ip: &ClientIp, id: i64, hash: &s
     let hash = hash.to_owned();
     let claimed = state
         .db
-        .call(move |c| actions::claim(c, id, &hash))
+        .run(async move |c| actions::claim(c, id, &hash).await)
         .await
         .map_err(|e| AppError::BadRequest(format!("{e:#}")))?;
     // The run lives in its own task: if the phone drops the connection, the merge still finishes
@@ -301,9 +312,9 @@ async fn press(state: &AppState, actor: &Actor, ip: &ClientIp, id: i64, hash: &s
         );
         let record = state2
             .db
-            .call(move |c| {
-                actions::finish(c, &a, &result, &who)?;
-                records::get(c, a.record_id)
+            .run(async move |c| {
+                actions::finish(c, &a, &result, &who).await?;
+                records::get(c, a.record_id).await
             })
             .await?;
         let e = Entry::new(&actor2, Via::Button, Action::Run, summary)
@@ -324,7 +335,7 @@ async fn press(state: &AppState, actor: &Actor, ip: &ClientIp, id: i64, hash: &s
 
 async fn refresh_pr(state: &AppState, record: &Record) {
     let slug = record.project.clone();
-    let Ok(project) = state.db.call(move |c| projects::require(c, &slug)).await else { return };
+    let Ok(project) = state.db.run(async move |c| projects::require(c, &slug).await).await else { return };
     let repo = if record.str("repo").is_empty() { project.repo.clone() } else { record.str("repo").to_owned() };
     match state.github.pr(&repo, record.number).await {
         Ok(info) => {

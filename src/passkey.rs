@@ -14,7 +14,6 @@ use aes_gcm::aead::{Aead, KeyInit};
 use anyhow::{Context, bail};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use rusqlite::{Connection, params};
 use serde::Serialize;
 use webauthn_rs::prelude::{
     CreationChallengeResponse, Passkey, PasskeyAuthentication, PasskeyRegistration, PublicKeyCredential,
@@ -23,6 +22,8 @@ use webauthn_rs::prelude::{
 use webauthn_rs::{Webauthn, WebauthnBuilder};
 
 use crate::config::Config;
+use crate::q;
+use crate::sql::Conn;
 use crate::util::{new_secret, now_ms};
 
 /// Ceremonies must finish within this time.
@@ -153,17 +154,17 @@ impl Passkeys {
     /// Starts enrolling a passkey for a person, or for someone new (`person` None: a fresh user
     /// handle, the row comes when it's finished). `client` keeps one caller from finishing
     /// another's: the person ("person-3"), or the link.
-    pub fn start_registration(
+    pub async fn start_registration(
         &self,
-        conn: &Connection,
+        conn: &mut Conn,
         person: Option<i64>,
         label: &str,
         client: &str,
     ) -> anyhow::Result<(String, CreationChallengeResponse)> {
         let (user, existing) = match person {
             Some(p) => (
-                crate::people::webauthn_id(conn, p)?,
-                load(conn, Some(p))?.into_iter().map(|(_, k)| k.cred_id().clone()).collect::<Vec<_>>(),
+                crate::people::webauthn_id(conn, p).await?,
+                load(conn, Some(p)).await?.into_iter().map(|(_, k)| k.cred_id().clone()).collect::<Vec<_>>(),
             ),
             None => (Uuid::new_v4(), Vec::new()),
         };
@@ -188,12 +189,12 @@ impl Passkeys {
     }
 
     /// Starts a sign-in. None when no passkey is enrolled yet.
-    pub fn start_login(&self, conn: &Connection) -> anyhow::Result<Option<(String, RequestChallengeResponse)>> {
+    pub async fn start_login(&self, conn: &mut Conn) -> anyhow::Result<Option<(String, RequestChallengeResponse)>> {
         // Only passkeys of people who are here (the security review): not removed, not orphaned.
         let mut keys: Vec<Passkey> = Vec::new();
-        for (row, key) in load(conn, None)? {
+        for (row, key) in load(conn, None).await? {
             if let Some(p) = row.person
-                && crate::people::get(conn, p)?.is_some()
+                && crate::people::get(conn, p).await?.is_some()
             {
                 keys.push(key);
             }
@@ -207,9 +208,9 @@ impl Passkeys {
 
     /// Checks a sign-in and updates the passkey's counter. Returns the passkey's name and its
     /// person.
-    pub fn finish_login(
+    pub async fn finish_login(
         &self,
-        conn: &Connection,
+        conn: &mut Conn,
         id: &str,
         credential: &PublicKeyCredential,
     ) -> anyhow::Result<(String, i64)> {
@@ -218,35 +219,46 @@ impl Passkeys {
         if !self.spend(id, expires) {
             bail!("this sign-in expired; try again");
         }
-        let (row, mut passkey) = load(conn, None)?
+        let (row, mut passkey) = load(conn, None)
+            .await?
             .into_iter()
             .find(|(_, p)| p.cred_id() == result.cred_id())
             .context("that passkey was removed")?;
         let person = row.person.context("that passkey belongs to no one")?;
-        if crate::people::get(conn, person)?.is_none() {
+        if crate::people::get(conn, person).await?.is_none() {
             bail!("that passkey's person was removed");
         }
         passkey.update_credential(&result);
-        conn.execute(
+        q!(
             "UPDATE passkeys SET passkey = ?1, last_used_at = ?2 WHERE id = ?3",
-            params![serde_json::to_string(&passkey)?, now_ms(), row.id],
-        )?;
+            serde_json::to_string(&passkey)?,
+            now_ms(),
+            row.id
+        )
+        .exec(conn)
+        .await?;
         Ok((row.name, person))
     }
 }
 
 /// Keeps a checked passkey for a person. Returns its row id.
-pub fn store(conn: &Connection, person: i64, name: &str, passkey: &Passkey) -> anyhow::Result<i64> {
+pub async fn store(conn: &mut Conn, person: i64, name: &str, passkey: &Passkey) -> anyhow::Result<i64> {
     let name = match name.trim() {
         "" => "Passkey".to_owned(),
         n => n.chars().take(60).collect(),
     };
     let cred_id: &[u8] = passkey.cred_id().as_ref();
-    conn.execute(
+    let new_id = q!(
         "INSERT INTO passkeys (cred_id, name, passkey, created_at, person_id) VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![cred_id, name, serde_json::to_string(passkey)?, now_ms(), person],
-    )?;
-    Ok(conn.last_insert_rowid())
+        cred_id,
+        name,
+        serde_json::to_string(passkey)?,
+        now_ms(),
+        person
+    )
+    .insert(conn)
+    .await?;
+    Ok(new_id)
 }
 
 fn build_webauthn(config: &Config) -> anyhow::Result<Option<Webauthn>> {
@@ -261,22 +273,28 @@ fn build_webauthn(config: &Config) -> anyhow::Result<Option<Webauthn>> {
 }
 
 /// Everyone's passkeys, or one person's.
-fn load(conn: &Connection, person: Option<i64>) -> anyhow::Result<Vec<(PasskeyRow, Passkey)>> {
-    let mut stmt = conn.prepare(
+async fn load(conn: &mut Conn, person: Option<i64>) -> anyhow::Result<Vec<(PasskeyRow, Passkey)>> {
+    let rows = q!(
         "SELECT id, name, created_at, last_used_at, passkey, person_id FROM passkeys
          WHERE ?1 IS NULL OR person_id = ?1 ORDER BY id",
-    )?;
-    let rows = stmt.query_map([person], |r| {
-        Ok((
-            PasskeyRow {
-                id: r.get(0)?,
-                name: r.get(1)?,
-                created_at: r.get(2)?,
-                last_used_at: r.get(3)?,
-                person: r.get(5)?,
-            },
-            r.get::<_, String>(4)?,
-        ))
+        person
+    )
+    .rows(conn)
+    .await
+    .map(|v| {
+        v.into_iter().map(|r| -> anyhow::Result<_> {
+            let r = &r;
+            Ok((
+                PasskeyRow {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    created_at: r.get(2)?,
+                    last_used_at: r.get(3)?,
+                    person: r.get(5)?,
+                },
+                r.get::<String>(4)?,
+            ))
+        })
     })?;
     let mut out = Vec::new();
     for row in rows {
@@ -287,18 +305,18 @@ fn load(conn: &Connection, person: Option<i64>) -> anyhow::Result<Vec<(PasskeyRo
 }
 
 /// A person's passkeys.
-pub fn list(conn: &Connection, person: i64) -> anyhow::Result<Vec<PasskeyRow>> {
-    Ok(load(conn, Some(person))?.into_iter().map(|(r, _)| r).collect())
+pub async fn list(conn: &mut Conn, person: i64) -> anyhow::Result<Vec<PasskeyRow>> {
+    Ok(load(conn, Some(person)).await?.into_iter().map(|(r, _)| r).collect())
 }
 
 /// Everyone's, for the sign-in page (any passkey at all?).
-pub fn count(conn: &Connection) -> anyhow::Result<i64> {
-    Ok(conn.query_row("SELECT count(*) FROM passkeys", [], |r| r.get(0))?)
+pub async fn count(conn: &mut Conn) -> anyhow::Result<i64> {
+    q!("SELECT count(*) FROM passkeys").one(conn).await
 }
 
 /// Removes one of the person's own passkeys; another's is left alone.
-pub fn remove(conn: &Connection, id: i64, person: i64) -> anyhow::Result<bool> {
-    Ok(conn.execute("DELETE FROM passkeys WHERE id = ?1 AND person_id = ?2", [id, person])? > 0)
+pub async fn remove(conn: &mut Conn, id: i64, person: i64) -> anyhow::Result<bool> {
+    Ok(q!("DELETE FROM passkeys WHERE id = ?1 AND person_id = ?2", id, person).exec(conn).await? > 0)
 }
 
 #[cfg(test)]
@@ -317,30 +335,31 @@ mod tests {
         assert!(!Passkeys::new(&config("http://flow.giosuel.io")).available());
     }
 
-    #[test]
-    fn registration_starts_and_ceremonies_expire() {
+    #[tokio::test]
+    async fn registration_starts_and_ceremonies_expire() {
         let db = crate::db::Db::open_memory();
         let p = Passkeys::new(&config("https://flow.giosuel.io"));
-        db.call_blocking(|c| {
-            assert!(p.start_login(c)?.is_none(), "no passkeys yet");
-            let me = crate::people::create(c, true, None, Uuid::new_v4())?;
-            let (id, challenge) = p.start_registration(c, Some(me), "giosuel", "person-1")?;
+        db.run(async |c| {
+            assert!(p.start_login(c).await?.is_none(), "no passkeys yet");
+            let me = crate::people::create(c, true, None, Uuid::new_v4()).await?;
+            let (id, challenge) = p.start_registration(c, Some(me), "giosuel", "person-1").await?;
             let json = serde_json::to_value(&challenge)?;
             assert_eq!(json["publicKey"]["rp"]["id"], "flow.giosuel.io");
             // The person's own user handle, every time.
-            let handle = crate::people::webauthn_id(c, me)?;
-            assert_eq!(crate::people::webauthn_id(c, me)?, handle);
+            let handle = crate::people::webauthn_id(c, me).await?;
+            assert_eq!(crate::people::webauthn_id(c, me).await?, handle);
             assert_eq!(p.enrolments.lock().unwrap()[&id].user, handle);
             // Starting again replaces that client's earlier enrolment; another client's stays
             // (the second review: one caller could push out everyone's).
-            let (other, _) = p.start_registration(c, Some(me), "giosuel", "link-abc")?;
-            let (again, _) = p.start_registration(c, Some(me), "giosuel", "person-1")?;
+            let (other, _) = p.start_registration(c, Some(me), "giosuel", "link-abc").await?;
+            let (again, _) = p.start_registration(c, Some(me), "giosuel", "person-1").await?;
             let left: Vec<String> = p.enrolments.lock().unwrap().keys().cloned().collect();
             assert!(left.contains(&other) && left.contains(&again) && !left.contains(&id), "{left:?}");
             p.enrolments.lock().unwrap().get_mut(&again).unwrap().expires = 0;
             assert!(Passkeys::take(&p.enrolments, &again).is_none());
             Ok(())
         })
+        .await
         .unwrap();
     }
 
@@ -384,5 +403,17 @@ mod tests {
         // build one through serde (the crate allows it with danger-allow-state-serialisation).
         serde_json::from_value(serde_json::json!({"ast": {"credentials": [], "policy": "required", "challenge": "AAAAAAAAAAAAAAAAAAAAAA", "appid": null, "allow_backup_eligible_upgrade": true}}))
             .expect("auth state shape")
+    }
+
+    /// The passkey queries run on the sqlx layer: nobody has one yet, and removing an unknown one
+    /// removes nothing.
+    #[tokio::test]
+    async fn an_empty_store_counts_none() -> anyhow::Result<()> {
+        let db = crate::db::Db::open_memory();
+        let c = &mut *db.conn().await?;
+        assert_eq!(count(c).await?, 0);
+        assert!(list(c, 1).await?.is_empty());
+        assert!(!remove(c, 1, 1).await?);
+        Ok(())
     }
 }

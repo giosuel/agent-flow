@@ -4,10 +4,11 @@
 //! The owner, 2026-11-11: merges "don't really matter that much. we could keep a separate count
 //! for that". So merges and releases are listed but not counted in the badge.
 
-use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 
+use crate::q;
 use crate::records::{self, Event, Kind, Query, Record};
+use crate::sql::Conn;
 use crate::util::now_ms;
 
 pub struct Waiting {
@@ -25,15 +26,16 @@ pub struct Waiting {
     pub drafts: Vec<Record>,
 }
 
-pub fn load(conn: &Connection) -> anyhow::Result<Waiting> {
+pub async fn load(conn: &mut Conn) -> anyhow::Result<Waiting> {
     let questions = records::query(
         conn,
         &Query { kinds: vec![Kind::Question], states: vec!["open".into()], limit: 0, ..Default::default() },
-    )?;
+    )
+    .await?;
     // Urgent first, then questions that block something, then the oldest.
     let (going_ahead, questions): (Vec<Record>, Vec<Record>) = questions.into_iter().partition(is_going_ahead);
     let (in_chat, mut questions): (Vec<Record>, Vec<Record>) = questions.into_iter().partition(is_in_chat);
-    let blocking = blocking_ids(conn)?;
+    let blocking = blocking_ids(conn).await?;
     questions.sort_by_key(|q| {
         let urgent = q.data.get("urgent").and_then(Value::as_bool).unwrap_or(false);
         (!urgent, !blocking.contains(&q.id), q.created_at)
@@ -42,14 +44,15 @@ pub fn load(conn: &Connection) -> anyhow::Result<Waiting> {
     // project's merge order; then releases whose PRs are all merged.
     let mut merges: Vec<Record> = Vec::new();
     let mut with_prs: Vec<i64> =
-        records::query(conn, &Query { kinds: vec![Kind::Pr], states: vec!["open".into()], ..Default::default() })?
+        records::query(conn, &Query { kinds: vec![Kind::Pr], states: vec!["open".into()], ..Default::default() })
+            .await?
             .iter()
             .map(|r| r.project_id)
             .collect();
     with_prs.sort_unstable();
     with_prs.dedup();
     for project_id in with_prs {
-        for o in crate::prs::merge_order(conn, project_id)? {
+        for o in crate::prs::merge_order(conn, project_id).await? {
             if o.after.is_none() && crate::prs::ready_in_order(&o).is_ok() {
                 merges.push(o.record);
             }
@@ -58,22 +61,28 @@ pub fn load(conn: &Connection) -> anyhow::Result<Waiting> {
     for r in records::query(
         conn,
         &Query { kinds: vec![Kind::Release], states: vec!["waiting".into()], ..Default::default() },
-    )? {
-        if crate::prs::release_ready(conn, &r)? {
+    )
+    .await?
+    {
+        if crate::prs::release_ready(conn, &r).await? {
             merges.push(r);
         }
     }
     let builds = records::query(
         conn,
         &Query { kinds: vec![Kind::Build], states: vec!["published".into()], limit: 0, ..Default::default() },
-    )?
+    )
+    .await?
     .into_iter()
     .filter(|r| r.data.get("ready_for_feedback").and_then(Value::as_bool).unwrap_or(false))
     .collect();
     // An archived project waits for nothing.
     let archived: Vec<i64> = {
-        let mut stmt = conn.prepare("SELECT id FROM projects WHERE status = 'archived'")?;
-        stmt.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?
+        q!("SELECT id FROM projects WHERE status = 'archived'")
+            .col(conn)
+            .await
+            .map(|v| v.into_iter().map(anyhow::Ok))?
+            .collect::<Result<_, _>>()?
     };
     let mut builds: Vec<Record> = builds;
     let mut drafts: Vec<Record> = records::query(
@@ -84,7 +93,8 @@ pub fn load(conn: &Connection) -> anyhow::Result<Waiting> {
             limit: 0,
             ..Default::default()
         },
-    )?
+    )
+    .await?
     .into_iter()
     .filter(crate::outgoing::waits_for_owner)
     .collect();
@@ -100,29 +110,21 @@ pub fn load(conn: &Connection) -> anyhow::Result<Waiting> {
 const LIVE: &str = "AND project_id NOT IN (SELECT id FROM projects WHERE status = 'archived')";
 
 /// Just the badge number, for every page's navigation.
-pub fn count(conn: &Connection) -> anyhow::Result<usize> {
-    let questions: i64 = conn.query_row(
-        &format!(
-            "SELECT count(*) FROM records WHERE kind = 'question' AND state = 'open'
+pub async fn count(conn: &mut Conn) -> anyhow::Result<usize> {
+    let questions: i64 = q!(format!(
+        "SELECT count(*) FROM records WHERE kind = 'question' AND state = 'open'
                AND NOT coalesce(json_extract(data, '$.going_ahead'), 0)
                AND NOT coalesce(json_extract(data, '$.in_chat'), 0) {LIVE}"
-        ),
-        [],
-        |r| r.get(0),
-    )?;
-    let builds: i64 = conn.query_row(
-        &format!("SELECT count(*) FROM records WHERE kind = 'build' AND state = 'published' AND json_extract(data, '$.ready_for_feedback') {LIVE}"),
-        [],
-        |r| r.get(0),
-    )?;
-    let drafts: i64 = conn.query_row(
-        &format!(
-            "SELECT count(*) FROM records WHERE kind = 'contribution'
+    ))
+    .one(conn)
+    .await?;
+    let builds: i64 = q!(format!("SELECT count(*) FROM records WHERE kind = 'build' AND state = 'published' AND json_extract(data, '$.ready_for_feedback') {LIVE}")).one(conn).await?;
+    let drafts: i64 = q!(format!(
+        "SELECT count(*) FROM records WHERE kind = 'contribution'
                AND (state = 'shown' OR (state = 'sent' AND json_extract(data, '$.reply.state') = 'shown')) {LIVE}"
-        ),
-        [],
-        |r| r.get(0),
-    )?;
+    ))
+    .one(conn)
+    .await?;
     Ok((questions + builds + drafts) as usize)
 }
 
@@ -136,22 +138,31 @@ pub fn is_in_chat(q: &Record) -> bool {
     q.data.get("in_chat").and_then(Value::as_bool).unwrap_or(false)
 }
 
-fn blocking_ids(conn: &Connection) -> anyhow::Result<Vec<i64>> {
-    let mut stmt = conn.prepare("SELECT DISTINCT from_id FROM links WHERE relation = 'blocks'")?;
-    let rows = stmt.query_map([], |r| r.get(0))?;
-    Ok(rows.collect::<Result<_, _>>()?)
+async fn blocking_ids(conn: &mut Conn) -> anyhow::Result<Vec<i64>> {
+    let rows = q!("SELECT DISTINCT from_id FROM links WHERE relation = 'blocks'")
+        .col(conn)
+        .await
+        .map(|v| v.into_iter().map(anyhow::Ok))?;
+    rows.collect::<Result<_, _>>()
 }
 
 /// What a question blocks, by name and page, for "Blocks: Sidebar layout".
-pub fn blocks(conn: &Connection, q: &Record) -> anyhow::Result<Vec<(String, String)>> {
-    Ok(blocked(conn, q)?.into_iter().map(|r| (r.title.clone(), r.url())).collect())
+pub async fn blocks(conn: &mut Conn, q: &Record) -> anyhow::Result<Vec<(String, String)>> {
+    Ok(blocked(conn, q).await?.into_iter().map(|r| (r.title.clone(), r.url())).collect())
 }
 
 /// The records the question holds, in the order they were linked.
-pub fn blocked(conn: &Connection, q: &Record) -> anyhow::Result<Vec<Record>> {
-    let mut stmt = conn.prepare("SELECT to_id FROM links WHERE from_id = ?1 AND relation = 'blocks' ORDER BY id")?;
-    let ids: Vec<i64> = stmt.query_map([q.id], |r| r.get(0))?.collect::<Result<_, _>>()?;
-    ids.into_iter().map(|id| records::get(conn, id)).collect()
+pub async fn blocked(conn: &mut Conn, q: &Record) -> anyhow::Result<Vec<Record>> {
+    let ids: Vec<i64> = q!("SELECT to_id FROM links WHERE from_id = ?1 AND relation = 'blocks' ORDER BY id", q.id)
+        .col(conn)
+        .await
+        .map(|v| v.into_iter().map(anyhow::Ok))?
+        .collect::<Result<_, _>>()?;
+    let mut out = Vec::with_capacity(ids.len());
+    for id in ids {
+        out.push(records::get(conn, id).await?);
+    }
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -160,9 +171,9 @@ pub fn blocked(conn: &Connection, q: &Record) -> anyhow::Result<Vec<Record>> {
 /// Events in the project that someone else caused (the owner answering, another agent, the
 /// consultant, AgentFlow itself), after the agent's cursor.
 /// Returns at most `UNREAD_PAGE`; the caller moves the cursor to the last one it handed out.
-pub fn unread(conn: &Connection, project_id: i64, slug: &str) -> anyhow::Result<Vec<Event>> {
-    let after = cursor(conn, project_id)?;
-    records::events_by_others(conn, project_id, slug, after, UNREAD_PAGE)
+pub async fn unread(conn: &mut Conn, project_id: i64, slug: &str) -> anyhow::Result<Vec<Event>> {
+    let after = cursor(conn, project_id).await?;
+    records::events_by_others(conn, project_id, slug, after, UNREAD_PAGE).await
 }
 
 pub const UNREAD_PAGE: i64 = 200;
@@ -170,17 +181,17 @@ pub const UNREAD_PAGE: i64 = 200;
 /// Reads the news: unread events by others, oldest first, and moves the bookmark past them, so
 /// each comes once, whichever way it reaches the agent (since_last_check, a write call's reply,
 /// `flow news`).
-pub fn read_news(conn: &Connection, project_id: i64, slug: &str) -> anyhow::Result<Vec<Event>> {
-    let events = unread(conn, project_id, slug)?;
+pub async fn read_news(conn: &mut Conn, project_id: i64, slug: &str) -> anyhow::Result<Vec<Event>> {
+    let events = unread(conn, project_id, slug).await?;
     if let Some(last) = events.last() {
-        set_cursor(conn, project_id, last.seq)?;
+        set_cursor(conn, project_id, last.seq).await?;
     }
     Ok(events)
 }
 
 /// News again: events by others within the last `window_ms`, read or not; the bookmark stays.
-pub fn news_again(conn: &Connection, project_id: i64, slug: &str, window_ms: i64) -> anyhow::Result<Vec<Event>> {
-    records::events_by_others_since(conn, project_id, slug, now_ms() - window_ms, UNREAD_PAGE)
+pub async fn news_again(conn: &mut Conn, project_id: i64, slug: &str, window_ms: i64) -> anyhow::Result<Vec<Event>> {
+    records::events_by_others_since(conn, project_id, slug, now_ms() - window_ms, UNREAD_PAGE).await
 }
 
 /// How an event reads in news.
@@ -189,41 +200,42 @@ pub fn news_json(e: &Event) -> serde_json::Value {
 }
 
 /// How many unread events there are, without a cap.
-pub fn unread_count(conn: &Connection, project_id: i64, slug: &str) -> anyhow::Result<i64> {
-    let after = cursor(conn, project_id)?;
-    Ok(conn.query_row(
-        "SELECT count(*) FROM events WHERE project_id = ?1 AND seq > ?2 AND actor != ?3",
-        params![project_id, after, slug],
-        |r| r.get(0),
-    )?)
+pub async fn unread_count(conn: &mut Conn, project_id: i64, slug: &str) -> anyhow::Result<i64> {
+    let after = cursor(conn, project_id).await?;
+    q!("SELECT count(*) FROM events WHERE project_id = ?1 AND seq > ?2 AND actor != ?3", project_id, after, slug)
+        .one(conn)
+        .await
 }
 
-pub fn cursor(conn: &Connection, project_id: i64) -> anyhow::Result<i64> {
-    let c: Option<i64> =
-        conn.query_row("SELECT last_seq FROM cursors WHERE project_id = ?1", [project_id], |r| r.get(0)).optional()?;
-    match c {
-        Some(c) => Ok(c),
+pub async fn cursor(c: &mut Conn, project_id: i64) -> anyhow::Result<i64> {
+    let at: Option<i64> = q!("SELECT last_seq FROM cursors WHERE project_id = ?1", project_id).opt_one(c).await?;
+    match at {
+        Some(at) => Ok(at),
         // A new agent starts from now, not from the project's whole history.
         None => {
-            let latest = latest_seq(conn)?;
-            set_cursor(conn, project_id, latest)?;
+            let latest = latest_seq(c).await?;
+            set_cursor(c, project_id, latest).await?;
             Ok(latest)
         }
     }
 }
 
-pub fn set_cursor(conn: &Connection, project_id: i64, seq: i64) -> anyhow::Result<()> {
-    conn.execute(
+pub async fn set_cursor(c: &mut Conn, project_id: i64, seq: i64) -> anyhow::Result<()> {
+    q!(
         "INSERT INTO cursors (project_id, last_seq, updated_at) VALUES (?1, ?2, ?3)
          ON CONFLICT (project_id) DO UPDATE SET last_seq = max(last_seq, excluded.last_seq), updated_at = excluded.updated_at",
-        params![project_id, seq, now_ms()],
-    )?;
+        project_id,
+        seq,
+        now_ms()
+    )
+    .exec(c)
+    .await?;
     Ok(())
 }
 
 /// The newest event seq overall; where a new agent starts reading.
-pub fn latest_seq(conn: &Connection) -> anyhow::Result<i64> {
-    Ok(conn.query_row("SELECT coalesce(max(seq), 0) FROM events", [], |r| r.get(0))?)
+pub async fn latest_seq(c: &mut Conn) -> anyhow::Result<i64> {
+    q!("SELECT coalesce(max(seq), 0) FROM events").one(c).await
 }
 
 #[cfg(test)]
@@ -233,12 +245,12 @@ mod tests {
     use crate::records::NewRecord;
     use serde_json::{Map, json};
 
-    #[test]
-    fn urgent_and_blocking_questions_come_first() {
+    #[tokio::test]
+    async fn urgent_and_blocking_questions_come_first() {
         let db = Db::open_memory();
-        db.call_blocking(|c| {
-            let p = crate::projects::create(c, "v", "V", "t")?.id;
-            let q = |title: &str, urgent: bool| {
+        db.run(async |c| {
+            let p = crate::projects::create(c, "v", "V", "t").await?.id;
+            let q = async |c: &mut crate::sql::Conn, title: &str, urgent: bool| {
                 let mut data = Map::new();
                 if urgent {
                     data.insert("urgent".into(), json!(true));
@@ -249,69 +261,74 @@ mod tests {
                     "v",
                     NewRecord { kind: Some(Kind::Question), title: title.into(), data, ..Default::default() },
                 )
+                .await
             };
-            let _old = q("old", false)?;
-            let blocker = q("blocker", false)?;
-            let urgent = q("urgent", true)?;
+            let _old = q(c, "old", false).await?;
+            let blocker = q(c, "blocker", false).await?;
+            let urgent = q(c, "urgent", true).await?;
             let task = records::create(
                 c,
                 p,
                 "v",
                 NewRecord { kind: Some(Kind::Task), title: "t".into(), ..Default::default() },
-            )?;
-            records::link(c, &blocker, &task, "blocks", "v")?;
-            let w = load(c)?;
+            )
+            .await?;
+            records::link(c, &blocker, &task, "blocks", "v").await?;
+            let w = super::load(c).await?;
             let order: Vec<_> = w.questions.iter().map(|q| q.title.as_str()).collect();
             assert_eq!(order, ["urgent", "blocker", "old"]);
-            assert_eq!(count(c)?, 3);
-            assert_eq!(blocks(c, &blocker)?, [("t".to_owned(), "/p/v/T-1".to_owned())]);
+            assert_eq!(count(c).await?, 3);
+            assert_eq!(blocks(c, &blocker).await?, [("t".to_owned(), "/p/v/T-1".to_owned())]);
             let _ = urgent;
             Ok(())
         })
+        .await
         .unwrap();
     }
 
-    #[test]
-    fn unread_skips_own_events_and_starts_now() {
+    #[tokio::test]
+    async fn unread_skips_own_events_and_starts_now() {
         let db = Db::open_memory();
-        db.call_blocking(|c| {
-            let p = crate::projects::create(c, "v", "V", "admin")?.id;
-            assert!(unread(c, p, "v")?.is_empty(), "history before the first look isn't unread");
-            records::event(c, Some(p), None, "x", "agent did something", "v")?;
-            let seq = records::event(c, Some(p), None, "question.answered", "Owner answered Q-1", "owner")?;
-            let u = unread(c, p, "v")?;
+        db.run(async |c| {
+            let p = crate::projects::create(c, "v", "V", "admin").await?.id;
+            assert!(unread(c, p, "v").await?.is_empty(), "history before the first look isn't unread");
+            records::event(c, Some(p), None, "x", "agent did something", "v").await?;
+            let seq = records::event(c, Some(p), None, "question.answered", "Owner answered Q-1", "owner").await?;
+            let u = unread(c, p, "v").await?;
             assert_eq!(u.len(), 1);
-            set_cursor(c, p, seq)?;
-            assert!(unread(c, p, "v")?.is_empty());
-            set_cursor(c, p, 1)?;
-            assert_eq!(cursor(c, p)?, seq, "cursors never move back");
+            set_cursor(c, p, seq).await?;
+            assert!(unread(c, p, "v").await?.is_empty());
+            set_cursor(c, p, 1).await?;
+            assert_eq!(cursor(c, p).await?, seq, "cursors never move back");
             Ok(())
         })
+        .await
         .unwrap();
     }
 
-    #[test]
-    fn many_own_events_dont_hide_the_owners() {
+    #[tokio::test]
+    async fn many_own_events_dont_hide_the_owners() {
         let db = Db::open_memory();
-        db.call_blocking(|c| {
-            let p = crate::projects::create(c, "v", "V", "admin")?.id;
-            cursor(c, p)?;
+        db.run(async |c| {
+            let p = crate::projects::create(c, "v", "V", "admin").await?.id;
+            cursor(c, p).await?;
             for i in 0..250 {
-                records::event(c, Some(p), None, "task.created", &format!("own {i}"), "v")?;
+                records::event(c, Some(p), None, "task.created", &format!("own {i}"), "v").await?;
             }
-            records::event(c, Some(p), None, "question.answered", "Owner answered Q-1", "owner")?;
-            let u = unread(c, p, "v")?;
+            records::event(c, Some(p), None, "question.answered", "Owner answered Q-1", "owner").await?;
+            let u = unread(c, p, "v").await?;
             assert_eq!(u.len(), 1);
-            assert_eq!(unread_count(c, p, "v")?, 1);
+            assert_eq!(unread_count(c, p, "v").await?, 1);
             for i in 0..(UNREAD_PAGE + 5) {
-                records::event(c, Some(p), None, "x", &format!("theirs {i}"), "owner")?;
+                records::event(c, Some(p), None, "x", &format!("theirs {i}"), "owner").await?;
             }
-            let page = unread(c, p, "v")?;
+            let page = unread(c, p, "v").await?;
             assert_eq!(page.len() as i64, UNREAD_PAGE);
-            set_cursor(c, p, page.last().unwrap().seq)?;
-            assert_eq!(unread(c, p, "v")?.len(), 6, "the rest stays unread, nothing is skipped");
+            set_cursor(c, p, page.last().unwrap().seq).await?;
+            assert_eq!(unread(c, p, "v").await?.len(), 6, "the rest stays unread, nothing is skipped");
             Ok(())
         })
+        .await
         .unwrap();
     }
 }

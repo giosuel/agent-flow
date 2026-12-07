@@ -120,13 +120,13 @@ async fn create(
     let created = state
         .db
         // The project and its setup code together: no project without the code its page shows.
-        .write(move |c| {
+        .run_write(async move |c| {
             crate::projects::check_slug(&p.slug)?;
-            if crate::projects::get(c, &p.slug)?.is_some() {
+            if crate::projects::get(c, &p.slug).await?.is_some() {
                 anyhow::bail!("a project {} exists already; pick another name", p.slug);
             }
-            let (id, _) = onboard::create_records(c, &p, None, None, false, &by)?;
-            onboard::new_setup_code(c, id, &by)
+            let (id, _) = onboard::create_records(c, &p, None, None, false, &by).await?;
+            onboard::new_setup_code(c, id, &by).await
         })
         .await;
     let code = match created {

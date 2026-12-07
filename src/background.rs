@@ -170,6 +170,7 @@ pub async fn detached<T: Send + 'static>(work: impl Future<Output = T> + Send + 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::q;
     use std::sync::atomic::{AtomicU32, Ordering};
 
     async fn until(what: &str, mut ok: impl FnMut() -> bool) {
@@ -214,10 +215,14 @@ mod tests {
         assert_eq!((st[0].name, st[0].panics, st[0].late, st[0].stopped), ("GitHub poller", 1, false, false));
         assert!(st[0].last_round.is_some());
         let log: Vec<(String, String)> = db
-            .call(|c| {
-                let mut s = c.prepare("SELECT summary, severity FROM log ORDER BY seq")?;
-                let rows = s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
-                Ok(rows.collect::<Result<Vec<_>, _>>()?)
+            .run(async |c| {
+                let rows = q!("SELECT summary, severity FROM log ORDER BY seq").rows(c).await.map(|v| {
+                    v.into_iter().map(|r| -> anyhow::Result<_> {
+                        let r = &r;
+                        Ok((r.get(0)?, r.get(1)?))
+                    })
+                })?;
+                rows.collect::<Result<Vec<_>, _>>()
             })
             .await
             .unwrap();

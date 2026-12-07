@@ -16,7 +16,8 @@
 
 use std::path::Path;
 
-use rusqlite::{Connection, OptionalExtension, params};
+use crate::q;
+use crate::sql::Conn;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -310,50 +311,69 @@ pub fn scan(buf: &[u8], sub: Option<&SubagentInfo>, found: &mut Found) {
 /// Tags the notes subagents uploaded (D-229): a note of the same project, with the same file name,
 /// made within ten minutes after a subagent's `flow note` call, gets `data.subagent` (its id, type,
 /// description and model). Called when a call comes in and when a note does; either may come first.
-pub fn tag_subagent_notes(conn: &Connection) -> anyhow::Result<usize> {
-    let calls: Vec<(String, i64, String, Option<i64>)> = conn
-        .prepare("SELECT agent_id, at, filename, project_id FROM subagent_note_calls WHERE done = 0")?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
-        .collect::<Result<_, _>>()?;
+pub async fn tag_subagent_notes(conn: &mut Conn) -> anyhow::Result<usize> {
+    let calls: Vec<(String, i64, String, Option<i64>)> =
+        q!("SELECT agent_id, at, filename, project_id FROM subagent_note_calls WHERE done = 0")
+            .rows(conn)
+            .await
+            .map(|v| {
+                v.into_iter().map(|r| -> anyhow::Result<_> {
+                    let r = &r;
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })
+            })?
+            .collect::<Result<_, _>>()?;
     let mut n = 0;
     for (agent, at, file, project) in calls {
-        let note: Option<i64> = conn
-            .query_row(
-                "SELECT id FROM records WHERE kind = 'note' AND json_extract(data, '$.filename') = ?1
+        let note: Option<i64> = q!(
+            "SELECT id FROM records WHERE kind = 'note' AND json_extract(data, '$.filename') = ?1
                    AND json_extract(data, '$.subagent') IS NULL AND created_at BETWEEN ?2 - 60000 AND ?2 + 600000
                    AND (?3 IS NULL OR project_id = ?3)
                  ORDER BY abs(created_at - ?2) LIMIT 1",
-                params![file, at, project],
-                |r| r.get(0),
-            )
-            .optional()?;
+            file,
+            at,
+            project
+        )
+        .opt_one(conn)
+        .await?;
         let Some(note) = note else {
             // Given up on after a day: the upload failed or went elsewhere.
             if crate::util::now_ms() - at > 86_400_000 {
-                conn.execute(
+                q!(
                     "UPDATE subagent_note_calls SET done = 1 WHERE agent_id = ?1 AND at = ?2 AND filename = ?3",
-                    params![agent, at, file],
-                )?;
+                    agent,
+                    at,
+                    file
+                )
+                .exec(conn)
+                .await?;
             }
             continue;
         };
-        let who: Option<(String, String, String)> = conn
-            .query_row(
-                "SELECT agent_type, description, model FROM subagent_threads WHERE agent_id = ?1",
-                [&agent],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()?;
+        let who: Option<(String, String, String)> =
+            q!("SELECT agent_type, description, model FROM subagent_threads WHERE agent_id = ?1", &agent)
+                .opt(conn)
+                .await
+                .and_then(|o| {
+                    o.map(|r| -> anyhow::Result<_> {
+                        let r = &r;
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                    })
+                    .transpose()
+                })?;
         let (kind, description, model) = who.unwrap_or_default();
         let tag = serde_json::json!({"id": agent, "type": kind, "description": description, "model": model});
-        conn.execute(
-            "UPDATE records SET data = json_set(data, '$.subagent', json(?1)) WHERE id = ?2",
-            params![tag.to_string(), note],
-        )?;
-        conn.execute(
+        q!("UPDATE records SET data = json_set(data, '$.subagent', json(?1)) WHERE id = ?2", tag.to_string(), note)
+            .exec(conn)
+            .await?;
+        q!(
             "UPDATE subagent_note_calls SET done = 1 WHERE agent_id = ?1 AND at = ?2 AND filename = ?3",
-            params![agent, at, file],
-        )?;
+            agent,
+            at,
+            file
+        )
+        .exec(conn)
+        .await?;
         n += 1;
     }
     Ok(n)
@@ -362,25 +382,28 @@ pub fn tag_subagent_notes(conn: &Connection) -> anyhow::Result<usize> {
 /// Fills in the model of subagent runs from before it was read (D-228: "can we do this
 /// retroactively as well?"): from the usage records of its session in the run's time, only where
 /// that's exactly one model.
-pub fn backfill_models(conn: &Connection) -> anyhow::Result<usize> {
-    let runs: Vec<(String, String, i64, i64)> = conn
-        .prepare("SELECT agent_id, session, started_at, last_at FROM subagent_threads WHERE model = ''")?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
-        .collect::<Result<_, _>>()?;
+pub async fn backfill_models(conn: &mut Conn) -> anyhow::Result<usize> {
+    let runs: Vec<(String, String, i64, i64)> =
+        q!("SELECT agent_id, session, started_at, last_at FROM subagent_threads WHERE model = ''")
+            .rows(conn)
+            .await
+            .map(|v| {
+                v.into_iter().map(|r| -> anyhow::Result<_> {
+                    let r = &r;
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })
+            })?
+            .collect::<Result<_, _>>()?;
     let mut n = 0;
     for (agent, session, from, to) in runs {
-        let models: Vec<String> = conn
-            .prepare(
-                "SELECT DISTINCT model FROM usage WHERE session = ?1 AND subagent = 1 AND at BETWEEN ?2 - 60000 AND ?3 + 60000
-                   AND model LIKE 'claude%'",
-            )?
-            .query_map(params![session, from, to], |r| r.get(0))?
+        let models: Vec<String> = q!("SELECT DISTINCT model FROM usage WHERE session = ?1 AND subagent = 1 AND at BETWEEN ?2 - 60000 AND ?3 + 60000
+                   AND model LIKE 'claude%'", session, from, to).col(conn).await.map(|v| v.into_iter().map(anyhow::Ok))?
             .collect::<Result<_, _>>()?;
         if let [m] = models.as_slice() {
-            n += conn.execute("UPDATE subagent_threads SET model = ?1 WHERE agent_id = ?2", params![m, agent])?;
+            n += q!("UPDATE subagent_threads SET model = ?1 WHERE agent_id = ?2", m, agent).exec(conn).await?;
         }
     }
-    Ok(n)
+    Ok(n as usize)
 }
 
 /// A model as people say it: "claude-fable-5-2" is "Fable 5.2", "claude-sonnet-4-5-20250929" is
@@ -399,15 +422,14 @@ pub fn model_label(id: &str) -> String {
 }
 
 /// A session's model, from its newest call of its own (not a subagent's).
-pub fn session_model(conn: &Connection, session: &str) -> anyhow::Result<String> {
-    Ok(conn
-        .query_row(
-            "SELECT model FROM usage WHERE session = ?1 AND subagent = 0 AND model LIKE 'claude%' ORDER BY at DESC LIMIT 1",
-            [session],
-            |r| r.get(0),
-        )
-        .optional()?
-        .unwrap_or_default())
+pub async fn session_model(conn: &mut Conn, session: &str) -> anyhow::Result<String> {
+    Ok(q!(
+        "SELECT model FROM usage WHERE session = ?1 AND subagent = 0 AND model LIKE 'claude%' ORDER BY at DESC LIMIT 1",
+        session
+    )
+    .opt_one(conn)
+    .await?
+    .unwrap_or_default())
 }
 
 pub fn is_name(t: &str) -> bool {
@@ -417,39 +439,48 @@ pub fn is_name(t: &str) -> bool {
 /// Repairs sessions named by such a title before it was left out: each gets back the name its own
 /// transcript used most (else its project's or its folder's), and its conversations join that
 /// name's (a message seen from both sides is kept once). Runs at start; does nothing once clean.
-pub fn repair_names(conn: &Connection) -> anyhow::Result<usize> {
+pub async fn repair_names(conn: &mut Conn) -> anyhow::Result<usize> {
     let bad: Vec<(String, String, String)> = {
-        let mut st = conn.prepare("SELECT session, name, folder FROM session_names")?;
-        let rows =
-            st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?;
+        let rows = q!("SELECT session, name, folder FROM session_names").rows(conn).await.map(|v| {
+            v.into_iter().map(|r| -> anyhow::Result<_> {
+                let r = &r;
+                Ok((r.get::<String>(0)?, r.get::<String>(1)?, r.get::<String>(2)?))
+            })
+        })?;
         rows.collect::<Result<Vec<_>, _>>()?.into_iter().filter(|(_, n, _)| !is_name(n)).collect()
     };
     let mut fixed = 0;
     for (session, bad_name, folder) in bad {
         // The name in most of this session's own messages, from before the stray title.
-        let mut st = conn.prepare(
+        let names: Vec<String> = q!(
             "SELECT name, count(*) AS n FROM (SELECT from_name AS name FROM session_messages WHERE session = ?1
                UNION ALL SELECT to_name FROM session_messages WHERE session = ?1)
              WHERE name != ?2 GROUP BY name ORDER BY n DESC",
-        )?;
-        let names: Vec<String> = st
-            .query_map(params![session, bad_name], |r| r.get::<_, String>(0))?
-            .collect::<Result<Vec<_>, _>>()?
-            .into_iter()
-            .filter(|n| is_name(n))
-            .collect();
-        let project: Option<String> = conn
-            .query_row(
-                "SELECT p.name FROM session_messages m JOIN projects p ON p.id = m.project_id WHERE m.session = ?1 LIMIT 1",
-                [&session],
-                |r| r.get(0),
-            )
-            .ok();
+            session,
+            bad_name
+        )
+        .col::<String>(conn)
+        .await
+        .map(|v| v.into_iter().map(anyhow::Ok))?
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .filter(|n| is_name(n))
+        .collect();
+        let project: Option<String> = q!(
+            "SELECT p.name FROM session_messages m JOIN projects p ON p.id = m.project_id WHERE m.session = ?1 LIMIT 1",
+            &session
+        )
+        .one(conn)
+        .await
+        .ok();
         // Its own name among them: the one its project has, else the most used that no other
         // session goes by (the others are the sessions it talked to).
         let others: Vec<String> = {
-            let mut st = conn.prepare("SELECT name FROM session_names WHERE session != ?1")?;
-            let rows = st.query_map([&session], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+            let rows = q!("SELECT name FROM session_names WHERE session != ?1", &session)
+                .col::<String>(conn)
+                .await
+                .map(|v| v.into_iter().map(anyhow::Ok))?
+                .collect::<Result<Vec<_>, _>>()?;
             rows.iter().map(|n| norm(n)).collect()
         };
         let own = project
@@ -458,14 +489,21 @@ pub fn repair_names(conn: &Connection) -> anyhow::Result<usize> {
             .or_else(|| names.iter().find(|n| !others.contains(&norm(n))));
         let good =
             own.cloned().or(project).unwrap_or_else(|| folder.rsplit('-').next().unwrap_or("session").to_owned());
-        conn.execute("UPDATE session_names SET name = ?1 WHERE session = ?2", params![good, session])?;
+        q!("UPDATE session_names SET name = ?1 WHERE session = ?2", good, session).exec(conn).await?;
         // Its messages under the stray name: renamed, re-keyed, and moved to the right pair.
-        let mut st = conn.prepare(
+        let rows: Vec<(i64, String, String, String, String)> = q!(
             "SELECT id, thread, from_name, to_name, body FROM session_messages WHERE from_name = ?1 OR to_name = ?1",
-        )?;
-        let rows: Vec<(i64, String, String, String, String)> = st
-            .query_map([&bad_name], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
-            .collect::<Result<_, _>>()?;
+            &bad_name
+        )
+        .rows(conn)
+        .await
+        .map(|v| {
+            v.into_iter().map(|r| -> anyhow::Result<_> {
+                let r = &r;
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+        })?
+        .collect::<Result<_, _>>()?;
         for (id, thread, from, to, body) in rows {
             let from = if from == bad_name { good.clone() } else { from };
             let to = if to == bad_name { good.clone() } else { to };
@@ -478,21 +516,25 @@ pub fn repair_names(conn: &Connection) -> anyhow::Result<usize> {
             };
             let k = key(&[&thread, &norm(&from), body.trim()]);
             // Seen from the other side already: keep that one.
-            let dup: bool = conn.query_row(
-                "SELECT count(*) FROM session_messages WHERE key = ?1 AND id != ?2",
-                params![k, id],
-                |r| r.get::<_, i64>(0),
-            )? > 0;
+            let dup: bool =
+                q!("SELECT count(*) FROM session_messages WHERE key = ?1 AND id != ?2", k, id).one::<i64>(conn).await?
+                    > 0;
             if dup {
-                conn.execute("DELETE FROM session_messages WHERE id = ?1", [id])?;
+                q!("DELETE FROM session_messages WHERE id = ?1", id).exec(conn).await?;
             } else {
-                conn.execute(
+                q!(
                     "UPDATE session_messages SET key = ?1, thread = ?2, from_name = ?3, to_name = ?4 WHERE id = ?5",
-                    params![k, thread, from, to, id],
-                )?;
+                    k,
+                    thread,
+                    from,
+                    to,
+                    id
+                )
+                .exec(conn)
+                .await?;
             }
         }
-        conn.execute("UPDATE session_addresses SET name = ?1 WHERE name = ?2", params![good, bad_name])?;
+        q!("UPDATE session_addresses SET name = ?1 WHERE name = ?2", good, bad_name).exec(conn).await?;
         fixed += 1;
     }
     Ok(fixed)
@@ -537,8 +579,8 @@ fn key(parts: &[&str]) -> String {
 
 /// Stores what a transcript's new lines held. `session` and `folder` are the transcript's;
 /// `cwd` its working directory; `project_id` the project it belongs to.
-pub fn store(
-    conn: &Connection,
+pub async fn store(
+    conn: &mut Conn,
     found: &Found,
     session: &str,
     folder: &str,
@@ -550,65 +592,64 @@ pub fn store(
         && !session.is_empty()
         && is_name(t)
     {
-        conn.execute(
+        q!(
             "INSERT INTO session_names (session, name, folder, at) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT (session) DO UPDATE SET name = excluded.name, at = excluded.at",
-            params![session, t, folder, now],
-        )?;
+            session,
+            t,
+            folder,
+            now
+        )
+        .exec(conn)
+        .await?;
     }
     for (addr, name) in &found.addresses {
-        conn.execute(
+        q!(
             "INSERT INTO session_addresses (address, name, at) VALUES (?1, ?2, ?3)
              ON CONFLICT (address) DO UPDATE SET name = excluded.name, at = excluded.at",
-            params![addr, name, now],
-        )?;
+            addr,
+            name,
+            now
+        )
+        .exec(conn)
+        .await?;
     }
     if let Some(s) = &found.subagent {
         let at = found.first_at.unwrap_or(now);
-        conn.execute(
-            "INSERT INTO subagent_threads (agent_id, session, folder, cwd, description, agent_type, project_id, started_at, last_at)
+        q!("INSERT INTO subagent_threads (agent_id, session, folder, cwd, description, agent_type, project_id, started_at, last_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)
              ON CONFLICT (agent_id) DO UPDATE SET
                description = CASE WHEN excluded.description != '' THEN excluded.description ELSE description END,
                agent_type = CASE WHEN excluded.agent_type != '' THEN excluded.agent_type ELSE agent_type END,
-               project_id = coalesce(project_id, excluded.project_id), started_at = min(started_at, excluded.started_at)",
-            params![s.id, s.parent_session, folder, cwd, s.description, s.agent_type, project_id, at],
-        )?;
+               project_id = coalesce(project_id, excluded.project_id), started_at = min(started_at, excluded.started_at)", s.id, s.parent_session, folder, cwd, s.description, s.agent_type, project_id, at).exec(conn).await?;
         if let Some(m) = &found.model {
-            conn.execute(
-                "UPDATE subagent_threads SET model = ?1 WHERE agent_id = ?2 AND model = ''",
-                params![m, s.id],
-            )?;
+            q!("UPDATE subagent_threads SET model = ?1 WHERE agent_id = ?2 AND model = ''", m, s.id).exec(conn).await?;
         }
         for (at, file) in &found.note_calls {
-            conn.execute(
-                "INSERT OR IGNORE INTO subagent_note_calls (agent_id, at, filename, project_id) VALUES (?1, ?2, ?3, ?4)",
-                params![s.id, at, file, project_id],
-            )?;
+            q!("INSERT OR IGNORE INTO subagent_note_calls (agent_id, at, filename, project_id) VALUES (?1, ?2, ?3, ?4)", s.id, at, file, project_id).exec(conn).await?;
         }
         if !found.note_calls.is_empty() {
-            tag_subagent_notes(conn)?;
+            tag_subagent_notes(conn).await?;
         }
     }
     // This session's name: its own title, or (for a subagent) its parent's; else its folder's last
     // part, as Claude Code names untitled sessions.
     let own_session = found.subagent.as_ref().map(|s| s.parent_session.as_str()).unwrap_or(session);
-    let me: String = conn
-        .query_row("SELECT name FROM session_names WHERE session = ?1", [own_session], |r| r.get(0))
-        .unwrap_or_else(|_| {
+    let me: String =
+        q!("SELECT name FROM session_names WHERE session = ?1", own_session).one(conn).await.unwrap_or_else(|_| {
             Path::new(cwd).file_name().and_then(|f| f.to_str()).map(str::to_owned).unwrap_or_else(|| folder.to_owned())
         });
-    let name_of = |w: &Who| -> String {
+    async fn name_of(conn: &mut Conn, me: &str, w: &Who) -> String {
         match w {
-            Who::Me => me.clone(),
+            Who::Me | Who::Parent => me.to_owned(),
             Who::Named(n) => n.clone(),
-            Who::Address(a) => conn
-                .query_row("SELECT name FROM session_addresses WHERE address = ?1", [a], |r| r.get(0))
+            Who::Address(a) => q!("SELECT name FROM session_addresses WHERE address = ?1", a)
+                .one(conn)
+                .await
                 .unwrap_or_else(|_| a.clone()),
             Who::Subagent(id) => format!("subagent {id}"),
-            Who::Parent => me.clone(),
         }
-    };
+    }
     let mut n = 0;
     for m in &found.msgs {
         // In a subagent's transcript, "me" is the subagent and its parent is the session.
@@ -620,45 +661,43 @@ pub fn store(
             }
             (None, Who::Subagent(id), _) => (format!("sub:{id}"), me.clone(), "subagent".to_owned()),
             (None, _, _) => {
-                let (f, t) = (name_of(&m.from), name_of(&m.to));
+                let (f, t) = (name_of(conn, &me, &m.from).await, name_of(conn, &me, &m.to).await);
                 let mut pair = [norm(&f), norm(&t)];
                 pair.sort();
                 (format!("pair:{}|{}", pair[0], pair[1]), f, t)
             }
         };
         let k = key(&[&thread, &norm(&from), m.body.trim()]);
-        let added = conn.execute(
-            "INSERT OR IGNORE INTO session_messages (key, at, thread, from_name, to_name, body, folder, cwd, session, project_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-            params![k, m.at, thread, from, to, m.body, folder, cwd, own_session, project_id],
-        )?;
+        let added = q!("INSERT OR IGNORE INTO session_messages (key, at, thread, from_name, to_name, body, folder, cwd, session, project_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)", k, m.at, thread, from, to, m.body, folder, cwd, own_session, project_id).exec(conn).await?;
         n += added;
         // In the Log too, under Conversations (the owner, 2026-11-17), once.
         if added == 1 {
-            let project: Option<String> = project_id
-                .and_then(|id| conn.query_row("SELECT slug FROM projects WHERE id = ?1", [id], |r| r.get(0)).ok());
+            let project: Option<String> = match project_id {
+                Some(id) => q!("SELECT slug FROM projects WHERE id = ?1", id).one(conn).await.ok(),
+                None => None,
+            };
             let kind = if thread.starts_with("sub:") { "subagent" } else { "message" };
-            conn.execute(
+            q!(
                 "INSERT INTO log (at, actor_kind, actor, project, via, action, summary, target, severity)
                  VALUES (?1, 'session', ?2, ?3, 'session', ?4, ?5, ?6, 'info')",
-                params![
-                    m.at,
-                    crate::activity::clip(&from, 80),
-                    project,
-                    kind,
-                    crate::activity::clip(&format!("{from} → {to}: {}", m.body.trim()), 300),
-                    thread
-                ],
-            )?;
+                m.at,
+                crate::activity::clip(&from, 80),
+                project,
+                kind,
+                crate::activity::clip(&format!("{from} → {to}: {}", m.body.trim()), 300),
+                thread
+            )
+            .exec(conn)
+            .await?;
         }
         if let Some(id) = thread.strip_prefix("sub:") {
-            conn.execute(
-                "UPDATE subagent_threads SET last_at = max(last_at, ?1) WHERE agent_id = ?2",
-                params![m.at, id],
-            )?;
+            q!("UPDATE subagent_threads SET last_at = max(last_at, ?1) WHERE agent_id = ?2", m.at, id)
+                .exec(conn)
+                .await?;
         }
     }
-    Ok(n)
+    Ok(n as usize)
 }
 
 /// A conversation on the page.
@@ -684,62 +723,70 @@ pub struct Thread {
 }
 
 /// Conversations between sessions, newest first.
-pub fn session_threads(conn: &Connection, limit: i64) -> anyhow::Result<Vec<Thread>> {
-    let mut stmt = conn.prepare(
+pub async fn session_threads(conn: &mut Conn, limit: i64) -> anyhow::Result<Vec<Thread>> {
+    let rows: Vec<(String, i64, i64, Option<i64>)> = q!(
         "SELECT thread, count(*), max(at), max(project_id) FROM session_messages WHERE thread LIKE 'pair:%'
          GROUP BY thread ORDER BY max(at) DESC LIMIT ?1",
-    )?;
-    let rows: Vec<(String, i64, i64, Option<i64>)> =
-        stmt.query_map([limit], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<Result<_, _>>()?;
+        limit
+    )
+    .rows(conn)
+    .await
+    .map(|v| {
+        v.into_iter().map(|r| -> anyhow::Result<_> {
+            let r = &r;
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })
+    })?
+    .collect::<Result<_, _>>()?;
     let mut out = Vec::new();
     for (key, count, last_at, project_id) in rows {
         // The names as last written, one per side.
         let (a, b) = key.trim_start_matches("pair:").split_once('|').unwrap_or(("", ""));
-        let shown = |n: &str| -> String {
-            conn.query_row(
+        async fn last_name(conn: &mut Conn, key: &str, n: &str) -> String {
+            let newest: Option<String> = q!(
                 "SELECT name FROM (SELECT from_name AS name, at FROM session_messages WHERE thread = ?1
                    UNION ALL SELECT to_name, at FROM session_messages WHERE thread = ?1)
                  ORDER BY at DESC",
-                [&key],
-                |r| r.get::<_, String>(0),
+                key
             )
+            .one::<String>(conn)
+            .await
             .ok()
-            .filter(|x| norm(x) == n)
-            .or_else(|| {
-                let mut st = conn
-                    .prepare(
-                        "SELECT from_name FROM session_messages WHERE thread = ?1 UNION SELECT to_name FROM session_messages WHERE thread = ?1",
-                    )
-                    .ok()?;
-                let names: Vec<String> = st.query_map([&key], |r| r.get(0)).ok()?.filter_map(Result::ok).collect();
-                names.into_iter().find(|x| norm(x) == n)
-            })
-            .unwrap_or_else(|| n.to_owned())
-        };
-        let (mut na, mut nb) = (shown(a), shown(b));
+            .filter(|x| norm(x) == n);
+            if let Some(x) = newest {
+                return x;
+            }
+            let names: Vec<String> = q!(
+                "SELECT from_name FROM session_messages WHERE thread = ?1 UNION SELECT to_name FROM session_messages WHERE thread = ?1",
+                key
+            )
+            .col(conn)
+            .await
+            .unwrap_or_default();
+            names.into_iter().find(|x| norm(x) == n).unwrap_or_else(|| n.to_owned())
+        }
+        let (mut na, mut nb) = (last_name(conn, &key, a).await, last_name(conn, &key, b).await);
         // The side that wrote first comes first: the row names the initiator first and tags only
         // its model (the owner, 2026-11-19: "maybe it would be better if we only mention the initiator").
-        let first: Option<String> = conn
-            .query_row("SELECT from_name FROM session_messages WHERE thread = ?1 ORDER BY at LIMIT 1", [&key], |r| {
-                r.get(0)
-            })
-            .optional()?;
+        let first: Option<String> =
+            q!("SELECT from_name FROM session_messages WHERE thread = ?1 ORDER BY at LIMIT 1", &key)
+                .opt_one(conn)
+                .await?;
         if first.is_some_and(|f| norm(&f) == norm(&nb) && norm(&f) != norm(&na)) {
             std::mem::swap(&mut na, &mut nb);
         }
         // Each side's model: the newest of the session with that name (D-228).
-        let model_of = |name: &str| -> anyhow::Result<String> {
-            let session: Option<String> = conn
-                .query_row("SELECT session FROM session_names WHERE name = ?1 ORDER BY at DESC LIMIT 1", [name], |r| {
-                    r.get(0)
-                })
-                .optional()?;
+        async fn model_of(conn: &mut Conn, name: &str) -> anyhow::Result<String> {
+            let session: Option<String> =
+                q!("SELECT session FROM session_names WHERE name = ?1 ORDER BY at DESC LIMIT 1", name)
+                    .opt_one(conn)
+                    .await?;
             Ok(match session {
-                Some(s) => session_model(conn, &s)?,
+                Some(s) => session_model(conn, &s).await?,
                 None => String::new(),
             })
-        };
-        let models = vec![model_of(&na)?, model_of(&nb)?];
+        }
+        let models = vec![model_of(conn, &na).await?, model_of(conn, &nb).await?];
         let parties = vec![self::shown(&na), self::shown(&nb)];
         out.push(Thread {
             models,
@@ -758,28 +805,35 @@ pub fn session_threads(conn: &Connection, limit: i64) -> anyhow::Result<Vec<Thre
 }
 
 /// Subagents with what they were told and reported, newest first; of one project when given.
-pub fn subagent_threads(conn: &Connection, project_id: Option<i64>, limit: i64) -> anyhow::Result<Vec<Thread>> {
-    let mut stmt = conn.prepare(
+pub async fn subagent_threads(conn: &mut Conn, project_id: Option<i64>, limit: i64) -> anyhow::Result<Vec<Thread>> {
+    let rows = q!(
         "SELECT s.agent_id, s.description, s.agent_type, s.session, s.folder, s.cwd, s.project_id, s.last_at,
                 (SELECT count(*) FROM session_messages m WHERE m.thread = 'sub:' || s.agent_id), s.model
          FROM subagent_threads s
          WHERE (?1 IS NULL OR s.project_id = ?1)
            AND EXISTS (SELECT 1 FROM session_messages m WHERE m.thread = 'sub:' || s.agent_id)
          ORDER BY s.last_at DESC LIMIT ?2",
-    )?;
-    let rows = stmt.query_map(params![project_id, limit], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, String>(3)?,
-            r.get::<_, String>(4)?,
-            r.get::<_, String>(5)?,
-            r.get::<_, Option<i64>>(6)?,
-            r.get::<_, i64>(7)?,
-            r.get::<_, i64>(8)?,
-            r.get::<_, String>(9)?,
-        ))
+        project_id,
+        limit
+    )
+    .rows(conn)
+    .await
+    .map(|v| {
+        v.into_iter().map(|r| -> anyhow::Result<_> {
+            let r = &r;
+            Ok((
+                r.get::<String>(0)?,
+                r.get::<String>(1)?,
+                r.get::<String>(2)?,
+                r.get::<String>(3)?,
+                r.get::<String>(4)?,
+                r.get::<String>(5)?,
+                r.get::<Option<i64>>(6)?,
+                r.get::<i64>(7)?,
+                r.get::<i64>(8)?,
+                r.get::<String>(9)?,
+            ))
+        })
     })?;
     let mut out = Vec::new();
     let mut session_models: std::collections::HashMap<String, String> = std::collections::HashMap::new();
@@ -788,14 +842,13 @@ pub fn subagent_threads(conn: &Connection, project_id: Option<i64>, limit: i64) 
         let parent_model = match session_models.get(&session) {
             Some(m) => m.clone(),
             None => {
-                let m = session_model(conn, &session)?;
+                let m = session_model(conn, &session).await?;
                 session_models.insert(session.clone(), m.clone());
                 m
             }
         };
-        let session_name: String = conn
-            .query_row("SELECT name FROM session_names WHERE session = ?1", [&session], |r| r.get(0))
-            .unwrap_or_else(|_| {
+        let session_name: String =
+            q!("SELECT name FROM session_names WHERE session = ?1", &session).one(conn).await.unwrap_or_else(|_| {
                 Path::new(&cwd).file_name().and_then(|f| f.to_str()).map(str::to_owned).unwrap_or(folder)
             });
         out.push(Thread {
@@ -828,7 +881,10 @@ pub struct LogMsg {
 
 /// The threads with a message that matches every term, and when the newest such message was: a
 /// term is a word in the text, or `from:name` / `to:name` (any case, part of the name).
-pub fn search(conn: &Connection, terms: &[(String, String)]) -> anyhow::Result<std::collections::HashMap<String, i64>> {
+pub async fn search(
+    conn: &mut Conn,
+    terms: &[(String, String)],
+) -> anyhow::Result<std::collections::HashMap<String, i64>> {
     let mut sql = String::from("SELECT thread, max(at) FROM session_messages WHERE 1");
     let mut args: Vec<String> = Vec::new();
     for (k, v) in terms {
@@ -842,18 +898,27 @@ pub fn search(conn: &Connection, terms: &[(String, String)]) -> anyhow::Result<s
         sql += &format!(" AND {col} LIKE ?{} ESCAPE '\\'", args.len());
     }
     sql += " GROUP BY thread";
-    let mut stmt = conn.prepare(&sql)?;
-    let rows =
-        stmt.query_map(rusqlite::params_from_iter(args.iter()), |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
-    Ok(rows.collect::<Result<_, _>>()?)
+    let rows = q!(sql).bind_all(args.iter()).rows(conn).await.map(|v| {
+        v.into_iter().map(|r| -> anyhow::Result<_> {
+            let r = &r;
+            Ok((r.get::<String>(0)?, r.get::<i64>(1)?))
+        })
+    })?;
+    rows.collect::<Result<_, _>>()
 }
 
-pub fn messages(conn: &Connection, thread: &str) -> anyhow::Result<Vec<LogMsg>> {
-    let mut stmt =
-        conn.prepare("SELECT at, from_name, to_name, body FROM session_messages WHERE thread = ?1 ORDER BY at, id")?;
+pub async fn messages(conn: &mut Conn, thread: &str) -> anyhow::Result<Vec<LogMsg>> {
     let rows =
-        stmt.query_map([thread], |r| Ok(LogMsg { at: r.get(0)?, from: r.get(1)?, to: r.get(2)?, body: r.get(3)? }))?;
-    Ok(rows.collect::<Result<_, _>>()?)
+        q!("SELECT at, from_name, to_name, body FROM session_messages WHERE thread = ?1 ORDER BY at, id", thread)
+            .rows(conn)
+            .await
+            .map(|v| {
+                v.into_iter().map(|r| -> anyhow::Result<_> {
+                    let r = &r;
+                    Ok(LogMsg { at: r.get(0)?, from: r.get(1)?, to: r.get(2)?, body: r.get(3)? })
+                })
+            })?;
+    rows.collect::<Result<_, _>>()
 }
 
 #[cfg(test)]
@@ -909,47 +974,41 @@ mod tests {
         assert_eq!((&f.msgs[0].from, &f.msgs[1].to), (&Who::Parent, &Who::Parent));
     }
 
-    #[test]
-    fn a_stray_title_is_left_out_and_repaired() {
+    #[tokio::test]
+    async fn a_stray_title_is_left_out_and_repaired() {
         assert!(!is_name("\\") && !is_name(" / ") && is_name("Imaginarium") && is_name("v2"));
         let db = crate::db::Db::open_memory();
-        db.call_blocking(|c| {
-            let ins = |k: &str, thread: &str, from: &str, to: &str, body: &str, session: &str| {
-                c.execute(
-                    "INSERT INTO session_messages (key, at, thread, from_name, to_name, body, session) VALUES (?1, 1, ?2, ?3, ?4, ?5, ?6)",
-                    params![k, thread, from, to, body, session],
-                )
+        db.run(async |c| {
+            let ins = async |c: &mut crate::sql::Conn, k: &str, thread: &str, from: &str, to: &str, body: &str, session: &str| {
+                q!("INSERT INTO session_messages (key, at, thread, from_name, to_name, body, session) VALUES (?1, 1, ?2, ?3, ?4, ?5, ?6)", k, thread, from, to, body, session).exec(c).await
                 .unwrap();
             };
             // Imaginarium's own transcript, before and after the stray title; agent-flow's has one of them too.
-            ins(&key(&["pair:agent-flow|imaginarium", "imaginarium", "hello"]), "pair:agent-flow|imaginarium", "Imaginarium", "agent-flow", "hello", "s2");
-            ins(&key(&["pair:agent-flow|imaginarium", "agent-flow", "hi"]), "pair:agent-flow|imaginarium", "agent-flow", "Imaginarium", "hi", "s2");
-            ins("k3", "pair:\\|agent-flow", "\\", "agent-flow", "later", "s2");
-            ins("k4", "pair:\\|agent-flow", "agent-flow", "\\", "seen twice", "s2");
-            ins(&key(&["pair:agent-flow|imaginarium", "agent-flow", "seen twice"]), "pair:agent-flow|imaginarium", "agent-flow", "Imaginarium", "seen twice", "s1");
-            c.execute("INSERT INTO session_names (session, name, folder, at) VALUES ('s2', '\\', '-home-viber-office', 1)", []).unwrap();
-            c.execute(
-                "INSERT INTO session_names (session, name, folder, at) VALUES ('s1', 'agent-flow', '-home-viber-agent-flow', 1)",
-                [],
-            )
+            ins(c, &key(&["pair:agent-flow|imaginarium", "imaginarium", "hello"]), "pair:agent-flow|imaginarium", "Imaginarium", "agent-flow", "hello", "s2").await;
+            ins(c, &key(&["pair:agent-flow|imaginarium", "agent-flow", "hi"]), "pair:agent-flow|imaginarium", "agent-flow", "Imaginarium", "hi", "s2").await;
+            ins(c, "k3", "pair:\\|agent-flow", "\\", "agent-flow", "later", "s2").await;
+            ins(c, "k4", "pair:\\|agent-flow", "agent-flow", "\\", "seen twice", "s2").await;
+            ins(c, &key(&["pair:agent-flow|imaginarium", "agent-flow", "seen twice"]), "pair:agent-flow|imaginarium", "agent-flow", "Imaginarium", "seen twice", "s1").await;
+            q!("INSERT INTO session_names (session, name, folder, at) VALUES ('s2', '\\', '-home-viber-office', 1)").exec(c).await.unwrap();
+            q!("INSERT INTO session_names (session, name, folder, at) VALUES ('s1', 'agent-flow', '-home-viber-agent-flow', 1)").exec(c).await
             .unwrap();
-            assert_eq!(repair_names(c).unwrap(), 1);
-            let n: String = c.query_row("SELECT name FROM session_names WHERE session = 's2'", [], |r| r.get(0)).unwrap();
+            assert_eq!(super::repair_names(c).await.unwrap(), 1);
+            let n: String = q!("SELECT name FROM session_names WHERE session = 's2'").one(c).await.unwrap();
             assert_eq!(n, "Imaginarium");
-            let left: i64 = c.query_row("SELECT count(*) FROM session_messages WHERE thread != 'pair:agent-flow|imaginarium'", [], |r| r.get(0)).unwrap();
+            let left: i64 = q!("SELECT count(*) FROM session_messages WHERE thread != 'pair:agent-flow|imaginarium'").one(c).await.unwrap();
             assert_eq!(left, 0, "one pair");
-            let all: i64 = c.query_row("SELECT count(*) FROM session_messages", [], |r| r.get(0)).unwrap();
+            let all: i64 = q!("SELECT count(*) FROM session_messages").one(c).await.unwrap();
             assert_eq!(all, 4, "the message seen from both sides is kept once");
-            assert_eq!(repair_names(c).unwrap(), 0, "clean now");
+            assert_eq!(super::repair_names(c).await.unwrap(), 0, "clean now");
             Ok(())
-        })
+        }).await
         .unwrap();
     }
 
     /// D-228, D-229: a subagent's model and its `flow note` calls from its transcript; old runs'
     /// models from the usage records, only where that's one model.
-    #[test]
-    fn models_and_note_calls() {
+    #[tokio::test]
+    async fn models_and_note_calls() {
         assert_eq!(model_label("claude-fable-5-2"), "Fable 5.2");
         assert_eq!(model_label("claude-sonnet-4-5-20250929"), "Sonnet 4.5");
         assert_eq!(model_label("claude-haiku-5-5"), "Haiku 5.5");
@@ -975,48 +1034,39 @@ mod tests {
         assert_eq!(found.note_calls[0].1, "handover.md");
 
         let db = crate::db::Db::open_memory();
-        db.call_blocking(|c| {
+        db.run(async |c| {
             for (id, from, to) in [("r1", 1_000_000, 1_300_000), ("r2", 3_000_000, 3_600_000)] {
-                c.execute(
-                    "INSERT INTO subagent_threads (agent_id, session, folder, started_at, last_at) VALUES (?1, 's1', 'f', ?2, ?3)",
-                    params![id, from, to],
-                )?;
+                q!("INSERT INTO subagent_threads (agent_id, session, folder, started_at, last_at) VALUES (?1, 's1', 'f', ?2, ?3)", id, from, to).exec(c).await?;
             }
-            let call = |id: &str, at: i64, model: &str, sub: bool| {
-                c.execute(
-                    "INSERT INTO usage (message_id, at, folder, session, subagent, model, input, output, cache_write, cache_read)
-                     VALUES (?1, ?2, 'f', 's1', ?3, ?4, 1, 1, 0, 0)",
-                    params![id, at, sub, model],
-                )
+            let call = async |c: &mut crate::sql::Conn, id: &str, at: i64, model: &str, sub: bool| {
+                q!("INSERT INTO usage (message_id, at, folder, session, subagent, model, input, output, cache_write, cache_read)
+                     VALUES (?1, ?2, 'f', 's1', ?3, ?4, 1, 1, 0, 0)", id, at, sub, model).exec(c).await
                 .unwrap();
             };
-            call("m1", 1_100_000, "claude-fable-5-2", true);
-            call("m2", 3_100_000, "claude-fable-5-2", true);
-            call("m3", 3_400_000, "claude-haiku-5-5", true);
-            call("m4", 3_500_000, "claude-opus-5-5", false);
-            assert_eq!(backfill_models(c)?, 1, "r2 had two models in its time: left unknown");
-            let m: String = c.query_row("SELECT model FROM subagent_threads WHERE agent_id = 'r1'", [], |r| r.get(0))?;
+            call(c, "m1", 1_100_000, "claude-fable-5-2", true).await;
+            call(c, "m2", 3_100_000, "claude-fable-5-2", true).await;
+            call(c, "m3", 3_400_000, "claude-haiku-5-5", true).await;
+            call(c, "m4", 3_500_000, "claude-opus-5-5", false).await;
+            assert_eq!(super::backfill_models(c).await?, 1, "r2 had two models in its time: left unknown");
+            let m: String = q!("SELECT model FROM subagent_threads WHERE agent_id = 'r1'").one(c).await?;
             assert_eq!(m, "claude-fable-5-2");
-            assert_eq!(session_model(c, "s1")?, "claude-opus-5-5", "the session's own calls, not its subagents'");
+            assert_eq!(super::session_model(c, "s1").await?, "claude-opus-5-5", "the session's own calls, not its subagents'");
             Ok(())
-        })
+        }).await
         .unwrap();
     }
 
-    #[test]
-    fn the_pair_that_wrote_first_comes_first() {
+    #[tokio::test]
+    async fn the_pair_that_wrote_first_comes_first() {
         let db = crate::db::Db::open_memory();
-        db.call_blocking(|c| {
+        db.run(async |c| {
             for (k, at, from, to) in [("k1", 10, "zeta", "alpha"), ("k2", 20, "alpha", "zeta")] {
-                c.execute(
-                    "INSERT INTO session_messages (key, at, thread, from_name, to_name, body) VALUES (?1, ?2, 'pair:alpha|zeta', ?3, ?4, 'hi')",
-                    params![k, at, from, to],
-                )?;
+                q!("INSERT INTO session_messages (key, at, thread, from_name, to_name, body) VALUES (?1, ?2, 'pair:alpha|zeta', ?3, ?4, 'hi')", k, at, from, to).exec(c).await?;
             }
-            let t = session_threads(c, 10)?;
+            let t = super::session_threads(c, 10).await?;
             assert_eq!(t[0].parties, ["zeta", "alpha"], "zeta started it, though the key sorts alpha first");
             Ok(())
-        })
+        }).await
         .unwrap();
     }
 }

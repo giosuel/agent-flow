@@ -17,13 +17,14 @@ use p256::ecdsa::signature::Signer;
 use p256::ecdsa::{Signature, SigningKey};
 use p256::{PublicKey, SecretKey};
 use rand::Rng;
-use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 
 use crate::activity::{self, Action, Entry, Via};
 use crate::auth::Actor;
 use crate::db::Db;
+use crate::q;
+use crate::sql::Conn;
 use crate::util::now_ms;
 
 /// The kinds of notification, as the owner chose them (2026-11-11): "new question, done with a
@@ -248,7 +249,7 @@ fn check_push_host(endpoint: &str) -> anyhow::Result<()> {
 }
 
 /// Keeps a browser's subscription for a person (a browser that moves to another person moves too).
-pub fn save_subscription(conn: &Connection, sub: &Subscription, device: &str, person: i64) -> anyhow::Result<()> {
+pub async fn save_subscription(conn: &mut Conn, sub: &Subscription, device: &str, person: i64) -> anyhow::Result<()> {
     check_push_host(&sub.endpoint)?;
     // Validate the keys now rather than at the first push.
     let p256dh = B64.decode(sub.keys.p256dh.trim_end_matches('=')).context("p256dh isn't base64url")?;
@@ -259,62 +260,55 @@ pub fn save_subscription(conn: &Connection, sub: &Subscription, device: &str, pe
     }
     // A browser's endpoint stays with the person who subscribed it: another can't take it over
     // (the security review).
-    let n = conn.execute(
-        "INSERT INTO push_subscriptions (endpoint, p256dh, auth, device, created_at, person_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+    let n = q!("INSERT INTO push_subscriptions (endpoint, p256dh, auth, device, created_at, person_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
          ON CONFLICT (endpoint) DO UPDATE SET p256dh = excluded.p256dh, auth = excluded.auth, device = excluded.device
-         WHERE push_subscriptions.person_id IS excluded.person_id",
-        params![sub.endpoint, sub.keys.p256dh, sub.keys.auth, device, now_ms(), person],
-    )?;
+         WHERE push_subscriptions.person_id IS excluded.person_id", sub.endpoint, sub.keys.p256dh, sub.keys.auth, device, now_ms(), person).exec(conn).await?;
     if n == 0 {
         bail!("this browser gets someone else's notifications; they turn them off first");
     }
     Ok(())
 }
 
-pub fn remove_subscription(conn: &Connection, endpoint: &str) -> anyhow::Result<bool> {
-    Ok(conn.execute("DELETE FROM push_subscriptions WHERE endpoint = ?1", [endpoint])? > 0)
+pub async fn remove_subscription(conn: &mut Conn, endpoint: &str) -> anyhow::Result<bool> {
+    Ok(q!("DELETE FROM push_subscriptions WHERE endpoint = ?1", endpoint).exec(conn).await? > 0)
 }
 
 /// Removes one of the person's own devices; another's is left alone.
-pub fn remove_device(conn: &Connection, id: i64, person: i64) -> anyhow::Result<bool> {
-    Ok(conn.execute("DELETE FROM push_subscriptions WHERE id = ?1 AND person_id = ?2", [id, person])? > 0)
+pub async fn remove_device(conn: &mut Conn, id: i64, person: i64) -> anyhow::Result<bool> {
+    Ok(q!("DELETE FROM push_subscriptions WHERE id = ?1 AND person_id = ?2", id, person).exec(conn).await? > 0)
 }
 
 /// A person's devices.
-pub fn devices(conn: &Connection, person: i64) -> anyhow::Result<Vec<DeviceRow>> {
-    let mut stmt = conn.prepare(
-        "SELECT id, device, created_at, last_ok_at, last_error FROM push_subscriptions WHERE person_id = ?1 ORDER BY id",
-    )?;
-    let rows = stmt.query_map([person], |r| {
-        Ok(DeviceRow {
+pub async fn devices(conn: &mut Conn, person: i64) -> anyhow::Result<Vec<DeviceRow>> {
+    let rows = q!("SELECT id, device, created_at, last_ok_at, last_error FROM push_subscriptions WHERE person_id = ?1 ORDER BY id", person).rows(conn).await.map(|v| v.into_iter().map(|r| -> anyhow::Result<_> { let r = &r; Ok(DeviceRow {
             id: r.get(0)?,
             device: r.get(1)?,
             created_at: r.get(2)?,
             last_ok_at: r.get(3)?,
             last_error: r.get(4)?,
-        })
-    })?;
-    Ok(rows.collect::<Result<_, _>>()?)
+        }) }))?;
+    rows.collect::<Result<_, _>>()
 }
 
 /// Whether a person gets pushes of `kind` (each person's own choice, D-270). A device without a
 /// person (from before people) follows the old shared switches.
-pub fn is_enabled(conn: &Connection, person: Option<i64>, kind: Kind) -> anyhow::Result<bool> {
-    let get = |key: String| -> anyhow::Result<Option<String>> {
-        Ok(conn.query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get(0)).optional()?)
+pub async fn is_enabled(conn: &mut Conn, person: Option<i64>, kind: Kind) -> anyhow::Result<bool> {
+    let key = match person {
+        Some(p) => format!("person.{p}.notify.{}", kind.key()),
+        None => format!("notify.{}", kind.key()),
     };
-    let v = match person {
-        Some(p) => get(format!("person.{p}.notify.{}", kind.key()))?,
-        None => get(format!("notify.{}", kind.key()))?,
-    };
+    let v: Option<String> = q!("SELECT value FROM settings WHERE key = ?1", key).opt_one(conn).await?;
     Ok(v.as_deref() != Some("off"))
 }
 
-pub fn set_enabled(conn: &Connection, person: i64, kind: Kind, on: bool) -> anyhow::Result<()> {
-    conn.execute(
+pub async fn set_enabled(conn: &mut Conn, person: i64, kind: Kind, on: bool) -> anyhow::Result<()> {
+    q!(
         "INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-        params![format!("person.{person}.notify.{}", kind.key()), if on { "on" } else { "off" }],
-    )?;
+        format!("person.{person}.notify.{}", kind.key()),
+        if on { "on" } else { "off" }
+    )
+    .exec(conn)
+    .await?;
     Ok(())
 }
 
@@ -372,26 +366,36 @@ impl Pusher {
         );
         let targets = self
             .db
-            .call(move |c| {
-                if let Err(e) = crate::notifications::store(c, &k, &t, &b, &u, tag.as_deref()) {
+            .run(async move |c| {
+                if let Err(e) = crate::notifications::store(c, &k, &t, &b, &u, tag.as_deref()).await {
                     tracing::warn!("keeping a notification: {e:#}");
                 }
-                let mut stmt = c.prepare(
+                let rows = q!(
                     "SELECT s.endpoint, s.p256dh, s.auth, s.person_id FROM push_subscriptions s
                      LEFT JOIN people p ON p.id = s.person_id
                      WHERE (?1 IS NULL OR s.person_id = ?1) AND p.removed_at IS NULL",
-                )?;
-                let rows = stmt.query_map([only], |r| {
-                    Ok((
-                        Target { endpoint: r.get(0)?, p256dh: r.get(1)?, auth: r.get(2)? },
-                        r.get::<_, Option<i64>>(3)?,
-                    ))
+                    only
+                )
+                .rows(c)
+                .await
+                .map(|v| {
+                    v.into_iter().map(|r| -> anyhow::Result<_> {
+                        let r = &r;
+                        Ok((
+                            Target { endpoint: r.get(0)?, p256dh: r.get(1)?, auth: r.get(2)? },
+                            r.get::<Option<i64>>(3)?,
+                        ))
+                    })
                 })?;
                 let mut targets = Vec::new();
                 for row in rows {
                     let (t, person) = row?;
                     // Each person's own switches (a test goes out whatever they say).
-                    if kind.map(|k| is_enabled(c, person, k)).transpose()?.unwrap_or(true) {
+                    let wanted = match kind {
+                        Some(k) => is_enabled(c, person, k).await?,
+                        None => true,
+                    };
+                    if wanted {
                         targets.push(t);
                     }
                 }
@@ -421,20 +425,22 @@ impl Pusher {
             let gone = matches!(&result, Err(e) if e.downcast_ref::<Gone>().is_some());
             let error = result.err().map(|e| format!("{e:#}"));
             self.db
-                .call(move |c| {
+                .run(async move |c| {
                     if gone {
                         // The browser unsubscribed or the app was removed: forget the device.
-                        remove_subscription(c, &endpoint)?;
+                        remove_subscription(c, &endpoint).await?;
                     } else if let Some(err) = &error {
-                        c.execute(
-                            "UPDATE push_subscriptions SET last_error = ?1 WHERE endpoint = ?2",
-                            params![err, endpoint],
-                        )?;
+                        q!("UPDATE push_subscriptions SET last_error = ?1 WHERE endpoint = ?2", err, endpoint)
+                            .exec(c)
+                            .await?;
                     } else {
-                        c.execute(
+                        q!(
                             "UPDATE push_subscriptions SET last_ok_at = ?1, last_error = NULL WHERE endpoint = ?2",
-                            params![now_ms(), endpoint],
-                        )?;
+                            now_ms(),
+                            endpoint
+                        )
+                        .exec(c)
+                        .await?;
                     }
                     Ok(())
                 })
@@ -551,57 +557,88 @@ mod tests {
         assert_eq!(a.public_key_b64(), b.public_key_b64());
     }
 
-    #[test]
-    fn subscriptions_are_validated() {
+    #[tokio::test]
+    async fn subscriptions_are_validated() {
         let db = Db::open_memory();
         let ua = "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4";
         let sub = |endpoint: &str, p256dh: &str, auth: &str| Subscription {
             endpoint: endpoint.into(),
             keys: SubscriptionKeys { p256dh: p256dh.into(), auth: auth.into() },
         };
-        db.call_blocking(|c| {
-            let me = crate::people::create(c, true, None, webauthn_rs::prelude::Uuid::new_v4())?;
+        db.run(async |c| {
+            let me = crate::people::create(c, true, None, webauthn_rs::prelude::Uuid::new_v4()).await?;
             assert!(
-                save_subscription(c, &sub("http://web.push.apple.com/1", ua, "BTBZMqHH6r4Tts7J_aSIgg"), "d", me)
+                super::save_subscription(c, &sub("http://web.push.apple.com/1", ua, "BTBZMqHH6r4Tts7J_aSIgg"), "d", me)
+                    .await
                     .is_err()
             );
-            assert!(save_subscription(c, &sub("https://127.0.0.1/1", ua, "BTBZMqHH6r4Tts7J_aSIgg"), "d", me).is_err());
             assert!(
-                save_subscription(
+                super::save_subscription(c, &sub("https://127.0.0.1/1", ua, "BTBZMqHH6r4Tts7J_aSIgg"), "d", me)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                super::save_subscription(
                     c,
                     &sub("https://evil.push.apple.com.example/1", ua, "BTBZMqHH6r4Tts7J_aSIgg"),
                     "d",
                     me
                 )
+                .await
                 .is_err()
             );
             assert!(
-                save_subscription(c, &sub("https://web.push.apple.com/1", "AAAA", "BTBZMqHH6r4Tts7J_aSIgg"), "d", me)
-                    .is_err()
+                super::save_subscription(
+                    c,
+                    &sub("https://web.push.apple.com/1", "AAAA", "BTBZMqHH6r4Tts7J_aSIgg"),
+                    "d",
+                    me
+                )
+                .await
+                .is_err()
             );
-            assert!(save_subscription(c, &sub("https://web.push.apple.com/1", ua, "AAAA"), "d", me).is_err());
-            save_subscription(c, &sub("https://web.push.apple.com/1", ua, "BTBZMqHH6r4Tts7J_aSIgg"), "iPhone", me)?;
-            save_subscription(
+            assert!(
+                super::save_subscription(c, &sub("https://web.push.apple.com/1", ua, "AAAA"), "d", me).await.is_err()
+            );
+            super::save_subscription(
+                c,
+                &sub("https://web.push.apple.com/1", ua, "BTBZMqHH6r4Tts7J_aSIgg"),
+                "iPhone",
+                me,
+            )
+            .await?;
+            super::save_subscription(
                 c,
                 &sub("https://web.push.apple.com/1", ua, "BTBZMqHH6r4Tts7J_aSIgg"),
                 "iPhone again",
                 me,
-            )?;
-            assert_eq!(devices(c, me)?.len(), 1);
+            )
+            .await?;
+            assert_eq!(super::devices(c, me).await?.len(), 1);
             // The endpoint stays with its person: another can't take it over (the security review).
-            let other = crate::people::create(c, false, Some(me), webauthn_rs::prelude::Uuid::new_v4())?;
+            let other = crate::people::create(c, false, Some(me), webauthn_rs::prelude::Uuid::new_v4()).await?;
             assert!(
-                save_subscription(c, &sub("https://web.push.apple.com/1", ua, "BTBZMqHH6r4Tts7J_aSIgg"), "x", other)
-                    .is_err()
+                super::save_subscription(
+                    c,
+                    &sub("https://web.push.apple.com/1", ua, "BTBZMqHH6r4Tts7J_aSIgg"),
+                    "x",
+                    other
+                )
+                .await
+                .is_err()
             );
-            assert_eq!(devices(c, me)?.len(), 1);
-            assert_eq!(devices(c, me + 1)?.len(), 0, "another person's list is their own");
-            assert!(is_enabled(c, Some(me), Kind::Question)?);
-            set_enabled(c, me, Kind::Question, false)?;
-            assert!(!is_enabled(c, Some(me), Kind::Question)?);
-            assert!(is_enabled(c, Some(me + 1), Kind::Question)?, "another person's switches are their own");
+            assert_eq!(super::devices(c, me).await?.len(), 1);
+            assert_eq!(super::devices(c, me + 1).await?.len(), 0, "another person's list is their own");
+            assert!(super::is_enabled(c, Some(me), Kind::Question).await?);
+            super::set_enabled(c, me, Kind::Question, false).await?;
+            assert!(!super::is_enabled(c, Some(me), Kind::Question).await?);
+            assert!(
+                super::is_enabled(c, Some(me + 1), Kind::Question).await?,
+                "another person's switches are their own"
+            );
             Ok(())
         })
+        .await
         .unwrap();
     }
 
@@ -660,16 +697,13 @@ mod tests {
         let auth = [7u8; 16];
         let (p256dh, auth_b64) = (B64.encode(ua_key.public_key().to_sec1_bytes()), B64.encode(auth));
         // Inserted directly: real subscriptions must be https, the stand-in is plain http.
-        db.call_blocking(|c| {
-            assert_eq!(crate::people::create(c, true, None, webauthn_rs::prelude::Uuid::new_v4())?, 1);
+        db.run(async |c| {
+            assert_eq!(crate::people::create(c, true, None, webauthn_rs::prelude::Uuid::new_v4()).await?, 1);
             for id in ["phone", "gone"] {
-                c.execute(
-                    "INSERT INTO push_subscriptions (endpoint, p256dh, auth, device, created_at, person_id) VALUES (?1, ?2, ?3, 'd', 0, 1)",
-                    params![format!("http://{addr}/push/{id}"), p256dh, auth_b64],
-                )?;
+                q!("INSERT INTO push_subscriptions (endpoint, p256dh, auth, device, created_at, person_id) VALUES (?1, ?2, ?3, 'd', 0, 1)", format!("http://{addr}/push/{id}"), p256dh, auth_b64).exec(c).await?;
             }
             Ok(())
-        })
+        }).await
         .unwrap();
 
         let pusher = Pusher::new(db.clone(), Vapid::random(), "mailto:test@example.com");
@@ -687,10 +721,10 @@ mod tests {
             assert_eq!(json["url"], "/q/1");
         }
         // The device the push service no longer knows is forgotten.
-        assert_eq!(db.call_blocking(|c| devices(c, 1)).unwrap().len(), 1);
+        assert_eq!(db.run(async |c| super::devices(c, 1).await).await.unwrap().len(), 1);
 
         // Switched off: nothing is sent.
-        db.call_blocking(|c| set_enabled(c, 1, Kind::Question, false)).unwrap();
+        db.run(async |c| super::set_enabled(c, 1, Kind::Question, false).await).await.unwrap();
         assert_eq!(pusher.send(Kind::Question, &n).await.unwrap(), 0);
         assert_eq!(seen.lock().unwrap().len(), 1);
         assert_eq!(pusher.send_test(1, &n).await.unwrap(), 1);

@@ -1,6 +1,7 @@
 //! Records over MCP and on the pages: tasks, steps, questions and decisions.
 
 use super::*;
+use crate::q;
 
 #[tokio::test]
 async fn an_agent_runs_its_project_over_mcp() {
@@ -274,8 +275,8 @@ async fn a_subagents_model_note_and_links_show() {
     // Its transcript: it runs on Fable, uploads handover.md, and reports back naming N-1.
     s.state
         .db
-        .call(move |c| {
-            let pid: i64 = c.query_row("SELECT id FROM projects WHERE slug = 'vinculum'", [], |r| r.get(0))?;
+        .run(async move |c| {
+            let pid: i64 = q!("SELECT id FROM projects WHERE slug = 'vinculum'").one(c).await?;
             let found = Found {
                 subagent: Some(SubagentInfo {
                     id: "a1b2c3".into(),
@@ -294,7 +295,8 @@ async fn a_subagents_model_note_and_links_show() {
                 }],
                 ..Default::default()
             };
-            crate::sessionlog::store(c, &found, "a1b2c3", "-home-viber-vinculum", "/home/viber/vinculum", Some(pid))?;
+            crate::sessionlog::store(c, &found, "a1b2c3", "-home-viber-vinculum", "/home/viber/vinculum", Some(pid))
+                .await?;
             Ok(())
         })
         .await
@@ -523,10 +525,10 @@ async fn answers_make_scoped_decisions_and_releases_bring_their_tag_button() {
     );
     // Asked in a chat the owner is having: recorded, but no badge (and no push).
     assert!(!call("ask_question", json!({"title": "Now?", "in_chat": true, "urgent": true})).await.0);
-    let before = s.db.call(|c| crate::waiting::count(c)).await.unwrap();
+    let before = s.db.run(async |c| crate::waiting::count(c).await).await.unwrap();
     let (ok, r) = call("ask_question", json!({"title": "Rename it to Atlas?", "in_chat": true})).await;
     assert!(ok, "{r}");
-    assert_eq!(s.db.call(|c| crate::waiting::count(c)).await.unwrap(), before);
+    assert_eq!(s.db.run(async |c| crate::waiting::count(c).await).await.unwrap(), before);
     let dash = s.http.get(s.url("/")).header(COOKIE, &cookie).send().await.unwrap().text().await.unwrap();
     assert!(dash.contains("Asked in chat") && dash.contains("Rename it to Atlas?"), "{dash}");
 
@@ -690,7 +692,7 @@ async fn agents_can_go_ahead_with_a_default_while_a_question_waits() {
     let (ok, _) = mcp_tool(&s, &token, &ms, "ask_question", ask("Second one", true, Some(2))).await;
     assert!(ok);
     // Not in the badge; in its own group on the Dashboard; the question's page says so.
-    assert_eq!(s.db.call(|c| crate::waiting::count(c)).await.unwrap(), 0);
+    assert_eq!(s.db.run(async |c| crate::waiting::count(c).await).await.unwrap(), 0);
     let dash = s.http.get(s.url("/")).header(COOKIE, &cookie).send().await.unwrap().text().await.unwrap();
     assert!(
         dash.contains("Going ahead unless you say otherwise") && dash.contains("going ahead with 2: Icons with labels")
@@ -847,11 +849,7 @@ async fn milestones_steps_and_tasks_are_edited_and_archived_freely() {
     let log: String = s
         .state
         .db
-        .call(|c| {
-            Ok(c.query_row("SELECT group_concat(summary, ' | ') FROM events WHERE kind LIKE 'milestone.%'", [], |r| {
-                r.get(0)
-            })?)
-        })
+        .run(async |c| q!("SELECT group_concat(summary, ' | ') FROM events WHERE kind LIKE 'milestone.%'").one(c).await)
         .await
         .unwrap();
     assert!(log.contains("Step P9.3b archived (Batches): folded into P9.3; moved to P9.3: T-1, N-1"), "{log}");
@@ -1091,7 +1089,8 @@ async fn hello_over_the_api_for_a_session_start_hook() {
     let res = s.http.get(s.url("/api/news")).bearer_auth(&token).send().await.unwrap();
     assert_eq!(res.json::<Value>().await.unwrap()["events"].as_array().unwrap().len(), 0);
     assert_eq!(r["project"]["agent"]["session"], "Vinculum", "{r}");
-    let model: String = s.db.call(|c| Ok(crate::projects::require(c, "vinculum")?.agent.model)).await.unwrap();
+    let model: String =
+        s.db.run(async |c| Ok(crate::projects::require(c, "vinculum").await?.agent.model)).await.unwrap();
     assert_eq!(model, "Opus 5.5");
     // The two parts for hooks: the document alone, then the rest, each under the hook limit.
     let res = s.http.post(s.url("/api/hello")).bearer_auth(&token).json(&json!({"part": "doc"})).send().await.unwrap();
@@ -1281,10 +1280,11 @@ async fn a_question_doesnt_revive_tasks_that_were_put_away() {
     // Blocked on purpose: it's restored, not a blocked task that still says it's archived.
     let (ok, t) = call("update_task", json!({"id": "T-1", "blocked_by": "Q-1"})).await;
     assert!(ok && t["state"] == "blocked", "{t}");
-    let archived =
-        s.db.call(|c| Ok(crate::records::find_str(c, "vinculum/T-1", None)?.str("archived_from").to_owned()))
-            .await
-            .unwrap();
+    let archived = s
+        .db
+        .run(async |c| Ok(crate::records::find_str(c, "vinculum/T-1", None).await?.str("archived_from").to_owned()))
+        .await
+        .unwrap();
     assert_eq!(archived, "");
 }
 

@@ -13,7 +13,9 @@ use super::charts::{self, Series};
 use super::pages::{Nav, nav, render};
 use super::{AppResult, AppState};
 use crate::auth::Actor;
+use crate::q;
 use crate::records::{self, Kind};
+use crate::sql::Conn;
 use crate::tz::Tz;
 use crate::usage::{self, Tokens, short};
 use crate::util::now_ms;
@@ -451,15 +453,15 @@ async fn page(
     let bounds_q = bounds.clone();
     let data = state
         .db
-        .call(move |c| {
-            let projects = crate::projects::list(c)?;
-            let buckets = usage::buckets(c, &bounds_q)?;
-            let per_project = usage::per_project(c, bounds_q[0], bounds_q[bounds_q.len() - 1])?;
-            let today_total = usage::per_project(c, today, end)?;
-            let fortnight = usage::per_project(c, fortnight_from, end)?;
-            let newest: Option<i64> = c.query_row("SELECT max(at) FROM usage", [], |r| r.get(0))?;
-            let week = usage::per_project(c, fortnight_days[7], end)?;
-            let plan = plan_data(c, now, bounds_q[0], bounds_q[bounds_q.len() - 1])?;
+        .run(async move |c| {
+            let projects = crate::projects::list(c).await?;
+            let buckets = usage::buckets(c, &bounds_q).await?;
+            let per_project = usage::per_project(c, bounds_q[0], bounds_q[bounds_q.len() - 1]).await?;
+            let today_total = usage::per_project(c, today, end).await?;
+            let fortnight = usage::per_project(c, fortnight_from, end).await?;
+            let newest: Option<i64> = q!("SELECT max(at) FROM usage").one(c).await?;
+            let week = usage::per_project(c, fortnight_days[7], end).await?;
+            let plan = plan_data(c, now, bounds_q[0], bounds_q[bounds_q.len() - 1]).await?;
             Ok((projects, buckets, per_project, today_total, fortnight, newest, week, plan))
         })
         .await?;
@@ -661,13 +663,13 @@ async fn task_rows(state: &AppState, tz: &Tz, now: i64, days: i64) -> AppResult<
     let (from, to) = (bounds[0], bounds[bounds.len() - 1]);
     let (projects, tasks, records) = state
         .db
-        .call(move |c| {
-            let projects = crate::projects::list(c)?;
-            let tasks = usage::per_task(c, from, to)?;
+        .run(async move |c| {
+            let projects = crate::projects::list(c).await?;
+            let tasks = usage::per_task(c, from, to).await?;
             let mut records = Vec::new();
             for t in &tasks {
                 records.push(match t.task_id {
-                    Some(id) => Some(records::get(c, id)?),
+                    Some(id) => Some(records::get(c, id).await?),
                     None => None,
                 });
             }
@@ -778,29 +780,29 @@ struct PlanData {
     pace: Option<crate::plan::Pace>,
 }
 
-fn plan_data(c: &rusqlite::Connection, now: i64, from: i64, to: i64) -> anyhow::Result<PlanData> {
+async fn plan_data(c: &mut Conn, now: i64, from: i64, to: i64) -> anyhow::Result<PlanData> {
     use crate::plan::{FIVE_HOURS, WEEK};
-    let total = |a: i64, b: i64| -> anyhow::Result<Tokens> {
-        Ok(usage::per_project(c, a, b)?.iter().fold(Tokens::default(), |mut acc, (_, _, t)| {
+    let total = async |c: &mut Conn, a: i64, b: i64| -> anyhow::Result<Tokens> {
+        Ok(usage::per_project(c, a, b).await?.iter().fold(Tokens::default(), |mut acc, (_, _, t)| {
             acc.add(t);
             acc
         }))
     };
-    let latest = crate::plan::latest(c)?;
-    let since = |reset: Option<i64>, len: i64| -> anyhow::Result<Tokens> {
+    let latest = crate::plan::latest(c).await?;
+    let since = async |c: &mut Conn, reset: Option<i64>, len: i64| -> anyhow::Result<Tokens> {
         match reset.filter(|r| *r > now) {
-            Some(r) => total(r - len, now),
+            Some(r) => total(c, r - len, now).await,
             None => Ok(Tokens::default()),
         }
     };
-    let five_now = since(latest.and_then(|s| s.five_reset), FIVE_HOURS)?;
-    let week_now = since(latest.and_then(|s| s.week_reset), WEEK)?;
+    let five_now = since(c, latest.and_then(|s| s.five_reset), FIVE_HOURS).await?;
+    let week_now = since(c, latest.and_then(|s| s.week_reset), WEEK).await?;
     Ok(PlanData {
         latest,
         five_now,
         week_now,
-        samples: crate::plan::between(c, from, to)?,
-        pace: crate::plan::week_pace(c, now)?,
+        samples: crate::plan::between(c, from, to).await?,
+        pace: crate::plan::week_pace(c, now).await?,
     })
 }
 

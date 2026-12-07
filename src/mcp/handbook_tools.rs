@@ -48,13 +48,13 @@ impl FlowMcp {
         let outcome = self
             .state
             .db
-            .call(|c| {
+            .run(async |c| {
                 let mut pages = Vec::new();
-                for name in handbook::pages(c)? {
-                    let g = handbook::read(c, &name)?;
+                for name in handbook::pages(c).await? {
+                    let g = handbook::read(c, &name).await?;
                     pages.push(json!({"name": name, "sections": g.sections.iter().map(|s| s.title.clone()).collect::<Vec<_>>(), "size": g.text.len()}));
                 }
-                let other: Vec<String> = handbook::paths(c)?.into_iter().filter(|p| !handbook::is_page(p)).collect();
+                let other: Vec<String> = handbook::paths(c).await?.into_iter().filter(|p| !handbook::is_page(p)).collect();
                 Ok(Outcome::new(json!({"pages": pages, "other_files": other})).summary("handbook"))
             })
             .await;
@@ -72,8 +72,8 @@ impl FlowMcp {
         let outcome = self
             .state
             .db
-            .call(move |c| {
-                let g = handbook::read(c, p.name.trim())?;
+            .run(async move |c| {
+                let g = handbook::read(c, p.name.trim()).await?;
                 let (title, text) = match &p.section {
                     Some(s) => {
                         let i = g.find_section(s).ok_or_else(|| {
@@ -111,7 +111,7 @@ impl FlowMcp {
         let outcome = self
             .state
             .db
-            .call(move |c| {
+            .run(async move |c| {
                 if !consultant {
                     anyhow::bail!("only the consultant edits the handbook (and the owner, on its page); tell the consultant what to change");
                 }
@@ -122,17 +122,17 @@ impl FlowMcp {
                 }
                 let content = match &p.section {
                     Some(s) => {
-                        let g = handbook::read(c, &name)?;
+                        let g = handbook::read(c, &name).await?;
                         let i = g.find_section(s).ok_or_else(|| anyhow::anyhow!("{name} has no section {s:?}"))?;
                         handbook::replace_section(&g, i, &p.text)?
                     }
                     None => p.text.clone(),
                 };
-                let rev = handbook::save(c, &name, p.version.trim(), &content, &author, what).map_err(anyhow::Error::from)?;
-                if let Err(e) = handbook::mirror(c, &data) {
+                let rev = handbook::save(c, &name, p.version.trim(), &content, &author, what).await.map_err(anyhow::Error::from)?;
+                if let Err(e) = handbook::mirror(c, &data).await {
                     tracing::warn!("writing out the handbook: {e:#}");
                 }
-                let version = handbook::read(c, &name).map(|g| g.version()).unwrap_or_default();
+                let version = handbook::read(c, &name).await.map(|g| g.version()).unwrap_or_default();
                 Ok(Outcome::new(json!({"name": name, "rev": rev, "version": version}))
                     .summary(format!("handbook {name}: {what} (rev {rev})")))
             })

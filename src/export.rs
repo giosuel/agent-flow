@@ -6,19 +6,17 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
-use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
 
 use crate::records::{self, Kind, Record};
+use crate::sql::Conn;
 use crate::util::fmt_utc;
 
 /// Exports from the database at `db_path`, opened read-only: the program that runs it never
 /// migrates it, so it can run beside the server, and during an install before the old server stops.
-pub fn export_from(db_path: &Path, dir: &Path) -> anyhow::Result<usize> {
-    let conn =
-        Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
-    conn.busy_timeout(std::time::Duration::from_secs(10))?;
-    export(&conn, dir)
+pub async fn export_from(db_path: &Path, dir: &Path) -> anyhow::Result<usize> {
+    let mut conn = crate::db::connect(db_path, true).await?;
+    export(&mut conn, dir).await
 }
 
 fn record_md(out: &mut String, r: &Record) {
@@ -50,7 +48,7 @@ fn record_md(out: &mut String, r: &Record) {
 }
 
 /// One project as Markdown: its details, milestones and every record by kind.
-pub fn project_md(conn: &Connection, p: &crate::projects::Project) -> anyhow::Result<String> {
+pub async fn project_md(conn: &mut Conn, p: &crate::projects::Project) -> anyhow::Result<String> {
     let mut out = String::new();
     let _ = writeln!(out, "# {}\n", p.name);
     if !p.description.is_empty() {
@@ -62,7 +60,7 @@ pub fn project_md(conn: &Connection, p: &crate::projects::Project) -> anyhow::Re
         }
     }
     out.push('\n');
-    let ms = crate::projects::milestones(conn, p.id)?;
+    let ms = crate::projects::milestones(conn, p.id).await?;
     if !ms.is_empty() {
         out.push_str("## Milestones\n\n");
         for m in &ms {
@@ -71,7 +69,7 @@ pub fn project_md(conn: &Connection, p: &crate::projects::Project) -> anyhow::Re
         }
         out.push('\n');
     }
-    let all = records::query(conn, &records::Query { project_id: Some(p.id), limit: 0, ..Default::default() })?;
+    let all = records::query(conn, &records::Query { project_id: Some(p.id), limit: 0, ..Default::default() }).await?;
     for kind in Kind::ALL {
         let mut list: Vec<&Record> = all.iter().filter(|r| r.kind == kind).collect();
         if list.is_empty() {
@@ -87,12 +85,12 @@ pub fn project_md(conn: &Connection, p: &crate::projects::Project) -> anyhow::Re
 }
 
 /// Writes every project's Markdown; returns how many.
-pub fn export(conn: &Connection, dir: &Path) -> anyhow::Result<usize> {
+pub async fn export(conn: &mut Conn, dir: &Path) -> anyhow::Result<usize> {
     std::fs::create_dir_all(dir)?;
-    let list = crate::projects::list(conn)?;
+    let list = crate::projects::list(conn).await?;
     for p in &list {
         let tmp = dir.join(format!(".{}.md.tmp", p.slug));
-        std::fs::write(&tmp, project_md(conn, p)?)?;
+        std::fs::write(&tmp, project_md(conn, p).await?)?;
         std::fs::rename(&tmp, dir.join(format!("{}.md", p.slug)))?;
     }
     Ok(list.len())
@@ -102,13 +100,13 @@ pub fn export(conn: &Connection, dir: &Path) -> anyhow::Result<usize> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn every_project_becomes_a_markdown_file() {
+    #[tokio::test]
+    async fn every_project_becomes_a_markdown_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("flow.db");
-        let db = crate::db::Db::open(&path).unwrap();
-        db.call_blocking(|c| {
-            let p = crate::projects::create(c, "vinculum", "Vinculum", "t")?;
+        let db = crate::db::Db::open(&path).await.unwrap();
+        db.run(async |c| {
+            let p = crate::projects::create(c, "vinculum", "Vinculum", "t").await?;
             records::create(
                 c,
                 p.id,
@@ -119,12 +117,14 @@ mod tests {
                     body: "Fits 11 categories.".into(),
                     ..Default::default()
                 },
-            )?;
+            )
+            .await?;
             Ok(())
         })
+        .await
         .unwrap();
         let out = dir.path().join("export");
-        assert_eq!(export_from(&path, &out).unwrap(), 1);
+        assert_eq!(export_from(&path, &out).await.unwrap(), 1);
         let md = std::fs::read_to_string(out.join("vinculum.md")).unwrap();
         assert!(md.starts_with("# Vinculum") && md.contains("Tabs on the left (current)") && md.contains("Fits 11"));
         assert!(std::fs::read_dir(&out).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().starts_with('.')));

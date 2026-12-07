@@ -11,12 +11,13 @@
 use std::collections::HashMap;
 
 use anyhow::bail;
-use rusqlite::{Connection, params};
 use serde::Serialize;
 use serde_json::Value;
 
 use crate::projects;
+use crate::q;
 use crate::records::{self, Record};
+use crate::sql::{Conn, Row};
 
 /// No call from the agent for this long: it's away, and the clock stops. An hour, so waiting on a
 /// subagent counts (Imaginarium's agent, 2026-11-12: "I often wait over 30 minutes").
@@ -25,8 +26,8 @@ pub const AWAY_AFTER: i64 = 60 * 60_000;
 type Span = (i64, i64);
 
 /// When the task was in doing, from its revisions.
-pub fn doing_spans(conn: &Connection, task: &Record, now: i64) -> anyhow::Result<Vec<Span>> {
-    let mut revs = records::revisions(conn, task.id)?;
+pub async fn doing_spans(conn: &mut Conn, task: &Record, now: i64) -> anyhow::Result<Vec<Span>> {
+    let mut revs = records::revisions(conn, task.id).await?;
     revs.sort_by_key(|r| r.rev);
     let mut spans = Vec::new();
     let mut since: Option<i64> = None;
@@ -49,23 +50,37 @@ pub fn doing_spans(conn: &Connection, task: &Record, now: i64) -> anyhow::Result
 
 /// When the project's agent was around: each of its calls counts for an hour, and a build or test
 /// it ran (`flow time`, a build server job) for as long as it ran.
-pub fn present_spans(conn: &Connection, slug: &str, from: i64, to: i64) -> anyhow::Result<Vec<Span>> {
-    let mut stmt = conn.prepare(
+pub async fn present_spans(conn: &mut Conn, slug: &str, from: i64, to: i64) -> anyhow::Result<Vec<Span>> {
+    let mut spans: Vec<Span> = q!(
         "SELECT at FROM log WHERE project = ?1 AND actor_kind = 'project' AND at >= ?2 AND at <= ?3 ORDER BY at",
-    )?;
-    let mut spans: Vec<Span> = stmt
-        .query_map(params![slug, from - AWAY_AFTER, to], |r| r.get::<_, i64>(0))?
-        .map(|r| r.map(|at| (at, at + AWAY_AFTER)))
-        .collect::<Result<_, _>>()?;
-    let mut stmt = conn.prepare(
+        slug,
+        from - AWAY_AFTER,
+        to
+    )
+    .col::<i64>(conn)
+    .await
+    .map(|v| v.into_iter().map(anyhow::Ok))?
+    .map(|r| r.map(|at| (at, at + AWAY_AFTER)))
+    .collect::<Result<_, _>>()?;
+    let runs: Vec<Span> = q!(
         "SELECT t.at - t.wall_ms, t.at FROM timings t JOIN projects p ON p.id = t.project_id
          WHERE p.slug = ?1 AND t.at >= ?2 AND t.at - t.wall_ms <= ?3
          UNION ALL
          SELECT j.started_at, coalesce(j.finished_at, ?3) FROM remote_jobs j JOIN projects p ON p.id = j.project_id
          WHERE p.slug = ?1 AND j.started_at IS NOT NULL AND coalesce(j.finished_at, ?3) >= ?2 AND j.started_at <= ?3",
-    )?;
-    let runs: Vec<Span> =
-        stmt.query_map(params![slug, from, to], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+        slug,
+        from,
+        to
+    )
+    .rows(conn)
+    .await
+    .map(|v| {
+        v.into_iter().map(|r| -> anyhow::Result<_> {
+            let r = &r;
+            Ok((r.get(0)?, r.get(1)?))
+        })
+    })?
+    .collect::<Result<_, _>>()?;
     spans.extend(runs);
     spans.sort_unstable();
     let mut out: Vec<Span> = Vec::new();
@@ -103,11 +118,11 @@ pub struct Times {
     pub raw_ms: HashMap<i64, i64>,
 }
 
-pub fn times_of(conn: &Connection, slug: &str, tasks: &[&Record], now: i64) -> anyhow::Result<Times> {
+pub async fn times_of(conn: &mut Conn, slug: &str, tasks: &[&Record], now: i64) -> anyhow::Result<Times> {
     let mut per: Vec<(i64, Vec<Span>)> = Vec::new();
     let (mut lo, mut hi) = (i64::MAX, i64::MIN);
     for t in tasks {
-        let spans = doing_spans(conn, t, now)?;
+        let spans = doing_spans(conn, t, now).await?;
         if let (Some(f), Some(l)) = (spans.first(), spans.last()) {
             lo = lo.min(f.0);
             hi = hi.max(l.1);
@@ -119,7 +134,7 @@ pub fn times_of(conn: &Connection, slug: &str, tasks: &[&Record], now: i64) -> a
         apply_overrides(tasks, &mut out);
         return Ok(out);
     }
-    let present = present_spans(conn, slug, lo, hi)?;
+    let present = present_spans(conn, slug, lo, hi).await?;
     let per: Vec<(i64, Vec<Span>)> = per.into_iter().map(|(id, s)| (id, intersect(&s, &present))).collect();
     for (id, spans) in &per {
         out.raw_ms.insert(*id, spans.iter().map(|s| s.1 - s.0).sum());
@@ -158,13 +173,13 @@ fn apply_overrides(tasks: &[&Record], out: &mut Times) {
 }
 
 /// The times of one step (or a milestone's own tasks).
-pub fn step_times(conn: &Connection, step_id: i64, now: i64) -> anyhow::Result<(Times, i64)> {
-    let m = projects::get_milestone(conn, step_id)?;
-    let p = projects::get_by_id(conn, m.project_id)?;
-    let tasks = crate::steps::tasks_of(conn, step_id)?;
+pub async fn step_times(conn: &mut Conn, step_id: i64, now: i64) -> anyhow::Result<(Times, i64)> {
+    let m = projects::get_milestone(conn, step_id).await?;
+    let p = projects::get_by_id(conn, m.project_id).await?;
+    let tasks = crate::steps::tasks_of(conn, step_id).await?;
     let counted: Vec<&Record> = tasks.iter().filter(|t| t.state != "skipped").collect();
     let est: i64 = counted.iter().map(|t| estimate_min(t)).sum();
-    Ok((times_of(conn, &p.slug, &counted, now)?, est))
+    Ok((times_of(conn, &p.slug, &counted, now).await?, est))
 }
 
 /// A task's estimate in minutes (older tasks only have the text).
@@ -230,10 +245,10 @@ pub enum On {
     Step(projects::Milestone),
 }
 
-pub fn resolve_on(conn: &Connection, project_id: i64, slug: &str, on: Option<&str>) -> anyhow::Result<On> {
+pub async fn resolve_on(conn: &mut Conn, project_id: i64, slug: &str, on: Option<&str>) -> anyhow::Result<On> {
     if let Some(on) = on.map(str::trim).filter(|o| !o.is_empty()) {
         if let Ok(r) = records::RecordRef::parse(on)
-            && let Some(rec) = records::try_find(conn, &r, Some(slug))?
+            && let Some(rec) = records::try_find(conn, &r, Some(slug)).await?
         {
             if rec.project_id != project_id {
                 bail!("{} belongs to another project", rec.ref_id);
@@ -246,11 +261,12 @@ pub fn resolve_on(conn: &Connection, project_id: i64, slug: &str, on: Option<&st
                 conn,
                 &records::RecordRef { project: Some(slug.into()), kind: records::Kind::Pr, number: n },
                 None,
-            )?
+            )
+            .await?
         {
             return Ok(On::Record(rec));
         }
-        return Ok(On::Step(projects::find_milestone(conn, project_id, on)?));
+        return Ok(On::Step(projects::find_milestone(conn, project_id, on).await?));
     }
     let doing = records::query(
         conn,
@@ -260,11 +276,13 @@ pub fn resolve_on(conn: &Connection, project_id: i64, slug: &str, on: Option<&st
             states: vec!["doing".into()],
             ..Default::default()
         },
-    )?;
+    )
+    .await?;
     if doing.len() == 1 {
         return Ok(On::Record(doing.into_iter().next().unwrap()));
     }
-    let active: Vec<projects::Milestone> = projects::milestones(conn, project_id)?
+    let active: Vec<projects::Milestone> = projects::milestones(conn, project_id)
+        .await?
         .into_iter()
         .filter(|m| m.state == "active" && m.parent_id.is_some())
         .collect();
@@ -274,7 +292,7 @@ pub fn resolve_on(conn: &Connection, project_id: i64, slug: &str, on: Option<&st
     bail!("say what it's on (--on): a task (T-12), a step (P9.3d) or a PR (#58)")
 }
 
-pub fn add(conn: &Connection, project_id: i64, on: &On, t: &NewTiming, actor: &str) -> anyhow::Result<Timing> {
+pub async fn add(conn: &mut Conn, project_id: i64, on: &On, t: &NewTiming<'_>, actor: &str) -> anyhow::Result<Timing> {
     let what = t.what.trim();
     if what.is_empty() || what.chars().count() > 200 {
         bail!("say what was timed in a line (up to 200 characters), e.g. \"cargo test --workspace\"");
@@ -287,26 +305,8 @@ pub fn add(conn: &Connection, project_id: i64, on: &On, t: &NewTiming, actor: &s
         On::Step(m) => (None, Some(m.id), m.name.clone()),
     };
     let now = crate::util::now_ms();
-    conn.execute(
-        "INSERT INTO timings (project_id, record_id, milestone_id, what, place, wall_ms, cpu_ms, peak_mb, exit_code, note, actor, at, job_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-        params![
-            project_id,
-            rid,
-            mid,
-            crate::activity::redact(what),
-            t.place.trim(),
-            t.wall_ms,
-            t.cpu_ms,
-            t.peak_mb,
-            t.exit_code,
-            crate::activity::redact(t.note.trim()),
-            actor,
-            now,
-            t.job_id
-        ],
-    )?;
-    let id = conn.last_insert_rowid();
+    let id = q!("INSERT INTO timings (project_id, record_id, milestone_id, what, place, wall_ms, cpu_ms, peak_mb, exit_code, note, actor, at, job_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)", project_id, rid, mid, crate::activity::redact(what), t.place.trim(), t.wall_ms, t.cpu_ms, t.peak_mb, t.exit_code, crate::activity::redact(t.note.trim()), actor, now, t.job_id).insert(conn).await?;
     Ok(Timing {
         id,
         what: what.into(),
@@ -322,7 +322,7 @@ pub fn add(conn: &Connection, project_id: i64, on: &On, t: &NewTiming, actor: &s
     })
 }
 
-fn timing_from_row(r: &rusqlite::Row) -> rusqlite::Result<Timing> {
+fn timing_from_row(r: &Row) -> anyhow::Result<Timing> {
     Ok(Timing {
         id: r.get(0)?,
         what: r.get(1)?,
@@ -352,23 +352,30 @@ const TIMING_SELECT: &str = "SELECT t.id, t.what, t.place, t.wall_ms, t.cpu_ms, 
     LEFT JOIN remote_jobs j ON j.id = t.job_id";
 
 /// Timings on one record (a task, a PR), newest first.
-pub fn of_record(conn: &Connection, record_id: i64) -> anyhow::Result<Vec<Timing>> {
-    let mut stmt = conn.prepare(&format!("{TIMING_SELECT} WHERE t.record_id = ?1 ORDER BY t.at DESC LIMIT 50"))?;
-    let rows = stmt.query_map([record_id], timing_from_row)?;
-    Ok(rows.collect::<Result<_, _>>()?)
+pub async fn of_record(conn: &mut Conn, record_id: i64) -> anyhow::Result<Vec<Timing>> {
+    let rows = q!(format!("{TIMING_SELECT} WHERE t.record_id = ?1 ORDER BY t.at DESC LIMIT 50"), record_id)
+        .rows(conn)
+        .await
+        .map(|v| v.into_iter().map(|r| timing_from_row(&r)))?;
+    rows.collect::<Result<_, _>>()
 }
 
 /// Timings of a step: on it, on its tasks, and on the PRs that carry its tasks out.
-pub fn of_step(conn: &Connection, step_id: i64) -> anyhow::Result<Vec<Timing>> {
-    let mut stmt = conn.prepare(&format!(
-        "{TIMING_SELECT} WHERE t.milestone_id = ?1
+pub async fn of_step(conn: &mut Conn, step_id: i64) -> anyhow::Result<Vec<Timing>> {
+    let rows = q!(
+        format!(
+            "{TIMING_SELECT} WHERE t.milestone_id = ?1
             OR t.record_id IN (SELECT id FROM records WHERE kind = 'task' AND milestone_id = ?1)
             OR t.record_id IN (SELECT l.from_id FROM links l JOIN records x ON x.id = l.to_id
                                WHERE l.relation = 'implements' AND x.kind = 'task' AND x.milestone_id = ?1)
          ORDER BY t.at DESC LIMIT 100"
-    ))?;
-    let rows = stmt.query_map([step_id], timing_from_row)?;
-    Ok(rows.collect::<Result<_, _>>()?)
+        ),
+        step_id
+    )
+    .rows(conn)
+    .await
+    .map(|v| v.into_iter().map(|r| timing_from_row(&r)))?;
+    rows.collect::<Result<_, _>>()
 }
 
 /// A timing as a page shows it.
@@ -460,53 +467,44 @@ mod tests {
     use crate::db::Db;
     use crate::records::{Kind, NewRecord};
 
-    #[test]
-    fn overlaps_count_once_and_away_stops_the_clock() {
+    #[tokio::test]
+    async fn overlaps_count_once_and_away_stops_the_clock() {
         let db = Db::open_memory();
-        db.call_blocking(|c| {
-            let p = crate::projects::create(c, "lumen", "Lumen", "owner")?;
-            let new = |t: &str| records::create(c, p.id, "lumen", NewRecord { kind: Some(Kind::Task), title: t.into(), ..Default::default() });
-            let (a, b) = (new("A")?, new("B")?);
+        db.run(async |c| {
+            let p = crate::projects::create(c, "lumen", "Lumen", "owner").await?;
+            let new = async |c: &mut crate::sql::Conn, t: &str| records::create(c, p.id, "lumen", NewRecord { kind: Some(Kind::Task), title: t.into(), ..Default::default() }).await;
+            let (a, b) = (new(c, "A").await?, new(c, "B").await?);
             let min = 60_000;
             // A in doing 0–60 min, B 30–90 min (minutes from t0).
             let t0 = 1_000_000_000_000;
-            let set = |id: i64, rev: i64, at: i64, state: &str| {
-                c.execute(
-                    "INSERT INTO revisions (record_id, rev, at, author, changes, note) VALUES (?1, ?2, ?3, 'lumen', ?4, '')",
-                    params![id, rev, at, serde_json::json!({"state": state}).to_string()],
-                )
+            let set = async |c: &mut crate::sql::Conn, id: i64, rev: i64, at: i64, state: &str| {
+                q!("INSERT INTO revisions (record_id, rev, at, author, changes, note) VALUES (?1, ?2, ?3, 'lumen', ?4, '')", id, rev, at, serde_json::json!({"state": state}).to_string()).exec(c).await
             };
-            set(a.id, 2, t0, "doing")?;
-            set(a.id, 3, t0 + 60 * min, "done")?;
-            set(b.id, 2, t0 + 30 * min, "doing")?;
-            set(b.id, 3, t0 + 90 * min, "done")?;
+            set(c, a.id, 2, t0, "doing").await?;
+            set(c, a.id, 3, t0 + 60 * min, "done").await?;
+            set(c, b.id, 2, t0 + 30 * min, "doing").await?;
+            set(c, b.id, 3, t0 + 90 * min, "done").await?;
             // The agent calls every 10 minutes from 0 to 50, then not until 80.
             for m in [0, 10, 20, 30, 40, 50, 80] {
-                c.execute(
-                    "INSERT INTO log (at, actor_kind, actor, project, via, action, summary) VALUES (?1, 'project', 'lumen', 'lumen', 'mcp', 'write', 'x')",
-                    [t0 + m * min],
-                )?;
+                q!("INSERT INTO log (at, actor_kind, actor, project, via, action, summary) VALUES (?1, 'project', 'lumen', 'lumen', 'mcp', 'write', 'x')", t0 + m * min).exec(c).await?;
             }
-            let (a, b) = (records::get(c, a.id)?, records::get(c, b.id)?);
-            let t = times_of(c, "lumen", &[&a, &b], t0 + 200 * min)?;
+            let (a, b) = (records::get(c, a.id).await?, records::get(c, b.id).await?);
+            let t = super::times_of(c, "lumen", &[&a, &b], t0 + 200 * min).await?;
             // Present 0–140: all of 0–90 counts. A alone 0–30, both 30–60, B alone 60–90.
             assert_eq!(t.total_ms, 90 * min);
             assert_eq!(t.share_ms[&a.id], 45 * min);
             assert_eq!(t.share_ms[&b.id], 45 * min);
             // Only the calls up to 10: present until 70, so 70–90 no longer counts…
-            c.execute("DELETE FROM log WHERE at > ?1", [t0 + 10 * min])?;
-            let t = times_of(c, "lumen", &[&a, &b], t0 + 200 * min)?;
+            q!("DELETE FROM log WHERE at > ?1", t0 + 10 * min).exec(c).await?;
+            let t = super::times_of(c, "lumen", &[&a, &b], t0 + 200 * min).await?;
             assert_eq!(t.total_ms, 70 * min);
             assert_eq!(t.raw_ms[&b.id], 40 * min);
             // …unless a test it timed ran then.
-            c.execute(
-                "INSERT INTO timings (project_id, what, wall_ms, actor, at) VALUES (?1, 'cargo test', ?2, 'lumen', ?3)",
-                params![p.id, 25 * min, t0 + 95 * min],
-            )?;
-            let t = times_of(c, "lumen", &[&a, &b], t0 + 200 * min)?;
+            q!("INSERT INTO timings (project_id, what, wall_ms, actor, at) VALUES (?1, 'cargo test', ?2, 'lumen', ?3)", p.id, 25 * min, t0 + 95 * min).exec(c).await?;
+            let t = super::times_of(c, "lumen", &[&a, &b], t0 + 200 * min).await?;
             assert_eq!(t.total_ms, 90 * min);
             Ok(())
-        })
+        }).await
         .unwrap();
     }
 

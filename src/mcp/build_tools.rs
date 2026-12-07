@@ -52,12 +52,13 @@ impl FlowMcp {
         let outcome = self
             .state
             .db
-            .call(move |c| {
+            .run(async move |c| {
                 let project = match &a {
                     crate::auth::Actor::Project { project_id, .. } if !p.all => Some(*project_id),
                     _ => None,
                 };
-                let v = crate::usage_report::report(c, project, crate::util::now_ms(), &crate::tz::Tz::default())?;
+                let v =
+                    crate::usage_report::report(c, project, crate::util::now_ms(), &crate::tz::Tz::default()).await?;
                 Ok(Outcome::new(v).summary("usage"))
             })
             .await;
@@ -76,13 +77,13 @@ impl FlowMcp {
         let outcome = self
             .state
             .db
-            .call(move |c| {
-                let project = target_project(c, &a, p.project.as_deref(), false)?;
-                let mut list = records::query(c, &records::Query { project_id: Some(project.id), kinds: vec![Kind::Build], limit: 30, ..Default::default() })?;
+            .run(async move |c| {
+                let project = target_project(c, &a, p.project.as_deref(), false).await?;
+                let mut list = records::query(c, &records::Query { project_id: Some(project.id), kinds: vec![Kind::Build], limit: 30, ..Default::default() }).await?;
                 list.sort_by_key(|r| std::cmp::Reverse(r.number));
                 let mut out = Vec::new();
                 for r in list {
-                    let feedback: Vec<Value> = records::links_of(c, &r)?
+                    let feedback: Vec<Value> = records::links_of(c, &r).await?
                         .into_iter()
                         .filter(|l| l.relation == "feedback_on" && !l.outgoing)
                         .map(|l| json!({"id": l.other.ref_id, "feature": l.other.title, "verdict": l.other.state, "owner_words": l.other.str("owner_words")}))
@@ -107,9 +108,9 @@ impl FlowMcp {
         let outcome = self
             .state
             .db
-            .call(move |c| {
-                let tx = c.transaction()?;
-                let r = writable(&tx, &a, &p.id)?;
+            .run(async move |c| {
+                let mut tx = crate::sql::tx(c).await?;
+                let r = writable(&mut tx, &a, &p.id).await?;
                 if r.kind != Kind::Build {
                     anyhow::bail!("{} isn't a build", r.ref_id);
                 }
@@ -129,9 +130,9 @@ impl FlowMcp {
                 if p.withdraw {
                     data.insert("ready_for_feedback".into(), false.into());
                 }
-                let (r, _) = records::update(&tx, &r, &a.name(), records::Patch { state, data, ..Default::default() })?;
-                let name = crate::projects::get_by_id(&tx, r.project_id)?.name;
-                tx.commit()?;
+                let (r, _) = records::update(&mut tx, &r, &a.name(), records::Patch { state, data, ..Default::default() }).await?;
+                let name = crate::projects::get_by_id(&mut tx, r.project_id).await?.name;
+                tx.commit().await?;
                 Ok((Outcome::new(json!({"id": r.ref_id, "state": r.state, "ready_for_feedback": r.data.get("ready_for_feedback")}))
                     .summary(format!("build {} updated", r.short_id()))
                     .project(r.project.clone())

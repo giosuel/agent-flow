@@ -12,6 +12,7 @@ use super::{AppError, AppResult, AppState};
 use crate::auth::Actor;
 use crate::markdown;
 use crate::projects;
+use crate::q;
 use crate::records::Record;
 use crate::tz::Tz;
 
@@ -89,23 +90,23 @@ async fn step(
 ) -> AppResult<Response> {
     let page = state
         .db
-        .call(move |c| {
-            let Some(p) = projects::get(c, &slug)? else { return Ok(None) };
-            let Ok(m) = projects::get_milestone(c, id) else { return Ok(None) };
+        .run(async move |c| {
+            let Some(p) = projects::get(c, &slug).await? else { return Ok(None) };
+            let Ok(m) = projects::get_milestone(c, id).await else { return Ok(None) };
             if m.project_id != p.id {
                 return Ok(None);
             }
             let parent = match m.parent_id {
-                Some(pid) => projects::get_milestone(c, pid)?.name,
+                Some(pid) => projects::get_milestone(c, pid).await?.name,
                 None => String::new(),
             };
-            let tasks: Vec<Record> = crate::steps::tasks_of(c, m.id)?;
+            let tasks: Vec<Record> = crate::steps::tasks_of(c, m.id).await?;
             let now = crate::util::now_ms();
-            let (times, _) = crate::times::step_times(c, m.id, now)?;
-            let timings = crate::times::of_step(c, m.id)?;
+            let (times, _) = crate::times::step_times(c, m.id, now).await?;
+            let timings = crate::times::of_step(c, m.id).await?;
             let from = m.started_at.unwrap_or(i64::MAX);
             let to = m.closed_at.unwrap_or(now);
-            let all = crate::records::query(c, &crate::records::Query { project_id: Some(p.id), limit: 0, ..Default::default() })?;
+            let all = crate::records::query(c, &crate::records::Query { project_id: Some(p.id), limit: 0, ..Default::default() }).await?;
             let decisions: Vec<Link> = all
                 .iter()
                 .filter(|r| r.kind == crate::records::Kind::Decision && r.state != "archived")
@@ -125,13 +126,10 @@ async fn step(
             // Still with the owner: the step's PRs not merged yet, and what's open to test from its time.
             let ids: Vec<i64> = tasks.iter().map(|t| t.id).collect();
             let mut with_owner = Vec::new();
-            let mut stmt = c.prepare(
-                "SELECT DISTINCT l.from_id FROM links l JOIN records r ON r.id = l.from_id
-                 WHERE l.relation = 'implements' AND r.kind = 'pr' AND r.state = 'open' AND l.to_id IN (SELECT value FROM json_each(?1))",
-            )?;
-            let prs: Vec<i64> = stmt.query_map([serde_json::to_string(&ids)?], |r| r.get(0))?.collect::<Result<_, _>>()?;
+            let prs: Vec<i64> = q!("SELECT DISTINCT l.from_id FROM links l JOIN records r ON r.id = l.from_id
+                 WHERE l.relation = 'implements' AND r.kind = 'pr' AND r.state = 'open' AND l.to_id IN (SELECT value FROM json_each(?1))", serde_json::to_string(&ids)?).col(c).await.map(|v| v.into_iter().map(anyhow::Ok))?.collect::<Result<_, _>>()?;
             for id in prs {
-                let pr = crate::records::get(c, id)?;
+                let pr = crate::records::get(c, id).await?;
                 with_owner.push(Link { short: format!("#{}", pr.number), url: pr.url(), title: pr.title.clone(), sub: "to merge".into() });
             }
             let tests = all
@@ -148,20 +146,21 @@ async fn step(
                 let strs = |k: &str| -> Vec<String> {
                     r[k].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect()).unwrap_or_default()
                 };
-                let reports = strs("reports")
-                    .into_iter()
-                    .map(|x| {
-                        if x.starts_with("https://") {
-                            return (x.clone(), x);
-                        }
-                        let url = crate::records::RecordRef::parse(&x)
-                            .ok()
-                            .and_then(|rr| crate::records::try_find(c, &rr, Some(&p.slug)).ok().flatten())
-                            .filter(|rec| rec.project_id == p.id)
-                            .map(|rec| (format!("{} {}", rec.short_id(), rec.title), rec.url()));
-                        url.unwrap_or((x, String::new()))
-                    })
-                    .collect();
+                let mut reports = Vec::new();
+                for x in strs("reports") {
+                    if x.starts_with("https://") {
+                        reports.push((x.clone(), x));
+                        continue;
+                    }
+                    let found = match crate::records::RecordRef::parse(&x) {
+                        Ok(rr) => crate::records::try_find(c, &rr, Some(&p.slug)).await.ok().flatten(),
+                        Err(_) => None,
+                    };
+                    let url = found
+                        .filter(|rec| rec.project_id == p.id)
+                        .map(|rec| (format!("{} {}", rec.short_id(), rec.title), rec.url()));
+                    reports.push(url.unwrap_or((x, String::new())));
+                }
                 let n = |st: &str| tasks.iter().filter(|t| t.state == st).count();
                 let open = tasks.iter().filter(|t| crate::steps::OPEN.contains(&t.state.as_str())).count();
                 Some(ReviewView {
@@ -185,7 +184,7 @@ async fn step(
                 .map(|r| Link { short: r.short_id(), url: r.url(), title: r.title.clone(), sub: r.str("category").to_owned() })
                 .collect();
             // The record ids its summary mentions (D-271).
-            let mentions = markdown::Mentions::load(c, Some(&p.slug), &[&m.summary])?;
+            let mentions = markdown::Mentions::load(c, Some(&p.slug), &[&m.summary]).await?;
             Ok(Some((p, m, parent, tasks, (times, timings, decisions, follow_ups, with_owner, review, notes, mentions))))
         })
         .await?

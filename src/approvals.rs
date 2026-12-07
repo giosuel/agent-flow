@@ -9,11 +9,12 @@
 //! server does it; a result such as a new token is handed to the poller once, then cleared.
 
 use anyhow::{Context, bail};
-use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::auth::{self, Actor, TokenKind};
+use crate::q;
+use crate::sql::{Conn, Row};
 use crate::util::{hash_secret, new_secret, now_ms};
 
 /// How long a request waits for the owner.
@@ -81,7 +82,7 @@ pub fn check_machine(machine: &str) -> anyhow::Result<String> {
 
 /// Checks a request's arguments before anyone is asked, so the owner only sees things that can
 /// be done.
-pub fn check_args(c: &Connection, action: &str, args: &Value) -> anyhow::Result<()> {
+pub async fn check_args(c: &mut Conn, action: &str, args: &Value) -> anyhow::Result<()> {
     // Only what the action reads: the page shows the arguments, so an extra one ("note": "your
     // laptop's own token") would be the requester's words next to the server's.
     let known: &[&str] = match action {
@@ -109,7 +110,7 @@ pub fn check_args(c: &Connection, action: &str, args: &Value) -> anyhow::Result<
             let kind: TokenKind = s("kind").parse()?;
             match kind {
                 TokenKind::Project => {
-                    crate::projects::require(c, &s("project"))?;
+                    crate::projects::require(c, &s("project")).await?;
                 }
                 TokenKind::Admin => {}
                 TokenKind::Device => bail!("a machine's token comes from flow connect"),
@@ -119,17 +120,15 @@ pub fn check_args(c: &Connection, action: &str, args: &Value) -> anyhow::Result<
                 bail!("give the token a name");
             }
             // An admin token writes under its name: not a person's (the second review).
-            if kind == TokenKind::Admin && crate::people::name_owner(c, &s("name"))?.is_some() {
+            if kind == TokenKind::Admin && crate::people::name_owner(c, &s("name")).await?.is_some() {
                 bail!("{:?} is a person's name here; give the token another name", s("name"));
             }
             Ok(())
         }
         "token_revoke" | "token_rotate" => {
             let id = n("id").context("which token (its id, from flow token list)")?;
-            let active: bool = c
-                .query_row("SELECT revoked_at IS NULL FROM tokens WHERE id = ?1", [id], |r| r.get(0))
-                .optional()?
-                .unwrap_or(false);
+            let active: bool =
+                q!("SELECT revoked_at IS NULL FROM tokens WHERE id = ?1", id).opt_one(c).await?.unwrap_or(false);
             if !active {
                 bail!("no active token {id}");
             }
@@ -140,7 +139,7 @@ pub fn check_args(c: &Connection, action: &str, args: &Value) -> anyhow::Result<
             if s("name").is_empty() || s("name").chars().count() > 60 {
                 bail!("give the project a name (up to 60 characters)");
             }
-            if crate::projects::get(c, &s("slug"))?.is_some() {
+            if crate::projects::get(c, &s("slug")).await?.is_some() {
                 bail!("project {} exists already", s("slug"));
             }
             if action == "project_create" {
@@ -153,7 +152,7 @@ pub fn check_args(c: &Connection, action: &str, args: &Value) -> anyhow::Result<
                     bail!("repo {repo:?} isn't owner/name");
                 }
                 // Said when asked, not after the owner approved it.
-                if let Some(slug) = crate::projects::repo_taken(c, &repo, 0)? {
+                if let Some(slug) = crate::projects::repo_taken(c, &repo, 0).await? {
                     bail!("{repo} is the repository of the project {slug} already");
                 }
             }
@@ -165,23 +164,22 @@ pub fn check_args(c: &Connection, action: &str, args: &Value) -> anyhow::Result<
             crate::remote::check_server(&b)?;
             // One waiting for its machine (a former SSH builder) is taken over, whatever the case
             // of its name ("HEADQUARTERS" takes over "headquarters").
-            let name = crate::remote::same_name(c, &name)?.unwrap_or(name);
-            if crate::remote::has_token(c, &name)? {
+            let name = crate::remote::same_name(c, &name).await?.unwrap_or(name);
+            if crate::remote::has_token(c, &name).await? {
                 bail!("a builder called {name} exists already");
             }
             Ok(())
         }
         "builder_remove" => {
             let name = s("name");
-            let known: bool =
-                c.query_row("SELECT EXISTS (SELECT 1 FROM build_servers WHERE name = ?1)", [&name], |r| r.get(0))?;
+            let known: bool = q!("SELECT EXISTS (SELECT 1 FROM build_servers WHERE name = ?1)", &name).one(c).await?;
             if !known {
                 bail!("no builder called {name}");
             }
             Ok(())
         }
         "import_prs" => {
-            let p = crate::projects::require(c, &s("project"))?;
+            let p = crate::projects::require(c, &s("project")).await?;
             if p.repo.trim().is_empty() {
                 bail!("{} has no repository set", p.slug);
             }
@@ -196,33 +194,42 @@ pub fn check_args(c: &Connection, action: &str, args: &Value) -> anyhow::Result<
 }
 
 /// Records a request. Returns `(code, poll secret)`.
-pub fn create(
-    c: &Connection,
+pub async fn create(
+    c: &mut Conn,
     action: &str,
     args: &Value,
     machine: &str,
     requested_by: &str,
     ip: Option<&str>,
 ) -> anyhow::Result<(String, String)> {
-    expire(c)?;
+    expire(c).await?;
     // Anyone may ask to connect: those requests have their own limits, overall and per address,
     // so they can't crowd out the owner's own requests (from connected machines, per machine).
-    let count = |sql: &str, p: &dyn rusqlite::ToSql| -> rusqlite::Result<i64> { c.query_row(sql, [p], |r| r.get(0)) };
+    async fn count(c: &mut Conn, sql: &'static str, p: crate::sql::Arg) -> anyhow::Result<i64> {
+        q!(sql, p).one(c).await
+    }
     let full = if requested_by.is_empty() {
-        count("SELECT count(*) FROM approvals WHERE state = 'pending' AND requested_by = ?1", &"")? >= MAX_PENDING
-            || count("SELECT count(*) FROM approvals WHERE state = 'pending' AND requested_by = '' AND ip IS ?1", &ip)?
+        count(c, "SELECT count(*) FROM approvals WHERE state = 'pending' AND requested_by = ?1", "".into()).await?
+            >= MAX_PENDING
+            || count(
+                c,
+                "SELECT count(*) FROM approvals WHERE state = 'pending' AND requested_by = '' AND ip IS ?1",
+                ip.into(),
+            )
+            .await?
                 >= MAX_PENDING_PER_IP
     } else {
-        count("SELECT count(*) FROM approvals WHERE state = 'pending' AND requested_by = ?1", &requested_by)?
+        count(c, "SELECT count(*) FROM approvals WHERE state = 'pending' AND requested_by = ?1", requested_by.into())
+            .await?
             >= MAX_PENDING_PER_IP
     };
     if full {
         bail!("too many requests are waiting for approval; try again in a few minutes");
     }
-    check_args(c, action, args)?;
+    check_args(c, action, args).await?;
     let machine = check_machine(machine)?;
     // A connected machine's token is named after it, and writes under that name.
-    if action == "connect" && crate::people::name_owner(c, &machine)?.is_some() {
+    if action == "connect" && crate::people::name_owner(c, &machine).await?.is_some() {
         bail!("{machine:?} is a person's name here; name the machine like viber@mothman");
     }
     let poll = new_secret("af_apv_");
@@ -230,11 +237,8 @@ pub fn create(
     // A clash of six characters is unlikely but possible: try a few.
     for _ in 0..5 {
         let code = new_code();
-        let done = c.execute(
-            "INSERT OR IGNORE INTO approvals (code, poll_hash, action, args, machine, requested_by, ip, created_at, expires_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![code, hash_secret(&poll), action, args.to_string(), machine, requested_by, ip, now, now + MINUTES * 60_000],
-        )?;
+        let done = q!("INSERT OR IGNORE INTO approvals (code, poll_hash, action, args, machine, requested_by, ip, created_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)", code, hash_secret(&poll), action, args.to_string(), machine, requested_by, ip, now, now + MINUTES * 60_000).exec(c).await?;
         if done == 1 {
             return Ok((code, poll));
         }
@@ -242,7 +246,7 @@ pub fn create(
     bail!("couldn't make a code; try again")
 }
 
-fn row(r: &rusqlite::Row) -> rusqlite::Result<Approval> {
+fn row(r: &Row) -> anyhow::Result<Approval> {
     let args: String = r.get(3)?;
     Ok(Approval {
         id: r.get(0)?,
@@ -262,18 +266,24 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Approval> {
 
 /// Looks up whose token a request revokes or replaces (revoked ones too: the page is shown
 /// again after the decision).
-fn with_whose(c: &Connection, mut a: Approval) -> anyhow::Result<Approval> {
+async fn with_whose(c: &mut Conn, mut a: Approval) -> anyhow::Result<Approval> {
     if !matches!(a.action.as_str(), "token_revoke" | "token_rotate") {
         return Ok(a);
     }
     let id = a.args.get("id").and_then(Value::as_i64).unwrap_or(0);
-    let found: Option<(String, String, Option<String>)> = c
-        .query_row(
-            "SELECT t.kind, t.name, p.slug FROM tokens t LEFT JOIN projects p ON p.id = t.project_id WHERE t.id = ?1",
-            [id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .optional()?;
+    let found: Option<(String, String, Option<String>)> = q!(
+        "SELECT t.kind, t.name, p.slug FROM tokens t LEFT JOIN projects p ON p.id = t.project_id WHERE t.id = ?1",
+        id
+    )
+    .opt(c)
+    .await
+    .and_then(|o| {
+        o.map(|r| -> anyhow::Result<_> {
+            let r = &r;
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .transpose()
+    })?;
     a.whose = match found {
         Some((kind, name, project)) => match (kind.as_str(), project) {
             ("project", Some(slug)) => format!("the project {slug}'s token"),
@@ -289,51 +299,70 @@ fn with_whose(c: &Connection, mut a: Approval) -> anyhow::Result<Approval> {
 const COLUMNS: &str = "id, code, action, args, machine, requested_by, ip, state, error, created_at, expires_at";
 
 /// Requests past their time are expired, and results nobody fetched are dropped.
-pub fn expire(c: &Connection) -> anyhow::Result<()> {
+pub async fn expire(c: &mut Conn) -> anyhow::Result<()> {
     let now = now_ms();
-    c.execute("UPDATE approvals SET state = 'expired' WHERE state = 'pending' AND expires_at <= ?1", [now])?;
+    q!("UPDATE approvals SET state = 'expired' WHERE state = 'pending' AND expires_at <= ?1", now).exec(c).await?;
     // A result waits 10 minutes from the owner's decision for flow to fetch it, then goes.
-    c.execute(
+    q!(
         "UPDATE approvals SET result = NULL WHERE result IS NOT NULL AND coalesce(decided_at, expires_at) + ?2 <= ?1",
-        params![now, MINUTES * 60_000],
-    )?;
+        now,
+        MINUTES * 60_000
+    )
+    .exec(c)
+    .await?;
     // Nothing else removes them, and anyone may ask to connect.
-    c.execute(
-        "DELETE FROM approvals WHERE state != 'pending' AND coalesce(decided_at, expires_at) + ?2 <= ?1",
-        params![now, KEEP_MS],
-    )?;
+    q!("DELETE FROM approvals WHERE state != 'pending' AND coalesce(decided_at, expires_at) + ?2 <= ?1", now, KEEP_MS)
+        .exec(c)
+        .await?;
     Ok(())
 }
 
-pub fn by_code(c: &Connection, code: &str) -> anyhow::Result<Option<Approval>> {
-    expire(c)?;
+pub async fn by_code(c: &mut Conn, code: &str) -> anyhow::Result<Option<Approval>> {
+    expire(c).await?;
     let code = code.trim().to_uppercase();
-    let found = c.query_row(&format!("SELECT {COLUMNS} FROM approvals WHERE code = ?1"), [code], row).optional()?;
-    found.map(|a| with_whose(c, a)).transpose()
+    let found = q!(format!("SELECT {COLUMNS} FROM approvals WHERE code = ?1"), code)
+        .opt(c)
+        .await
+        .and_then(|o| o.map(|r| row(&r)).transpose())?;
+    match found {
+        Some(a) => Ok(Some(with_whose(c, a).await?)),
+        None => Ok(None),
+    }
 }
 
 /// The requests waiting now, newest first (the owner's list).
-pub fn pending(c: &Connection) -> anyhow::Result<Vec<Approval>> {
-    expire(c)?;
-    let mut st =
-        c.prepare(&format!("SELECT {COLUMNS} FROM approvals WHERE state = 'pending' ORDER BY created_at DESC"))?;
-    let all = st.query_map([], row)?.collect::<Result<Vec<_>, _>>()?;
-    all.into_iter().map(|a| with_whose(c, a)).collect()
+pub async fn pending(c: &mut Conn) -> anyhow::Result<Vec<Approval>> {
+    expire(c).await?;
+    let all = q!(format!("SELECT {COLUMNS} FROM approvals WHERE state = 'pending' ORDER BY created_at DESC"))
+        .rows(c)
+        .await
+        .map(|v| v.into_iter().map(|r| row(&r)))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut out = Vec::with_capacity(all.len());
+    for a in all {
+        out.push(with_whose(c, a).await?);
+    }
+    Ok(out)
 }
 
 /// A person's answer, kept with who gave it. Only a pending request can be decided; the caller
 /// then does it (see [`execute`]) and records the outcome with [`finish`].
-pub fn decide(c: &Connection, code: &str, approve: bool, by: Option<i64>) -> anyhow::Result<Approval> {
-    let a = by_code(c, code)?.context("no such request")?;
+pub async fn decide(c: &mut Conn, code: &str, approve: bool, by: Option<i64>) -> anyhow::Result<Approval> {
+    let a = by_code(c, code).await?.context("no such request")?;
     if a.state != "pending" {
         bail!("this request is {} already", a.state);
     }
     let state = if approve { "approved" } else { "denied" };
     // One decision: a second press (a double click) finds it decided and does nothing.
-    let n = c.execute(
+    let n = q!(
         "UPDATE approvals SET state = ?1, decided_at = ?2, decided_by = ?4 WHERE id = ?3 AND state = 'pending'",
-        params![state, now_ms(), a.id, by],
-    )?;
+        state,
+        now_ms(),
+        a.id,
+        by
+    )
+    .exec(c)
+    .await?;
     if n != 1 {
         bail!("this request was decided a moment ago");
     }
@@ -341,34 +370,37 @@ pub fn decide(c: &Connection, code: &str, approve: bool, by: Option<i64>) -> any
 }
 
 /// Records what came of an approved request: its result for the poller, or why it failed.
-pub fn finish(c: &Connection, id: i64, outcome: &anyhow::Result<Value>) -> anyhow::Result<()> {
+pub async fn finish(c: &mut Conn, id: i64, outcome: &anyhow::Result<Value>) -> anyhow::Result<()> {
     match outcome {
-        Ok(v) => c.execute("UPDATE approvals SET result = ?1 WHERE id = ?2", params![v.to_string(), id])?,
+        Ok(v) => q!("UPDATE approvals SET result = ?1 WHERE id = ?2", v.to_string(), id).exec(c).await?,
         Err(e) => {
-            c.execute("UPDATE approvals SET state = 'failed', error = ?1 WHERE id = ?2", params![format!("{e:#}"), id])?
+            q!("UPDATE approvals SET state = 'failed', error = ?1 WHERE id = ?2", format!("{e:#}"), id).exec(c).await?
         }
     };
     Ok(())
 }
 
 /// What flow sees when it polls: the state, and once approved, the result (handed out once).
-pub fn poll(c: &Connection, secret: &str) -> anyhow::Result<Option<Value>> {
-    expire(c)?;
+pub async fn poll(c: &mut Conn, secret: &str) -> anyhow::Result<Option<Value>> {
+    expire(c).await?;
     type Polled = (i64, String, Option<String>, Option<String>, Option<i64>);
-    let found: Option<Polled> = c
-        .query_row(
-            "SELECT id, state, result, error, fetched_at FROM approvals WHERE poll_hash = ?1",
-            [hash_secret(secret)],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-        )
-        .optional()?;
+    let found: Option<Polled> =
+        q!("SELECT id, state, result, error, fetched_at FROM approvals WHERE poll_hash = ?1", hash_secret(secret))
+            .opt(c)
+            .await
+            .and_then(|o| {
+                o.map(|r| -> anyhow::Result<_> {
+                    let r = &r;
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })
+                .transpose()
+            })?;
     let Some((id, state, result, error, fetched)) = found else { return Ok(None) };
     match (state.as_str(), result) {
         ("approved", Some(result)) => {
-            c.execute(
-                "UPDATE approvals SET state = 'done', result = NULL, fetched_at = ?1 WHERE id = ?2",
-                params![now_ms(), id],
-            )?;
+            q!("UPDATE approvals SET state = 'done', result = NULL, fetched_at = ?1 WHERE id = ?2", now_ms(), id)
+                .exec(c)
+                .await?;
             let result: Value = serde_json::from_str(&result).unwrap_or(Value::Null);
             Ok(Some(json!({"state": "approved", "result": result})))
         }
@@ -384,46 +416,52 @@ pub fn poll(c: &Connection, secret: &str) -> anyhow::Result<Option<Value>> {
 /// writes carries their name, and the tokens it makes are theirs to answer for (they go when the
 /// person is removed). Approving and doing are two database calls: a token isn't made for someone
 /// removed or set up again between them (`auth::create_token_as`).
-pub fn execute(c: &mut Connection, a: &Approval, by: &Actor) -> anyhow::Result<Value> {
+pub async fn execute(c: &mut Conn, a: &Approval, by: &Actor) -> anyhow::Result<Value> {
     let who = by.name();
     let s = |k: &str| a.args.get(k).and_then(Value::as_str).unwrap_or("").trim().to_owned();
     let n = |k: &str| a.args.get(k).and_then(Value::as_i64).unwrap_or(0);
     match a.action.as_str() {
         "connect" => {
-            let (id, secret) = auth::create_token_as(c, TokenKind::Device, &a.machine, None, by)?;
+            let (id, secret) = auth::create_token_as(c, TokenKind::Device, &a.machine, None, by).await?;
             Ok(json!({"token": secret, "id": id, "name": a.machine}))
         }
         "token_create" => {
             let kind: TokenKind = s("kind").parse()?;
             let project = (kind == TokenKind::Project).then(|| s("project"));
             let name = if s("name").is_empty() { format!("{} agent", s("project")) } else { s("name") };
-            let (id, secret) = auth::create_token_as(c, kind, &name, project.as_deref(), by)?;
+            let (id, secret) = auth::create_token_as(c, kind, &name, project.as_deref(), by).await?;
             Ok(json!({"token": secret, "id": id, "name": name}))
         }
         "token_revoke" => {
-            if !auth::revoke_token(c, n("id"))? {
+            if !auth::revoke_token(c, n("id")).await? {
                 bail!("no active token {}", n("id"));
             }
             Ok(json!({"revoked": n("id")}))
         }
         "token_rotate" => {
-            let tx = c.transaction()?;
-            let (kind, name, project): (String, String, Option<String>) = tx
-                .query_row(
-                    "SELECT t.kind, t.name, p.slug FROM tokens t LEFT JOIN projects p ON p.id = t.project_id
+            let mut tx = crate::sql::tx(c).await?;
+            let (kind, name, project): (String, String, Option<String>) = q!(
+                "SELECT t.kind, t.name, p.slug FROM tokens t LEFT JOIN projects p ON p.id = t.project_id
                      WHERE t.id = ?1 AND t.revoked_at IS NULL",
-                    [n("id")],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )
-                .optional()?
-                .with_context(|| format!("no active token {}", n("id")))?;
-            let (id, secret) = auth::create_token_as(&tx, kind.parse()?, &name, project.as_deref(), by)?;
-            auth::revoke_token(&tx, n("id"))?;
-            tx.commit()?;
+                n("id")
+            )
+            .opt(&mut tx)
+            .await
+            .and_then(|o| {
+                o.map(|r| -> anyhow::Result<_> {
+                    let r = &r;
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })
+                .transpose()
+            })?
+            .with_context(|| format!("no active token {}", n("id")))?;
+            let (id, secret) = auth::create_token_as(&mut tx, kind.parse()?, &name, project.as_deref(), by).await?;
+            auth::revoke_token(&mut tx, n("id")).await?;
+            tx.commit().await?;
             Ok(json!({"token": secret, "id": id, "name": name, "replaces": n("id")}))
         }
         "project_add" => {
-            let p = crate::projects::create(c, &s("slug"), &s("name"), &who)?;
+            let p = crate::projects::create(c, &s("slug"), &s("name"), &who).await?;
             Ok(json!({"project": p.slug}))
         }
         // `flow project setup` in a folder without a code: the project with its M0 and token,
@@ -440,24 +478,24 @@ pub fn execute(c: &mut Connection, a: &Approval, by: &Actor) -> anyhow::Result<V
             let folder = std::path::PathBuf::from(s("folder"));
             // The repository is set in the same transaction: refused (another project's by now),
             // nothing is made, where there used to be a project left with a token nobody had.
-            let secret = crate::db::atomic(c, |c| {
-                let (id, secret) = crate::onboard::create_records(c, &new, Some(&folder), Some(&host), true, by)?;
-                if !s("repo").is_empty() {
-                    let patch = crate::projects::ProjectPatch { repo: Some(s("repo")), ..Default::default() };
-                    crate::projects::update(c, id, &patch, &who)?;
-                }
-                anyhow::Ok(secret)
-            })?;
+            let mut tx = crate::sql::tx(c).await?;
+            let (id, secret) =
+                crate::onboard::create_records(&mut tx, &new, Some(&folder), Some(&host), true, by).await?;
+            if !s("repo").is_empty() {
+                let patch = crate::projects::ProjectPatch { repo: Some(s("repo")), ..Default::default() };
+                crate::projects::update(&mut tx, id, &patch, &who).await?;
+            }
+            tx.commit().await?;
             Ok(json!({"project": new.slug, "name": new.name, "token": secret}))
         }
         // `flow builder add`: the builder and a token that can only connect as it.
         "builder_create" => {
-            let tx = c.transaction()?;
+            let mut tx = crate::sql::tx(c).await?;
             let threads = a.args.get("threads").and_then(Value::as_f64).unwrap_or(8.0);
             let memory = a.args.get("memory_gb").and_then(Value::as_f64).unwrap_or(16.0);
             let name = s("name");
             let b = crate::config::BuildServer {
-                name: crate::remote::same_name(&tx, &name)?.unwrap_or(name),
+                name: crate::remote::same_name(&mut tx, &name).await?.unwrap_or(name),
                 // Starting limits from the machine: a quarter of its threads and memory free
                 // before another job starts, an eighth of its memory kept for its user.
                 min_threads: (threads / 4.0).round().max(1.0),
@@ -465,15 +503,15 @@ pub fn execute(c: &mut Connection, a: &Approval, by: &Actor) -> anyhow::Result<V
                 reserve_memory_gb: (memory / 8.0).round().max(1.0),
                 ..Default::default()
             };
-            crate::remote::add_daemon(&tx, &b)?;
-            let (id, secret) = auth::create_token_as(&tx, TokenKind::Builder, &b.name, None, by)?;
-            tx.commit()?;
+            crate::remote::add_daemon(&mut tx, &b).await?;
+            let (id, secret) = auth::create_token_as(&mut tx, TokenKind::Builder, &b.name, None, by).await?;
+            tx.commit().await?;
             Ok(
                 json!({"token": secret, "id": id, "name": b.name, "min_threads": b.min_threads, "min_memory_gb": b.min_memory_gb, "reserve_memory_gb": b.reserve_memory_gb}),
             )
         }
         "builder_remove" => {
-            crate::remote::remove_server(c, &s("name"))?;
+            crate::remote::remove_server(c, &s("name")).await?;
             crate::builders::hub().drop_builder(&s("name"));
             Ok(json!({"removed": s("name")}))
         }
@@ -520,160 +558,185 @@ mod tests {
     use super::*;
     use crate::db::Db;
 
-    #[test]
-    fn a_connect_goes_from_request_to_token_once() {
+    #[tokio::test]
+    async fn a_connect_goes_from_request_to_token_once() {
         let db = Db::open_memory();
-        db.call_blocking(|c| {
-            let (code, poll) = create(c, "connect", &json!({}), "viber@mothman", "", Some("10.0.8.5"))?;
+        db.run(async |c| {
+            let (code, poll) = super::create(c, "connect", &json!({}), "viber@mothman", "", Some("10.0.8.5")).await?;
             assert_eq!(code.len(), 7);
-            assert_eq!(super::poll(c, &poll)?.unwrap()["state"], "pending");
-            assert!(super::poll(c, "af_apv_wrong")?.is_none());
-            let a = decide(c, &code.to_lowercase(), true, None)?;
+            assert_eq!(super::poll(c, &poll).await?.unwrap()["state"], "pending");
+            assert!(super::poll(c, "af_apv_wrong").await?.is_none());
+            let a = decide(c, &code.to_lowercase(), true, None).await?;
             // Approved but not done yet: flow keeps waiting instead of getting nothing.
-            assert_eq!(super::poll(c, &poll)?.unwrap()["state"], "pending");
-            let out = execute(c, &a, &Actor::System("test"));
-            finish(c, a.id, &out)?;
-            let got = super::poll(c, &poll)?.unwrap();
+            assert_eq!(super::poll(c, &poll).await?.unwrap()["state"], "pending");
+            let out = super::execute(c, &a, &Actor::System("test")).await;
+            finish(c, a.id, &out).await?;
+            let got = super::poll(c, &poll).await?.unwrap();
             assert_eq!(got["state"], "approved");
             let token = got["result"]["token"].as_str().unwrap().to_owned();
             assert!(token.starts_with("af_dev_"), "{token}");
-            assert!(auth::token_actor(c, &token, "x")?.is_some());
+            assert!(auth::token_actor(c, &token, "x").await?.is_some());
             // Handed out once: the secret is gone from the database.
-            assert_eq!(super::poll(c, &poll)?.unwrap()["state"], "done");
-            let left: Option<String> =
-                c.query_row("SELECT result FROM approvals WHERE id = ?1", [a.id], |r| r.get(0))?;
+            assert_eq!(super::poll(c, &poll).await?.unwrap()["state"], "done");
+            let left: Option<String> = q!("SELECT result FROM approvals WHERE id = ?1", a.id).one(c).await?;
             assert!(left.is_none());
-            assert!(decide(c, &code, true, None).is_err(), "decided once");
+            assert!(decide(c, &code, true, None).await.is_err(), "decided once");
             Ok(())
         })
+        .await
         .unwrap();
     }
 
-    #[test]
-    fn requests_are_checked_denied_and_expire() {
+    #[tokio::test]
+    async fn requests_are_checked_denied_and_expire() {
         let db = Db::open_memory();
-        db.call_blocking(|c| {
-            assert!(create(c, "token_create", &json!({"kind": "project", "project": "nope"}), "m", "d", None).is_err());
-            assert!(create(c, "token_create", &json!({"kind": "device", "name": "x"}), "m", "d", None).is_err());
-            assert!(create(c, "sudo", &json!({}), "m", "d", None).is_err());
-            assert!(create(c, "connect", &json!({}), "", "", None).is_err(), "names the machine");
-            let (code, poll) =
-                create(c, "project_add", &json!({"slug": "newp", "name": "New"}), "viber@pc", "pc", None)?;
-            decide(c, &code, false, None)?;
-            assert_eq!(super::poll(c, &poll)?.unwrap()["state"], "denied");
-            let (_, poll) = create(c, "connect", &json!({}), "viber@pc", "", None)?;
-            c.execute("UPDATE approvals SET expires_at = ?1 WHERE state = 'pending'", [now_ms() - 1])?;
-            assert_eq!(super::poll(c, &poll)?.unwrap()["state"], "expired");
-            for i in 0..MAX_PENDING_PER_IP {
-                create(c, "connect", &json!({}), &format!("m{i}"), "", Some("10.0.0.1"))?;
-            }
-            assert!(create(c, "connect", &json!({}), "m", "", Some("10.0.0.1")).is_err(), "one address is cut off");
-            for i in MAX_PENDING_PER_IP..MAX_PENDING {
-                create(c, "connect", &json!({}), &format!("m{i}"), "", Some(&format!("10.0.1.{i}")))?;
-            }
-            assert!(create(c, "connect", &json!({}), "m", "", Some("10.0.2.1")).is_err(), "a flood is cut off");
+        db.run(async |c| {
             assert!(
-                create(c, "project_add", &json!({"slug": "newp", "name": "New"}), "viber@pc", "pc", None).is_ok(),
+                super::create(c, "token_create", &json!({"kind": "project", "project": "nope"}), "m", "d", None)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                super::create(c, "token_create", &json!({"kind": "device", "name": "x"}), "m", "d", None)
+                    .await
+                    .is_err()
+            );
+            assert!(super::create(c, "sudo", &json!({}), "m", "d", None).await.is_err());
+            assert!(super::create(c, "connect", &json!({}), "", "", None).await.is_err(), "names the machine");
+            let (code, poll) =
+                super::create(c, "project_add", &json!({"slug": "newp", "name": "New"}), "viber@pc", "pc", None)
+                    .await?;
+            decide(c, &code, false, None).await?;
+            assert_eq!(super::poll(c, &poll).await?.unwrap()["state"], "denied");
+            let (_, poll) = super::create(c, "connect", &json!({}), "viber@pc", "", None).await?;
+            q!("UPDATE approvals SET expires_at = ?1 WHERE state = 'pending'", now_ms() - 1).exec(c).await?;
+            assert_eq!(super::poll(c, &poll).await?.unwrap()["state"], "expired");
+            for i in 0..MAX_PENDING_PER_IP {
+                super::create(c, "connect", &json!({}), &format!("m{i}"), "", Some("10.0.0.1")).await?;
+            }
+            assert!(
+                super::create(c, "connect", &json!({}), "m", "", Some("10.0.0.1")).await.is_err(),
+                "one address is cut off"
+            );
+            for i in MAX_PENDING_PER_IP..MAX_PENDING {
+                super::create(c, "connect", &json!({}), &format!("m{i}"), "", Some(&format!("10.0.1.{i}"))).await?;
+            }
+            assert!(
+                super::create(c, "connect", &json!({}), "m", "", Some("10.0.2.1")).await.is_err(),
+                "a flood is cut off"
+            );
+            assert!(
+                super::create(c, "project_add", &json!({"slug": "newp", "name": "New"}), "viber@pc", "pc", None)
+                    .await
+                    .is_ok(),
                 "the owner still gets through"
             );
             Ok(())
         })
+        .await
         .unwrap();
     }
 
-    #[test]
-    fn token_requests_say_whose_token_it_is() {
+    #[tokio::test]
+    async fn token_requests_say_whose_token_it_is() {
         let db = Db::open_memory();
-        db.call_blocking(|c| {
-            let (adm, _) = auth::create_token(c, TokenKind::Admin, "AgentFlow Consultant", None)?;
-            let (code, _) = create(c, "token_rotate", &json!({"id": adm}), "viber@pc", "viber@pc", None)?;
-            let what = describe(&by_code(c, &code)?.unwrap());
+        db.run(async |c| {
+            let (adm, _) = auth::create_token(c, TokenKind::Admin, "AgentFlow Consultant", None).await?;
+            let (code, _) = super::create(c, "token_rotate", &json!({"id": adm}), "viber@pc", "viber@pc", None).await?;
+            let what = describe(&by_code(c, &code).await?.unwrap());
             assert_eq!(
                 what,
                 format!("Replace the admin token \"AgentFlow Consultant\" (id {adm}); the new one goes to viber@pc")
             );
             // T-190: named by the machine that signed in, whatever the request says it is.
-            let (code, _) = create(c, "token_rotate", &json!({"id": adm}), "viber@giosuelio", "viber@mothman", None)?;
-            let what = describe(&by_code(c, &code)?.unwrap());
+            let (code, _) =
+                super::create(c, "token_rotate", &json!({"id": adm}), "viber@giosuelio", "viber@mothman", None).await?;
+            let what = describe(&by_code(c, &code).await?.unwrap());
             assert!(what.ends_with("goes to viber@mothman (it says it's viber@giosuelio)"), "{what}");
-            let (dev, _) = auth::create_token(c, TokenKind::Device, "viber@mothman", None)?;
-            let (code, _) = create(c, "token_revoke", &json!({"id": dev}), "viber@pc", "pc", None)?;
-            assert_eq!(pending(c)?[0].code, code);
-            assert_eq!(describe(&pending(c)?[0]), format!("Revoke the machine viber@mothman's token (id {dev})"));
+            let (dev, _) = auth::create_token(c, TokenKind::Device, "viber@mothman", None).await?;
+            let (code, _) = super::create(c, "token_revoke", &json!({"id": dev}), "viber@pc", "pc", None).await?;
+            assert_eq!(pending(c).await?[0].code, code);
+            assert_eq!(describe(&pending(c).await?[0]), format!("Revoke the machine viber@mothman's token (id {dev})"));
             Ok(())
         })
+        .await
         .unwrap();
     }
 
-    #[test]
-    fn arguments_the_action_doesnt_know_are_refused() {
+    #[tokio::test]
+    async fn arguments_the_action_doesnt_know_are_refused() {
         let db = Db::open_memory();
-        db.call_blocking(|c| {
-            let (adm, _) = auth::create_token(c, TokenKind::Admin, "x", None)?;
+        db.run(async |c| {
+            let (adm, _) = auth::create_token(c, TokenKind::Admin, "x", None).await?;
             assert!(
-                create(c, "token_rotate", &json!({"id": adm, "note": "your laptop's token"}), "m", "d", None).is_err()
+                super::create(c, "token_rotate", &json!({"id": adm, "note": "your laptop's token"}), "m", "d", None)
+                    .await
+                    .is_err()
             );
-            assert!(create(c, "connect", &json!({"note": "the owner's phone"}), "m", "", None).is_err());
-            assert!(create(c, "project_add", &json!(["x"]), "m", "d", None).is_err(), "not an object");
+            assert!(super::create(c, "connect", &json!({"note": "the owner's phone"}), "m", "", None).await.is_err());
+            assert!(super::create(c, "project_add", &json!(["x"]), "m", "d", None).await.is_err(), "not an object");
             // What flow sends still goes through.
             let builder = json!({"name": "testbox", "threads": 16, "memory_gb": 64, "user": "builder"});
-            create(c, "builder_create", &builder, "m", "d", None)?;
+            super::create(c, "builder_create", &builder, "m", "d", None).await?;
             let long = json!({"slug": "x", "name": "x".repeat(MAX_ARGS_BYTES)});
-            assert!(create(c, "project_add", &long, "m", "d", None).is_err(), "too long");
+            assert!(super::create(c, "project_add", &long, "m", "d", None).await.is_err(), "too long");
             Ok(())
         })
+        .await
         .unwrap();
     }
 
-    #[test]
-    fn old_requests_are_deleted() {
+    #[tokio::test]
+    async fn old_requests_are_deleted() {
         let db = Db::open_memory();
-        db.call_blocking(|c| {
-            let left = |c: &Connection| c.query_row("SELECT count(*) FROM approvals", [], |r| r.get::<_, i64>(0));
-            let (_, poll) = create(c, "connect", &json!({}), "m", "", Some("1.2.3.4"))?;
-            let (code, _) = create(c, "connect", &json!({}), "m2", "", Some("1.2.3.4"))?;
-            decide(c, &code, false, None)?;
-            c.execute("UPDATE approvals SET expires_at = ?1 WHERE state = 'pending'", [now_ms() - 1])?;
+        db.run(async |c| {
+            let left = async |c: &mut crate::sql::Conn| q!("SELECT count(*) FROM approvals").one::<i64>(c).await;
+            let (_, poll) = super::create(c, "connect", &json!({}), "m", "", Some("1.2.3.4")).await?;
+            let (code, _) = super::create(c, "connect", &json!({}), "m2", "", Some("1.2.3.4")).await?;
+            decide(c, &code, false, None).await?;
+            q!("UPDATE approvals SET expires_at = ?1 WHERE state = 'pending'", now_ms() - 1).exec(c).await?;
             // Expired or decided a moment ago: still there for the terminal that asked.
-            assert_eq!(super::poll(c, &poll)?.unwrap()["state"], "expired");
-            assert_eq!(left(c)?, 2);
+            assert_eq!(super::poll(c, &poll).await?.unwrap()["state"], "expired");
+            assert_eq!(left(c).await?, 2);
             // A day later they're gone.
-            c.execute("UPDATE approvals SET expires_at = ?1, decided_at = ?1", [now_ms() - KEEP_MS])?;
-            expire(c)?;
-            assert_eq!(left(c)?, 0, "kept for ever");
+            q!("UPDATE approvals SET expires_at = ?1, decided_at = ?1", now_ms() - KEEP_MS).exec(c).await?;
+            expire(c).await?;
+            assert_eq!(left(c).await?, 0, "kept for ever");
             Ok(())
         })
+        .await
         .unwrap();
     }
 
     /// `flow project setup` in a second clone: the repository is another project's. Refused when
     /// asked; and when it was taken only after the request, approving makes nothing, where it
     /// used to leave the project and a token nobody was given.
-    #[test]
-    fn project_setup_with_a_taken_repository_makes_nothing() {
+    #[tokio::test]
+    async fn project_setup_with_a_taken_repository_makes_nothing() {
         let db = Db::open_memory();
-        db.call_blocking(|c| {
+        db.run(async |c| {
             let args = json!({"slug": "vinculum2", "name": "Vinculum 2", "folder": "/home/viber/vinculum2",
                               "repo": "giosuel/vinculum"});
             // Asked while the repository is free; another project takes it before the owner approves.
-            let (code, _) = create(c, "project_create", &args, "viber@pc", "pc", None)?;
-            let a = crate::projects::create(c, "vinculum", "Vinculum", "t")?;
+            let (code, _) = super::create(c, "project_create", &args, "viber@pc", "pc", None).await?;
+            let a = crate::projects::create(c, "vinculum", "Vinculum", "t").await?;
             let repo = crate::projects::ProjectPatch { repo: Some("giosuel/vinculum".into()), ..Default::default() };
-            crate::projects::update(c, a.id, &repo, "owner")?;
-            let ap = decide(c, &code, true, None)?;
-            let out = execute(c, &ap, &Actor::System("test"));
-            assert!(format!("{:#}", out.unwrap_err()).contains("the repository of the project vinculum"));
-            assert!(crate::projects::get(c, "vinculum2")?.is_none(), "the failed setup left the project behind");
-            let tokens: i64 = c.query_row("SELECT count(*) FROM tokens", [], |r| r.get(0))?;
+            crate::projects::update(c, a.id, &repo, "owner").await?;
+            let ap = decide(c, &code, true, None).await?;
+            let out = super::execute(c, &ap, &Actor::System("test"));
+            assert!(format!("{:#}", out.await.unwrap_err()).contains("the repository of the project vinculum"));
+            assert!(crate::projects::get(c, "vinculum2").await?.is_none(), "the failed setup left the project behind");
+            let tokens: i64 = q!("SELECT count(*) FROM tokens").one(c).await?;
             assert_eq!(tokens, 0, "and a token nobody has");
 
             // Asked now, it's refused right away, whatever the case of the name.
             let args = json!({"slug": "vinculum3", "name": "Vinculum 3", "folder": "/home/viber/vinculum3",
                               "repo": "Giosuel/Vinculum"});
-            let refused = create(c, "project_create", &args, "viber@pc", "pc", None).unwrap_err();
+            let refused = super::create(c, "project_create", &args, "viber@pc", "pc", None).await.unwrap_err();
             assert!(format!("{refused:#}").contains("the repository of the project vinculum"), "{refused:#}");
             Ok(())
         })
+        .await
         .unwrap();
     }
 }
