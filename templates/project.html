@@ -122,7 +122,8 @@
       {% if !b.rail.is_empty() %}
       <details class="srail" open data-srail>
         <summary>{% for s in b.rail %}{% if s.on %}<span class="srail-i {{ s.class }}" aria-hidden="true"></span><span class="mono k">{{ s.name }}</span><span class="t">{{ s.title }}</span>{% endif %}{% endfor %}<span class="sub">{{ b.steps }} steps</span>{{ crate::web::icons::icon("chevron")|safe }}</summary>
-        <nav class="navlist" aria-label="Steps" data-rail-scroll>{% for s in b.rail %}<a class="srail-row {{ s.class }}{% if s.on %} on{% endif %}" href="{{ s.href }}"{% if s.opens %} title="Open {{ s.name }}'s page"{% else %} data-ms{% endif %}{% if s.on %} aria-current="true"{% endif %}><span class="srail-i {{ s.class }}" aria-hidden="true"></span><span class="mono k" title="{{ s.name }}">{{ s.name }}</span><span class="t">{{ s.title }}</span><span class="mono sub n">{{ s.count }}{% if s.opens %}{{ crate::web::icons::icon("out")|safe }}{% endif %}</span></a>{% endfor %}</nav>
+        <div class="card-head srail-head"><h2 id="steps-h">Steps</h2><span class="sub">{{ b.steps_counts }}</span></div>
+        <nav class="navlist" aria-labelledby="steps-h" data-rail-scroll>{% for s in b.rail %}<a class="srail-row {{ s.class }}{% if s.on %} on{% endif %}" href="{{ s.href }}"{% if s.opens %} title="Open {{ s.name }}'s page"{% else %} data-ms{% endif %}{% if s.on %} aria-current="true"{% endif %}><span class="srail-i {{ s.class }}" aria-hidden="true"></span><span class="mono k" title="{{ s.name }}">{{ s.name }}</span><span class="t">{{ s.title }}</span><span class="mono sub n">{{ s.count }}{% if s.opens %}{{ crate::web::icons::icon("out")|safe }}{% endif %}</span></a>{% endfor %}</nav>
       </details>
       {% endif %}
       <div class="plan-board stack">

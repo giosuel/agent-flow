@@ -679,6 +679,8 @@ struct Board {
     rail: Vec<RailStep>,
     /// How many steps the milestone has.
     steps: usize,
+    /// The rail's header: "22 done · 1 under way · 1 planned", as the Milestones card says it.
+    steps_counts: String,
     /// Parked tasks, folded under the board (D-307: the board has no column for them).
     parked: Vec<TaskCard>,
     /// A milestone with no steps and no tasks: "Nothing on the board yet" instead of columns.
@@ -1604,6 +1606,17 @@ fn build_project_page(
             },
             empty: cur.is_some() && steps.is_empty() && all_mine.is_empty(),
             steps: steps.len(),
+            steps_counts: {
+                let n = |st: &str| steps.iter().filter(|s| s.state == st).count();
+                let (done, now) = (n("closed"), n("active"));
+                let rest = steps.len().saturating_sub(done + now);
+                [(done, "done"), (now, "under way"), (rest, "planned")]
+                    .iter()
+                    .filter(|(k, _)| *k > 0)
+                    .map(|(k, w)| format!("{k} {w}"))
+                    .collect::<Vec<_>>()
+                    .join(" · ")
+            },
             rail,
             parked,
             columns,

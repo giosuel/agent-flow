@@ -181,6 +181,7 @@ pre.wrap { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 40vh; ove
 .split { display: flex; flex-wrap: wrap; gap: 28px; align-items: flex-start; }
 .split-main { flex: 999 1 640px; min-width: 0; }
 .split-side { flex: 1 1 340px; min-width: 0; }
+.split-side:not(:has(*)) { display: none; }
 .meta { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr)); gap: 16px 24px; }
 .meta-row { display: flex; gap: 12px; align-items: flex-start; }
 .meta-txt { display: flex; flex-direction: column; gap: 2px; min-width: 0; font-size: var(--fs-sm); }
@@ -569,7 +570,8 @@ body { box-sizing: border-box; min-height: 100vh; min-height: 100dvh; }
   .page > .split.rec-lay { display: grid; grid-template-columns: minmax(0, 1fr) 340px; gap: var(--sp-6) 28px; }
   .page > .split.rec-lay > .split-main { display: contents; }
   .page > .split.rec-lay > .split-main > * { grid-column: 1 / -1; }
-  .page > .split.rec-lay > .split-main > :first-child { grid-column: 1; grid-row: 1; }
+  .page > .split.rec-lay > .split-main:first-child > :first-child { grid-column: 1; grid-row: 1; }
+  .page > .split.rec-lay:not(:has(> .split-side > *)) { grid-template-columns: minmax(0, 1fr); }
   .page > .split.rec-lay > .split-side { grid-column: 2; grid-row: 1; }
 }
 /* In a dialog, text uses the dialog's whole width: it is narrow enough to read (the owner,
@@ -1221,6 +1223,7 @@ ol.lrows { padding: 0; margin: 0; list-style: none; gap: 0; }
   .plan-card { grid-template-columns: minmax(0, 1fr); }
   .plan-card .msa-r { align-items: stretch; }
   .plan-card .pbar { width: 100%; }
+  .srail-head { display: none; }
   .srail > summary { display: grid; grid-template-columns: 16px auto minmax(0, 1fr) auto 18px; gap: 8px; align-items: center; padding: 12px 14px; list-style: none; cursor: pointer; }
   .srail > summary::-webkit-details-marker { display: none; }
   .srail > summary .t { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 600; }
