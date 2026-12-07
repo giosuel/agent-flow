@@ -48,6 +48,7 @@ pub mod secrets;
 pub mod sessionlog;
 pub mod setup;
 pub mod snapshot;
+pub mod sql;
 pub mod statusline;
 pub mod steps;
 pub mod sync;

@@ -1,6 +1,10 @@
 //! SQLite access. A handful of connections in WAL mode, used from blocking threads so a slow query
 //! never stalls the async runtime. Writers queue on SQLite's own lock (busy timeout, transactions
 //! IMMEDIATE), which is plenty for about 15 agents and one owner.
+//!
+//! Moving to sqlx (M25.2; the owner, 2026-12-07, D-316): beside the rusqlite connections, `Db`
+//! holds sqlx's pool on the same database (both link the one libsqlite3), and modules move to it
+//! one at a time, through `crate::sql`. `conn()` and `begin()` hand out its connections.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -63,9 +67,11 @@ struct Inner {
     path: PathBuf,
     idle: Mutex<Vec<Connection>>,
     permits: Semaphore,
-    /// A test's in-memory database lives while this connection is open; never handed out.
+    /// Made when first used: sqlx needs the async runtime for it, and `Db` is opened before.
+    pool: tokio::sync::OnceCell<sqlx::AnyPool>,
+    /// A test's database lives in its own folder, removed when the last handle goes.
     #[cfg(test)]
-    _keep: Option<Mutex<Connection>>,
+    _dir: Option<tempfile::TempDir>,
 }
 
 impl Db {
@@ -83,35 +89,56 @@ impl Db {
                 path: path.to_owned(),
                 idle: Mutex::new(vec![first]),
                 permits: Semaphore::new(POOL_SIZE),
+                pool: tokio::sync::OnceCell::new(),
                 #[cfg(test)]
-                _keep: None,
+                _dir: None,
             }),
         })
     }
 
-    /// An in-memory database for tests. Shared cache, so every pooled connection sees the same data.
+    /// A connection from sqlx's pool.
+    pub async fn conn(&self) -> anyhow::Result<sqlx::pool::PoolConnection<sqlx::Any>> {
+        let path = self.inner.path.clone();
+        let pool = self.inner.pool.get_or_try_init(|| async move { sqlite_pool(&path) }).await?;
+        pool.acquire().await.context("no database connection")
+    }
+
+    /// A transaction on a connection of its own (`crate::sql::tx` for one on a connection you
+    /// hold): committed with `commit()`, rolled back when dropped without it, so an error or a
+    /// dropped request leaves nothing half done.
+    pub async fn begin(&self) -> anyhow::Result<crate::sql::Tx<'static>> {
+        use sqlx::SqlSafeStr as _;
+        let conn = self.conn().await?;
+        let begin = crate::sql::Dialect::of(&conn).begin();
+        Ok(sqlx::Transaction::begin(conn, Some(begin.into_sql_str())).await?)
+    }
+
+    /// A database of its own for a test, in a temporary folder: a copy of one migrated once per
+    /// test run. A file, not an in-memory database: sqlx renames in-memory ones, so its pool and
+    /// rusqlite's couldn't share one.
     #[cfg(test)]
     pub fn open_memory() -> Self {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        static N: AtomicUsize = AtomicUsize::new(0);
-        let name = format!(
-            "file:agentflow-test-{}-{}?mode=memory&cache=shared",
-            std::process::id(),
-            N.fetch_add(1, Ordering::Relaxed)
-        );
-        let mut first = open_connection(Path::new(&name)).unwrap();
-        migrate(&mut first).unwrap();
-        // Keep one connection open for the database's lifetime: a shared in-memory database
-        // disappears when its last connection closes. Outside the pool: a call whose request was
-        // dropped (a test's client gave up) closes the connection it had, and the pool only opens
-        // one when it's empty, so the one kept there went the same way and the tables with it.
-        let keep = open_connection(Path::new(&name)).unwrap();
+        static TEMPLATE: std::sync::OnceLock<(tempfile::TempDir, PathBuf)> = std::sync::OnceLock::new();
+        let (_, template) = TEMPLATE.get_or_init(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("template.db");
+            let mut conn = open_connection(&path).unwrap();
+            migrate(&mut conn).unwrap();
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+            drop(conn);
+            (dir, path)
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("flow.db");
+        std::fs::copy(template, &path).unwrap();
+        let first = open_connection(&path).unwrap();
         Self {
             inner: Arc::new(Inner {
-                path: name.into(),
+                path,
                 idle: Mutex::new(vec![first]),
                 permits: Semaphore::new(POOL_SIZE),
-                _keep: Some(Mutex::new(keep)),
+                pool: tokio::sync::OnceCell::new(),
+                _dir: Some(dir),
             }),
         }
     }
@@ -230,6 +257,28 @@ fn open_connection(path: &Path) -> anyhow::Result<Connection> {
     Ok(conn)
 }
 
+/// sqlx's pool on the SQLite database at `path`, connecting when first used, each connection set
+/// up like rusqlite's (`open_connection`). WAL is the file's own mode, set when it was created.
+fn sqlite_pool(path: &Path) -> anyhow::Result<sqlx::AnyPool> {
+    sqlx::any::install_default_drivers();
+    let url = format!("sqlite://{}", path.display());
+    let pool = sqlx::any::AnyPoolOptions::new()
+        .max_connections(POOL_SIZE as u32)
+        .after_connect(|c, _| {
+            Box::pin(async move {
+                use sqlx::Executor as _;
+                c.execute(
+                    "PRAGMA busy_timeout = 10000; PRAGMA synchronous = NORMAL; \
+                     PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY;",
+                )
+                .await?;
+                Ok(())
+            })
+        })
+        .connect_lazy(&url)?;
+    Ok(pool)
+}
+
 fn migrate(conn: &mut Connection) -> anyhow::Result<()> {
     // Up to date (every start but the first after an update): no write lock needed.
     if conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? as usize == MIGRATIONS.len() {
@@ -268,6 +317,56 @@ fn restrict_permissions(path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::q;
+
+    /// While modules move to sqlx (M25.2), both reach the same database: what one writes the
+    /// other reads, a transaction left without commit is undone, and a nested one is a savepoint.
+    #[tokio::test]
+    async fn sqlx_and_rusqlite_share_the_database() {
+        let db = Db::open_memory();
+        db.call(|c| Ok(c.execute("INSERT INTO projects (slug, name, created_at) VALUES ('a', 'A', 1)", [])?))
+            .await
+            .unwrap();
+        let mut c = db.conn().await.unwrap();
+        let (slug, at): (String, i64) = {
+            let r = q!("SELECT slug, created_at FROM projects WHERE name = ?1", "A").row(&mut c).await.unwrap();
+            (r.get(0).unwrap(), r.get(1).unwrap())
+        };
+        assert_eq!((slug.as_str(), at), ("a", 1));
+        let id = q!("INSERT INTO projects (slug, name, created_at) VALUES (?1, ?2, ?3)", "b", "B", 2)
+            .insert(&mut c)
+            .await
+            .unwrap();
+        let seen: String = db
+            .call(move |c| Ok(c.query_row("SELECT slug FROM projects WHERE id = ?1", [id], |r| r.get(0))?))
+            .await
+            .unwrap();
+        assert_eq!(seen, "b");
+        // Booleans, NULL and a missing row.
+        let (yes, none): (bool, Option<String>) = {
+            let r = q!("SELECT ?1 > 0, NULL", 3).row(&mut c).await.unwrap();
+            (r.get(0).unwrap(), r.get(1).unwrap())
+        };
+        assert!(yes && none.is_none());
+        let err = q!("SELECT 1 FROM projects WHERE slug = 'nope'").row(&mut c).await.unwrap_err();
+        assert!(crate::sql::is_not_found(&err));
+        assert_eq!(q!("SELECT slug FROM projects WHERE slug = 'nope'").opt_one::<String>(&mut c).await.unwrap(), None);
+        // A transaction dropped without commit leaves nothing; a savepoint inside one that commits
+        // is undone alone.
+        {
+            let mut tx = db.begin().await.unwrap();
+            q!("INSERT INTO projects (slug, name, created_at) VALUES ('c', 'C', 3)").exec(&mut tx).await.unwrap();
+        }
+        let mut tx = db.begin().await.unwrap();
+        q!("INSERT INTO projects (slug, name, created_at) VALUES ('d', 'D', 4)").exec(&mut tx).await.unwrap();
+        {
+            let mut inner = crate::sql::tx(&mut tx).await.unwrap();
+            q!("INSERT INTO projects (slug, name, created_at) VALUES ('e', 'E', 5)").exec(&mut inner).await.unwrap();
+        }
+        tx.commit().await.unwrap();
+        let slugs: Vec<String> = q!("SELECT slug FROM projects ORDER BY slug").col(&mut c).await.unwrap();
+        assert_eq!(slugs, ["a", "b", "d"]);
+    }
 
     #[tokio::test]
     async fn migrations_apply_and_pool_shares_data() {
