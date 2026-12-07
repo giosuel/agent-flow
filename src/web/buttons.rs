@@ -37,7 +37,7 @@ pub struct ButtonView {
 }
 
 pub fn view(c: &Connection, a: &ActionRow, now: i64) -> anyhow::Result<ButtonView> {
-    let why = actions::enabled(c, a)?.err().unwrap_or_default();
+    let why = actions::sync::enabled(c, a)?.err().unwrap_or_default();
     Ok(ButtonView {
         id: a.id,
         confirm: actions::sync::confirm(c, a)?,
@@ -88,7 +88,7 @@ pub struct PrLine {
 
 /// The project's open PRs in merge order, drafts last.
 pub fn pr_lines(c: &Connection, project_id: i64) -> anyhow::Result<Vec<PrLine>> {
-    let order = prs::merge_order(c, project_id)?;
+    let order = prs::sync::merge_order(c, project_id)?;
     let of = |n: i64| order.iter().find(|o| o.record.number == n);
     let url_of = |n: i64| of(n).map(|o| o.record.str("url").to_owned());
     let is_draft = |r: &Record| r.data.get("draft").and_then(serde_json::Value::as_bool).unwrap_or(false);
@@ -188,7 +188,7 @@ pub fn tag_lines(
     repo: &str,
     tz: &crate::tz::Tz,
 ) -> anyhow::Result<(Vec<TagLine>, i64)> {
-    let (tags, total) = prs::repo_tags(c, project_id, TAGS_SHOWN)?;
+    let (tags, total) = prs::sync::repo_tags(c, project_id, TAGS_SHOWN)?;
     let repo = repo.trim();
     Ok((
         tags.into_iter()
@@ -283,7 +283,7 @@ async fn press(state: &AppState, actor: &Actor, ip: &ClientIp, id: i64, hash: &s
     let hash = hash.to_owned();
     let claimed = state
         .db
-        .call(move |c| actions::claim(c, id, &hash))
+        .call(move |c| actions::sync::claim(c, id, &hash))
         .await
         .map_err(|e| AppError::BadRequest(format!("{e:#}")))?;
     // The run lives in its own task: if the phone drops the connection, the merge still finishes

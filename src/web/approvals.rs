@@ -275,11 +275,11 @@ async fn carry_out(state: &AppState, a: &Approval, by: &Actor) -> anyhow::Result
         let all = crate::github::all_prs(&repo, 1000).await?;
         let wanted: Vec<_> = all.into_iter().filter(|i| (from..=to).contains(&i.number)).collect();
         let who = by.name();
-        let (added, linked) = state.db.call(move |c| crate::prs::import(c, &p, &repo, &wanted, &who)).await?;
+        let (added, linked) = state.db.call(move |c| crate::prs::sync::import(c, &p, &repo, &wanted, &who)).await?;
         return Ok(json!({"imported": added, "linked": linked}));
     }
     let (a, by) = (a.clone(), by.clone());
-    state.db.call(move |c| approvals::execute(c, &a, &by)).await
+    state.db.call(move |c| approvals::sync::execute(c, &a, &by)).await
 }
 
 #[derive(Deserialize)]
@@ -300,7 +300,7 @@ async fn redeem(
         Err(e) => return json_error(StatusCode::BAD_REQUEST, format!("{e:#}")),
     };
     let m2 = machine.clone();
-    match state.db.call(move |c| crate::onboard::redeem_setup_code(c, &b.code, &m2)).await {
+    match state.db.call(move |c| crate::onboard::sync::redeem_setup_code(c, &b.code, &m2)).await {
         Ok((p, token)) => {
             let e = Entry::new(
                 &Actor::Anonymous,
@@ -340,7 +340,7 @@ async fn set_up(
     let Actor::Project { project_id, .. } = actor else {
         return json_error(StatusCode::FORBIDDEN, "this needs the project's token");
     };
-    match state.db.call(move |c| crate::onboard::mark_set_up(c, project_id, &b.folder, &b.machine)).await {
+    match state.db.call(move |c| crate::onboard::sync::mark_set_up(c, project_id, &b.folder, &b.machine)).await {
         Ok(()) => Json(json!({"ok": true})).into_response(),
         Err(e) => json_error(StatusCode::BAD_REQUEST, format!("{e:#}")),
     }

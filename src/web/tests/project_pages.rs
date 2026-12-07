@@ -569,7 +569,7 @@ async fn projects_are_archived_and_restored() {
 async fn the_demo_project_shows_on_every_tab() {
     let s = TestServer::start().await;
     let data = s.state.config.data_dir();
-    s.state.db.call(move |c| crate::demo::create(c, &data)).await.unwrap();
+    s.state.db.call(move |c| crate::demo::sync::create(c, &data)).await.unwrap();
     let cookie = s.owner_cookie().await;
     for tab in ["", "/plan", "/plan/none", "?tab=prs", "?tab=builds", "?tab=questions", "?tab=screenshots"] {
         let res = s.http.get(s.url(&format!("/p/lumen-demo{tab}"))).header(COOKIE, &cookie).send().await.unwrap();
@@ -687,7 +687,7 @@ async fn record_ids_in_texts_link_to_their_records_and_show_as_mentioned() {
         words.data.insert("owner_words".into(), json!("Yes, like T-1 <b>"));
         records::sync::create(c, im.id, "im", words)?;
         records::sync::create(c, im.id, "im", new(Kind::Question, "Which icon?", "For T-1."))?;
-        crate::projectdoc::set(c, im.id, "# Imaginarium\n\nStart with T-1 and lituus/T-1.\n", "im", "test")?;
+        crate::projectdoc::sync::set(c, im.id, "# Imaginarium\n\nStart with T-1 and lituus/T-1.\n", "im", "test")?;
         Ok(())
     })
     .await

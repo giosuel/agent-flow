@@ -1174,7 +1174,8 @@ impl FlowMcp {
                     data.insert("resurface".into(), text.into());
                     data.insert("resurface_at".into(), at.map(Value::from).unwrap_or(Value::Null));
                 }
-                let (target, step) = crate::notes::target(&tx, &project, p.record.as_deref().unwrap_or("").trim())?;
+                let (target, step) =
+                    crate::notes::sync::target(&tx, &project, p.record.as_deref().unwrap_or("").trim())?;
                 let n = records::sync::create(
                     &tx,
                     project.id,
@@ -1654,8 +1655,8 @@ impl FlowMcp {
             .call(move |c| {
                 let project = target_project(c, &a, None, true)?;
                 let build = p.build.as_deref().filter(|b| !b.trim().is_empty()).map(|b| named_build(c, &project.slug, b)).transpose()?;
-                let r = crate::totest::add(c, project.id, &a.name(), &p.title, &p.how, &p.category, build.as_ref())?;
-                Ok(Outcome::new(json!({"id": r.ref_id, "category": r.str("category"), "open": crate::totest::open_count(c, project.id)?}))
+                let r = crate::totest::sync::add(c, project.id, &a.name(), &p.title, &p.how, &p.category, build.as_ref())?;
+                Ok(Outcome::new(json!({"id": r.ref_id, "category": r.str("category"), "open": crate::totest::sync::open_count(c, project.id)?}))
                     .summary(format!("to test {}: {}", r.short_id(), r.title))
                     .project(project.slug)
                     .target(r.ref_id))
@@ -1685,7 +1686,7 @@ impl FlowMcp {
                 let mut done = Vec::new();
                 for id in &p.ids {
                     let item = writable(&tx, &a, id)?;
-                    let r = crate::totest::agent_resolve(&tx, &item, p.result.trim(), &p.note, &a.name())?;
+                    let r = crate::totest::sync::agent_resolve(&tx, &item, p.result.trim(), &p.note, &a.name())?;
                     done.push(json!({"id": r.ref_id, "state": r.state}));
                 }
                 tx.commit()?;
@@ -1878,12 +1879,19 @@ impl FlowMcp {
                         .map(|b| named_build(&tx, &project.slug, b))
                         .transpose()
                         .map_err(|e| anyhow::anyhow!("nothing added; #{}: {e:#}", i + 1))?;
-                    let r =
-                        crate::totest::add(&tx, project.id, &a.name(), &t.title, &t.how, &t.category, build.as_ref())
-                            .map_err(|e| anyhow::anyhow!("nothing added; #{}: {e:#}", i + 1))?;
+                    let r = crate::totest::sync::add(
+                        &tx,
+                        project.id,
+                        &a.name(),
+                        &t.title,
+                        &t.how,
+                        &t.category,
+                        build.as_ref(),
+                    )
+                    .map_err(|e| anyhow::anyhow!("nothing added; #{}: {e:#}", i + 1))?;
                     ids.push(r.short_id());
                 }
-                let open = crate::totest::open_count(&tx, project.id)?;
+                let open = crate::totest::sync::open_count(&tx, project.id)?;
                 tx.commit()?;
                 Ok(Outcome::new(json!({"ids": ids, "open": open}))
                     .summary(format!("{} to-test items added", ids.len()))

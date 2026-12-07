@@ -256,7 +256,7 @@ async fn refused_saves_come_back_in_the_editor_marked_unsaved() {
     let page = res.text().await.unwrap();
     assert!(page.contains("bigger than 512 KB") && page.contains(&big[..200]), "the editor with the text");
     assert!(page.contains(" data-unsaved>") && page.contains(r#"name="base_rev" value="1""#), "unsaved, over rev 1");
-    let file = s.db.call(|c| crate::handbook::read(c, "MACHINE.md")).await.unwrap();
+    let file = s.db.call(|c| crate::handbook::sync::read(c, "MACHINE.md")).await.unwrap();
     assert_eq!(file.rev, 1, "nothing saved");
     // Both changed Ports: unsaved too.
     let res = hb(1, "# MACHINE\n\nThe server.\n\n## Ports\n\nUse 127.0.0.1.\n".into()).await;
@@ -301,7 +301,13 @@ async fn the_saved_notice_names_only_the_documents_sections() {
     };
     s.db.call(|c| {
         let p = crate::projects::sync::require(c, "vinculum")?;
-        crate::projectdoc::set(c, p.id, "## Roadmap\n\n- M1\n\n## How to work on it\n\n- Rebase\n", "vinculum", "x")?;
+        crate::projectdoc::sync::set(
+            c,
+            p.id,
+            "## Roadmap\n\n- M1\n\n## How to work on it\n\n- Rebase\n",
+            "vinculum",
+            "x",
+        )?;
         Ok(())
     })
     .await

@@ -8,7 +8,6 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
-use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
@@ -312,7 +311,7 @@ pub async fn confirm(conn: &mut Conn, a: &ActionRow) -> anyhow::Result<Confirm> 
 }
 
 /// Why the button is disabled, or Ok when it can be pressed.
-pub fn enabled(conn: &Connection, a: &ActionRow) -> anyhow::Result<Result<(), String>> {
+pub async fn enabled(conn: &mut Conn, a: &ActionRow) -> anyhow::Result<Result<(), String>> {
     match a.state.as_str() {
         "waiting" | "failed" => {}
         "running" => return Ok(Err("running now".into())),
@@ -321,25 +320,24 @@ pub fn enabled(conn: &Connection, a: &ActionRow) -> anyhow::Result<Result<(), St
     }
     // An open question that blocks the PR or release holds its buttons (Imaginarium's agent,
     // 2026-11-12: a Push tag button was live while the tag's name was still a question).
-    let waiting: Option<i64> = conn
-        .query_row(
-            "SELECT q.number FROM links l JOIN records q ON q.id = l.from_id
+    let waiting: Option<i64> = q!(
+        "SELECT q.number FROM links l JOIN records q ON q.id = l.from_id
              WHERE l.to_id = ?1 AND l.relation = 'blocks' AND q.kind = 'question' AND q.state = 'open'
              ORDER BY q.number LIMIT 1",
-            [a.record_id],
-            |r| r.get(0),
-        )
-        .optional()?;
+        a.record_id
+    )
+    .opt_one(conn)
+    .await?;
     if let Some(n) = waiting {
         return Ok(Err(format!("waits for the answer to Q-{n}")));
     }
     for req in &a.requires {
-        let r = records::sync::find_str(conn, req, None)?;
+        let r = records::find_str(conn, req, None).await?;
         if !records::is_finished(&r) {
             return Ok(Err(format!("unlocks once {} is {}", records::display_id(&r), records::finished_word(r.kind))));
         }
     }
-    let record = records::sync::get(conn, a.record_id)?;
+    let record = records::get(conn, a.record_id).await?;
     // A Merge button from before PRs were merged on GitHub (D-294) still runs only in order.
     if record.kind == Kind::Pr && a.is_merge() {
         if let Err(why) = crate::prs::merge_ready(&record) {
@@ -348,7 +346,7 @@ pub fn enabled(conn: &Connection, a: &ActionRow) -> anyhow::Result<Result<(), St
         // A stacked PR merges after the one it's based on; one at the bottom must be based on
         // main.
         if let Some(o) =
-            crate::prs::merge_order(conn, record.project_id)?.into_iter().find(|o| o.record.id == record.id)
+            crate::prs::merge_order(conn, record.project_id).await?.into_iter().find(|o| o.record.id == record.id)
         {
             if let Some(after) = o.after {
                 return Ok(Err(format!("merge #{after} first")));
@@ -362,22 +360,25 @@ pub fn enabled(conn: &Connection, a: &ActionRow) -> anyhow::Result<Result<(), St
 }
 
 /// Marks an action running, if it may be pressed and the page showed this exact command.
-pub fn claim(conn: &Connection, id: i64, shown_hash: &str) -> anyhow::Result<ActionRow> {
-    let mut a = sync::get(conn, id)?.context("no such button")?;
+pub async fn claim(conn: &mut Conn, id: i64, shown_hash: &str) -> anyhow::Result<ActionRow> {
+    let mut a = get(conn, id).await?.context("no such button")?;
     if a.hash() != shown_hash {
         bail!("this button's command isn't the one the page showed; reload and look again");
     }
-    if let Err(why) = enabled(conn, &a)? {
+    if let Err(why) = enabled(conn, &a).await? {
         bail!("can't run it now: {why}");
     }
-    let n = conn.execute(
+    let n = q!(
         "UPDATE actions SET state = 'running', pressed_at = ?1 WHERE id = ?2 AND state IN ('waiting', 'failed')",
-        params![now_ms(), id],
-    )?;
+        now_ms(),
+        id
+    )
+    .exec(conn)
+    .await?;
     if n == 0 {
         bail!("it was pressed a moment ago");
     }
-    a.server = sync::own_command(conn, &a)?;
+    a.server = own_command(conn, &a).await?;
     Ok(a)
 }
 
@@ -585,6 +586,7 @@ mod tests {
     use super::*;
     use crate::db::Db;
     use crate::github::fake::pr;
+    use rusqlite::Connection;
 
     /// T-164: the time limit of AgentFlow's own command ends what bash started too.
     #[tokio::test]
@@ -681,7 +683,7 @@ mod tests {
         let patch = crate::projects::ProjectPatch { repo: Some("o/r".into()), ..Default::default() };
         crate::projects::sync::update(c, p.id, &patch, "t")?;
         let p = crate::projects::sync::get_by_id(c, p.id)?;
-        let (r, _) = crate::prs::sync(c, &p, "o/r", &pr(48, "main", "b48"), "poller")?;
+        let (r, _) = crate::prs::sync::upsert(c, &p, "o/r", &pr(48, "main", "b48"), "poller")?;
         let command = crate::prs::merge_command("o/r", 48, "merge");
         let b = NewButton { label: "Merge", kind: ButtonKind::Merge, command: &command, workdir: "", requires: &[] };
         let own = sync::get(c, sync::add(c, &r, &b, "agentflow")?)?.context("the PR's own Merge button")?;
@@ -724,7 +726,7 @@ mod tests {
             };
             // Only a claimed button knows it: the page's rows never say "server".
             let (id, hash) = (own.id, own.hash());
-            assert!(!own.server && claim(c, id, &hash)?.server);
+            assert!(!own.server && super::sync::claim(c, id, &hash)?.server);
             for (kind, command) in [
                 (ButtonKind::Merge, crate::prs::merge_command("o/other", 7, "merge")),
                 (ButtonKind::Merge, crate::prs::merge_command("o/r", 7, "merge")),
@@ -830,7 +832,7 @@ mod tests {
         let (a, task) = db
             .call(move |c| {
                 let p = crate::projects::sync::create(c, "v", "V", "t")?;
-                let (r, _) = crate::prs::sync(c, &p, "o/r", &pr(48, "main", "b48"), "poller")?;
+                let (r, _) = crate::prs::sync::upsert(c, &p, "o/r", &pr(48, "main", "b48"), "poller")?;
                 let task = records::sync::create(
                     c,
                     p.id,
@@ -920,7 +922,7 @@ mod tests {
 
         // Not ready (agent, task) → can't claim; a wrong hash never can.
         let (id, hash) = (a.id, a.hash());
-        let err = db.call(move |c| claim(c, id, &hash)).await.unwrap_err().to_string();
+        let err = db.call(move |c| super::sync::claim(c, id, &hash)).await.unwrap_err().to_string();
         assert!(err.contains("unlocks once T-1 is done"), "{err}");
         db.call(move |c| {
             records::sync::update(c, &task, "v", records::Patch { state: Some("done".into()), ..Default::default() })?;
@@ -928,12 +930,12 @@ mod tests {
         })
         .await
         .unwrap();
-        assert!(db.call(move |c| claim(c, id, "0000")).await.is_err());
+        assert!(db.call(move |c| super::sync::claim(c, id, "0000")).await.is_err());
 
         let hash = a.hash();
-        let claimed = db.call(move |c| claim(c, id, &hash)).await.unwrap();
+        let claimed = db.call(move |c| super::sync::claim(c, id, &hash)).await.unwrap();
         let hash = a.hash();
-        assert!(db.call(move |c| claim(c, id, &hash)).await.is_err(), "pressed twice");
+        assert!(db.call(move |c| super::sync::claim(c, id, &hash)).await.is_err(), "pressed twice");
         let result = execute(&claimed).await;
         assert!(result.ok);
         assert!(result.output.contains("merged") && result.output.contains("warn"));

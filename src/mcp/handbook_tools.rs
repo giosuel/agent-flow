@@ -50,11 +50,11 @@ impl FlowMcp {
             .db
             .call(|c| {
                 let mut pages = Vec::new();
-                for name in handbook::pages(c)? {
-                    let g = handbook::read(c, &name)?;
+                for name in handbook::sync::pages(c)? {
+                    let g = handbook::sync::read(c, &name)?;
                     pages.push(json!({"name": name, "sections": g.sections.iter().map(|s| s.title.clone()).collect::<Vec<_>>(), "size": g.text.len()}));
                 }
-                let other: Vec<String> = handbook::paths(c)?.into_iter().filter(|p| !handbook::is_page(p)).collect();
+                let other: Vec<String> = handbook::sync::paths(c)?.into_iter().filter(|p| !handbook::is_page(p)).collect();
                 Ok(Outcome::new(json!({"pages": pages, "other_files": other})).summary("handbook"))
             })
             .await;
@@ -73,7 +73,7 @@ impl FlowMcp {
             .state
             .db
             .call(move |c| {
-                let g = handbook::read(c, p.name.trim())?;
+                let g = handbook::sync::read(c, p.name.trim())?;
                 let (title, text) = match &p.section {
                     Some(s) => {
                         let i = g.find_section(s).ok_or_else(|| {
@@ -122,17 +122,17 @@ impl FlowMcp {
                 }
                 let content = match &p.section {
                     Some(s) => {
-                        let g = handbook::read(c, &name)?;
+                        let g = handbook::sync::read(c, &name)?;
                         let i = g.find_section(s).ok_or_else(|| anyhow::anyhow!("{name} has no section {s:?}"))?;
                         handbook::replace_section(&g, i, &p.text)?
                     }
                     None => p.text.clone(),
                 };
-                let rev = handbook::save(c, &name, p.version.trim(), &content, &author, what).map_err(anyhow::Error::from)?;
-                if let Err(e) = handbook::mirror(c, &data) {
+                let rev = handbook::sync::save(c, &name, p.version.trim(), &content, &author, what).map_err(anyhow::Error::from)?;
+                if let Err(e) = handbook::sync::mirror(c, &data) {
                     tracing::warn!("writing out the handbook: {e:#}");
                 }
-                let version = handbook::read(c, &name).map(|g| g.version()).unwrap_or_default();
+                let version = handbook::sync::read(c, &name).map(|g| g.version()).unwrap_or_default();
                 Ok(Outcome::new(json!({"name": name, "rev": rev, "version": version}))
                     .summary(format!("handbook {name}: {what} (rev {rev})")))
             })

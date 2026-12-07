@@ -14,10 +14,13 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
-use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::json;
 
 use crate::auth::{self, TokenKind};
+use crate::q;
+use crate::sql::Conn;
+
+pub mod sync;
 
 /// Its tmux session, and the name it has in Remote Control (agents message it by this name).
 pub const TMUX: &str = "agentflow-consultant";
@@ -78,45 +81,51 @@ pub fn claude_program() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("claude"))
 }
 
-fn setting(c: &Connection, key: &str) -> anyhow::Result<Option<String>> {
-    Ok(c.query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get(0)).optional()?)
+async fn setting(c: &mut Conn, key: &str) -> anyhow::Result<Option<String>> {
+    q!("SELECT value FROM settings WHERE key = ?1", key).opt_one(c).await
 }
 
-fn set_setting(c: &Connection, key: &str, value: &str) -> anyhow::Result<()> {
-    c.execute(
+async fn set_setting(c: &mut Conn, key: &str, value: &str) -> anyhow::Result<()> {
+    q!(
         "INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-        params![key, value],
-    )?;
+        key,
+        value
+    )
+    .exec(c)
+    .await?;
     Ok(())
 }
 
-pub fn is_on(c: &Connection) -> anyhow::Result<bool> {
-    Ok(setting(c, "consultant.on")?.as_deref() == Some("1"))
+pub async fn is_on(c: &mut Conn) -> anyhow::Result<bool> {
+    Ok(setting(c, "consultant.on").await?.as_deref() == Some("1"))
 }
 
-pub fn set_on(c: &Connection, on: bool) -> anyhow::Result<()> {
-    set_setting(c, "consultant.on", if on { "1" } else { "0" })
+pub async fn set_on(c: &mut Conn, on: bool) -> anyhow::Result<()> {
+    set_setting(c, "consultant.on", if on { "1" } else { "0" }).await
 }
 
 /// A conversation to continue on its first start (the session moved in from the consultant that
 /// ran by itself before).
-pub fn resume_first(c: &Connection) -> anyhow::Result<Option<String>> {
-    setting(c, "consultant.resume")
+pub async fn resume_first(c: &mut Conn) -> anyhow::Result<Option<String>> {
+    setting(c, "consultant.resume").await
 }
 
-pub fn set_resume_first(c: &Connection, session: &str) -> anyhow::Result<()> {
-    set_setting(c, "consultant.resume", session)
+pub async fn set_resume_first(c: &mut Conn, session: &str) -> anyhow::Result<()> {
+    set_setting(c, "consultant.resume", session).await
 }
 
 /// Its one token: a new one each time it's set up; any other consultant token is revoked.
-pub fn new_token(c: &mut Connection) -> anyhow::Result<String> {
-    let tx = c.transaction()?;
-    tx.execute(
+pub async fn new_token(c: &mut Conn) -> anyhow::Result<String> {
+    let mut tx = crate::sql::tx(c).await?;
+    q!(
         "UPDATE tokens SET revoked_at = ?1 WHERE kind = 'admin' AND name = ?2 AND revoked_at IS NULL",
-        params![crate::util::now_ms(), NAME],
-    )?;
-    let (_, secret) = auth::sync::create_token(&tx, TokenKind::Admin, NAME, None)?;
-    tx.commit()?;
+        crate::util::now_ms(),
+        NAME
+    )
+    .exec(&mut tx)
+    .await?;
+    let (_, secret) = auth::create_token(&mut tx, TokenKind::Admin, NAME, None).await?;
+    tx.commit().await?;
     Ok(secret)
 }
 
@@ -324,22 +333,25 @@ pub fn has_history(transcripts: &Path, folder: &Path) -> bool {
 }
 
 /// Its newest claude.ai link (from its own conversations' Remote Control lines).
-pub fn session_link(c: &Connection, folder: &Path) -> anyhow::Result<Option<String>> {
+pub async fn session_link(c: &mut Conn, folder: &Path) -> anyhow::Result<Option<String>> {
     let f = crate::usage::folder_for(&folder.display().to_string());
-    let mut stmt = c.prepare("SELECT url FROM remote_sessions WHERE folder = ?1 ORDER BY at DESC LIMIT 20")?;
-    let urls = stmt.query_map([f], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+    let urls = q!("SELECT url FROM remote_sessions WHERE folder = ?1 ORDER BY at DESC LIMIT 20", f)
+        .col::<String>(c)
+        .await
+        .map(|v| v.into_iter().map(anyhow::Ok))?
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(urls.into_iter().find(|u| crate::usage::is_session_url(u)))
 }
 
 /// Reads what's new in its conversations (the server reads no other transcripts when
 /// `local_transcripts` is off).
-pub fn ingest(c: &mut Connection, transcripts: &Path, folder: &Path) -> anyhow::Result<usize> {
+pub async fn ingest(c: &mut Conn, transcripts: &Path, folder: &Path) -> anyhow::Result<usize> {
     let d = transcripts.join(crate::usage::folder_for(&folder.display().to_string()));
     let mut calls = 0;
     for path in crate::usage::transcripts(&d) {
-        let (offset, first_at) = crate::usage::sync::file_state(c, &path)?;
+        let (offset, first_at) = crate::usage::file_state(c, &path).await?;
         if let Some(read) = crate::usage::read_new(transcripts, &path, offset, first_at)? {
-            calls += crate::usage::sync::store(c, &read)?;
+            calls += crate::usage::store(c, &read).await?;
         }
     }
     Ok(calls)
@@ -356,8 +368,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().to_owned();
         db.call_blocking(move |c| {
-            let a = new_token(c)?;
-            let b = new_token(c)?;
+            let a = super::sync::new_token(c)?;
+            let b = super::sync::new_token(c)?;
             assert!(auth::sync::token_actor(c, &a, "x")?.is_none(), "the older one is revoked");
             assert!(auth::sync::token_actor(c, &b, "x")?.is_some());
             let d = write_folder(&data, &b, "https://flow.example", Path::new("/usr/bin/flow"))?;
@@ -365,8 +377,8 @@ mod tests {
             assert!(s.contains("mcp__agentflow") && !s.contains("Bash"), "{s}");
             let m = std::fs::read_to_string(d.join(".mcp.json"))?;
             assert!(m.contains("mcp-headers --token-file") && !m.contains(&b), "the token stays in its file");
-            set_on(c, true)?;
-            assert!(is_on(c)?);
+            super::sync::set_on(c, true)?;
+            assert!(super::sync::is_on(c)?);
             Ok(())
         })
         .unwrap();

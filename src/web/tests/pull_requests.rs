@@ -143,12 +143,12 @@ fn a_pr_stacked_on_a_draft_waits_for_it() {
         for info in
             [draft, pr(11, "b10", "b11"), pr(12, "b11", "b12"), failing, pr(21, "b20", "b21"), pr(30, "main", "b30")]
         {
-            crate::prs::sync(c, &p, "o/r", &info, "poller")?;
+            crate::prs::sync::upsert(c, &p, "o/r", &info, "poller")?;
         }
         // An older PR, imported: no news of its conflicts.
         let mut imported = pr(40, "main", "b40");
         imported.mergeable = "conflicting".into();
-        crate::prs::sync(c, &p, "o/r", &imported, "import")?;
+        crate::prs::sync::upsert(c, &p, "o/r", &imported, "import")?;
         let lines = crate::web::buttons::pr_lines(c, p.id)?;
         let line = |n: i64| lines.iter().find(|l| l.number == n).unwrap();
         let shown = |n: i64| (line(n).position, line(n).chip.clone());
@@ -174,12 +174,12 @@ fn a_pr_left_on_a_merged_branch_has_no_place_in_the_order() {
     let db = crate::db::Db::open_memory();
     db.call_blocking(|c| {
         let p = crate::projects::sync::create(c, "v", "V", "t")?;
-        crate::prs::sync(c, &p, "o/r", &pr(10, "main", "b10"), "poller")?;
-        crate::prs::sync(c, &p, "o/r", &pr(11, "b10", "b11"), "poller")?;
-        crate::prs::sync(c, &p, "o/r", &pr(12, "main", "b12"), "poller")?;
+        crate::prs::sync::upsert(c, &p, "o/r", &pr(10, "main", "b10"), "poller")?;
+        crate::prs::sync::upsert(c, &p, "o/r", &pr(11, "b10", "b11"), "poller")?;
+        crate::prs::sync::upsert(c, &p, "o/r", &pr(12, "main", "b12"), "poller")?;
         let mut merged = pr(10, "main", "b10");
         merged.state = "merged".into();
-        crate::prs::sync(c, &p, "o/r", &merged, "poller")?;
+        crate::prs::sync::upsert(c, &p, "o/r", &merged, "poller")?;
         let lines = crate::web::buttons::pr_lines(c, p.id)?;
         let shown: Vec<(usize, i64)> = lines.iter().map(|l| (l.position, l.number)).collect();
         assert_eq!(shown, [(0, 11), (1, 12)], "{:?}", lines.iter().map(|l| &l.chip).collect::<Vec<_>>());
@@ -199,7 +199,7 @@ fn a_draft_made_ready_with_its_problems_is_news() {
         let p = crate::projects::sync::create(c, "v", "V", "t")?;
         let mut info = pr(48, "main", "b48");
         (info.ci, info.mergeable, info.draft) = ("failing".into(), "conflicting".into(), true);
-        crate::prs::sync(c, &p, "o/r", &info, "poller")?;
+        crate::prs::sync::upsert(c, &p, "o/r", &info, "poller")?;
         let told = |c: &rusqlite::Connection| -> anyhow::Result<Vec<String>> {
             Ok(crate::records::sync::recent_events(c, Some(p.id), 20)?
                 .into_iter()
@@ -209,14 +209,14 @@ fn a_draft_made_ready_with_its_problems_is_news() {
         };
         assert!(told(c)?.is_empty(), "a draft's problems aren't news");
         info.draft = false;
-        crate::prs::sync(c, &p, "o/r", &info, "poller")?;
+        crate::prs::sync::upsert(c, &p, "o/r", &info, "poller")?;
         let mut kinds = told(c)?;
         kinds.sort();
         assert_eq!(kinds, ["pr.ci_failed", "pr.conflicting"]);
         let lines = crate::web::buttons::pr_lines(c, p.id)?;
         assert_eq!((lines[0].chip.as_str(), lines[0].note.as_str()), ("CI failing", "the agent was told"));
         // The next round says nothing again.
-        crate::prs::sync(c, &p, "o/r", &info, "poller")?;
+        crate::prs::sync::upsert(c, &p, "o/r", &info, "poller")?;
         assert_eq!(told(c)?.len(), 2);
         Ok(())
     })
@@ -660,7 +660,7 @@ async fn a_new_version_of_an_interrupted_draft_has_no_restart_note() {
     // AgentFlow restarted while it was being sent: back with the owner, with the note.
     s.db.call(|c| {
         c.execute("UPDATE records SET state = 'approved' WHERE kind = 'contribution'", [])?;
-        assert_eq!(crate::outgoing::recover_interrupted(c)?, 1);
+        assert_eq!(crate::outgoing::sync::recover_interrupted(c)?, 1);
         Ok(())
     })
     .await

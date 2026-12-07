@@ -122,7 +122,7 @@ impl FlowMcp {
                 .db
                 .call(move |c| {
                     let p = super::target_project(c, &a2, proj.as_deref(), true)?;
-                    crate::contributions::check_room(c, p.id)?;
+                    crate::contributions::sync::check_room(c, p.id)?;
                     Ok(p)
                 })
                 .await?;
@@ -131,7 +131,7 @@ impl FlowMcp {
             let r = self
                 .state
                 .db
-                .call(move |c| crate::contributions::track(c, project.id, &repo, number, &info, &author))
+                .call(move |c| crate::contributions::sync::track(c, project.id, &repo, number, &info, &author))
                 .await?;
             Ok(Outcome::new(json!({"id": r.ref_id, "state": r.state, "url": r.str("url")}))
                 .summary(format!("watching {}", r.title))

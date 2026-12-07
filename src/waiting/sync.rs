@@ -115,3 +115,76 @@ pub fn unread_count(conn: &Connection, project_id: i64, slug: &str) -> anyhow::R
         |r| r.get(0),
     )?)
 }
+
+pub fn load(conn: &Connection) -> anyhow::Result<Waiting> {
+    let questions = records::sync::query(
+        conn,
+        &Query { kinds: vec![Kind::Question], states: vec!["open".into()], limit: 0, ..Default::default() },
+    )?;
+    // Urgent first, then questions that block something, then the oldest.
+    let (going_ahead, questions): (Vec<Record>, Vec<Record>) = questions.into_iter().partition(is_going_ahead);
+    let (in_chat, mut questions): (Vec<Record>, Vec<Record>) = questions.into_iter().partition(is_in_chat);
+    let blocking = sync::blocking_ids(conn)?;
+    questions.sort_by_key(|q| {
+        let urgent = q.data.get("urgent").and_then(Value::as_bool).unwrap_or(false);
+        (!urgent, !blocking.contains(&q.id), q.created_at)
+    });
+    // PRs that can be merged now (ready, and not waiting for a PR they're based on), in each
+    // project's merge order; then releases whose PRs are all merged.
+    let mut merges: Vec<Record> = Vec::new();
+    let mut with_prs: Vec<i64> = records::sync::query(
+        conn,
+        &Query { kinds: vec![Kind::Pr], states: vec!["open".into()], ..Default::default() },
+    )?
+    .iter()
+    .map(|r| r.project_id)
+    .collect();
+    with_prs.sort_unstable();
+    with_prs.dedup();
+    for project_id in with_prs {
+        for o in crate::prs::sync::merge_order(conn, project_id)? {
+            if o.after.is_none() && crate::prs::ready_in_order(&o).is_ok() {
+                merges.push(o.record);
+            }
+        }
+    }
+    for r in records::sync::query(
+        conn,
+        &Query { kinds: vec![Kind::Release], states: vec!["waiting".into()], ..Default::default() },
+    )? {
+        if crate::prs::sync::release_ready(conn, &r)? {
+            merges.push(r);
+        }
+    }
+    let builds = records::sync::query(
+        conn,
+        &Query { kinds: vec![Kind::Build], states: vec!["published".into()], limit: 0, ..Default::default() },
+    )?
+    .into_iter()
+    .filter(|r| r.data.get("ready_for_feedback").and_then(Value::as_bool).unwrap_or(false))
+    .collect();
+    // An archived project waits for nothing.
+    let archived: Vec<i64> = {
+        let mut stmt = conn.prepare("SELECT id FROM projects WHERE status = 'archived'")?;
+        stmt.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?
+    };
+    let mut builds: Vec<Record> = builds;
+    let mut drafts: Vec<Record> = records::sync::query(
+        conn,
+        &Query {
+            kinds: vec![Kind::Contribution],
+            states: vec!["shown".into(), "sent".into()],
+            limit: 0,
+            ..Default::default()
+        },
+    )?
+    .into_iter()
+    .filter(crate::outgoing::waits_for_owner)
+    .collect();
+    drafts.sort_by_key(|r| r.updated_at);
+    let (mut going_ahead, mut in_chat) = (going_ahead, in_chat);
+    for list in [&mut questions, &mut going_ahead, &mut in_chat, &mut merges, &mut builds, &mut drafts] {
+        list.retain(|r| !archived.contains(&r.project_id));
+    }
+    Ok(Waiting { questions, going_ahead, in_chat, merges, builds, drafts })
+}

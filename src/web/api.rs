@@ -155,7 +155,7 @@ async fn hello(
         .call(move |c| {
             let project = crate::mcp::target_project(c, &a, None, true)?;
             if b.part == "doc" {
-                let d = crate::projectdoc::get(c, project.id)?;
+                let d = crate::projectdoc::sync::get(c, project.id)?;
                 let edited = if d.rev > 0 {
                     format!("{} by {} ({})", crate::util::fmt_utc(d.updated_at), d.author, d.what)
                 } else {

@@ -126,9 +126,9 @@ async fn page(
         .db
         .call(move |c| {
             let p = crate::projects::sync::require(c, &s)?;
-            let d = projectdoc::get(c, p.id)?;
+            let d = projectdoc::sync::get(c, p.id)?;
             let history = if q.history == Some(1) {
-                projectdoc::revisions(c, p.id, 50)?
+                projectdoc::sync::revisions(c, p.id, 50)?
                     .into_iter()
                     .map(|r| RevRow { rev: r.rev, when: tz.short(r.at), who: r.author, what: r.what })
                     .collect()
@@ -136,7 +136,7 @@ async fn page(
                 Vec::new()
             };
             let old = match q.rev {
-                Some(r) if r > 0 && r < d.rev => projectdoc::revision_text(c, p.id, r)?.map(|t| (r, t)),
+                Some(r) if r > 0 && r < d.rev => projectdoc::sync::revision_text(c, p.id, r)?.map(|t| (r, t)),
                 _ => None,
             };
             // The ids of both versions shown, looked up together.
@@ -200,7 +200,7 @@ async fn save(
         // older document.
         .write(move |c| {
             let p = crate::projects::sync::require(c, &s)?;
-            let cur = projectdoc::get(c, p.id)?;
+            let cur = projectdoc::sync::get(c, p.id)?;
             let (text, taken) = if f.base_rev == cur.rev {
                 (mine2, Vec::new())
             } else {
@@ -208,7 +208,7 @@ async fn save(
                 let base = if f.base_rev <= 0 {
                     String::new()
                 } else {
-                    projectdoc::revision_text(c, p.id, f.base_rev)?.unwrap_or_default()
+                    projectdoc::sync::revision_text(c, p.id, f.base_rev)?.unwrap_or_default()
                 };
                 let m = projectdoc::merge(&base, &cur.text, &mine2);
                 if !m.conflicts.is_empty() {
@@ -220,7 +220,7 @@ async fn save(
                 w if w.is_empty() => "the whole document".to_owned(),
                 w => w,
             };
-            match projectdoc::set(c, p.id, &text, &by, &format!("edited {what}")) {
+            match projectdoc::sync::set(c, p.id, &text, &by, &format!("edited {what}")) {
                 Ok((_, true)) => Ok(Saved::Done("saved", what, taken.join(", "))),
                 Ok((_, false)) => Ok(Saved::Done("same", what, String::new())),
                 Err(e) if e.to_string().contains("KB") => Ok(Saved::Big(cur)),
@@ -337,12 +337,12 @@ async fn rev(
         .db
         .call(move |c| {
             let p = crate::projects::sync::require(c, &slug)?;
-            let d = projectdoc::get(c, p.id)?;
+            let d = projectdoc::sync::get(c, p.id)?;
             let changed = if d.rev > q.since {
                 let base = if q.since <= 0 {
                     String::new()
                 } else {
-                    projectdoc::revision_text(c, p.id, q.since)?.unwrap_or_default()
+                    projectdoc::sync::revision_text(c, p.id, q.since)?.unwrap_or_default()
                 };
                 projectdoc::changed_sections(&base, &d.text)
             } else {

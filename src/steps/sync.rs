@@ -442,3 +442,82 @@ pub fn step_prs(conn: &Connection, step_id: i64) -> anyhow::Result<Vec<i64>> {
     let numbers = stmt.query_map([step_id], |r| r.get(0))?.collect::<Result<_, _>>()?;
     Ok(numbers)
 }
+
+/// Where the agent is, for hello: each step that's under way, with the tasks in doing, the next
+/// one, what's blocked by what and the step's open PRs; and, when more than a step or two of PRs
+/// wait for the owner, a line saying so.
+pub fn where_json(conn: &Connection, project_id: i64) -> anyhow::Result<Value> {
+    let ms = projects::milestones(conn, project_id)?;
+    let mut tasks =
+        records::query(conn, &Query { project_id: Some(project_id), kinds: vec![Kind::Task], ..Default::default() })?;
+    sort_by_position(&mut tasks);
+    let mut out = Vec::new();
+    for m in ms.iter().filter(|m| m.state == "active") {
+        // A milestone with steps is shown through its steps; once they're all concluded, as itself,
+        // with what comes next.
+        let steps: Vec<&Milestone> = ms.iter().filter(|s| s.parent_id == Some(m.id)).collect();
+        if m.parent_id.is_none() && !steps.is_empty() {
+            if steps.iter().all(|s| s.state == "closed") {
+                out.push(json!({"milestone": m.name, "title": m.title, "doing": [], "next": null, "blocked": [],
+                    "hint": "every step is concluded: add the next step, or plan its release and tag (add_release)"}));
+            }
+            continue;
+        }
+        let mine: Vec<&Record> = tasks.iter().filter(|t| t.milestone_id == Some(m.id)).collect();
+        let doing: Vec<Value> =
+            mine.iter().filter(|t| t.state == "doing").map(|t| json!({"id": t.short_id(), "title": t.title})).collect();
+        let next = mine
+            .iter()
+            .find(|t| t.state == "todo")
+            .map(|t| json!({"id": t.short_id(), "title": t.title, "estimate": t.data.get("estimate")}));
+        let mut blocked = Vec::new();
+        for t in mine.iter().filter(|t| t.state == "blocked") {
+            let qs = sync::blocking_questions(conn, t.id)?;
+            let by = if qs.is_empty() {
+                t.str("blocked_note").to_owned()
+            } else {
+                qs.iter().map(|q| q.0.clone()).collect::<Vec<_>>().join(", ")
+            };
+            blocked.push(json!({"id": t.short_id(), "title": t.title, "by": by}));
+        }
+        let open = mine.iter().filter(|t| OPEN.contains(&t.state.as_str())).count();
+        let parent = m.parent_id.and_then(|p| ms.iter().find(|x| x.id == p)).map(|p| p.name.clone());
+        let mut v = json!({"step": m.name, "title": m.title, "doing": doing, "next": next, "blocked": blocked});
+        if let Some(p) = parent {
+            v["milestone"] = p.into();
+        }
+        let prs = sync::step_prs(conn, m.id)?;
+        let mut hints = Vec::new();
+        if !prs.is_empty() {
+            v["prs"] = prs.iter().map(|n| format!("#{n}")).collect::<Vec<_>>().into();
+        }
+        if prs.len() > 1 {
+            hints.push(format!(
+                "this step's tasks are in {} open PRs: a step is one PR (one per theme in a big step), each task a commit in it",
+                prs.len()
+            ));
+        }
+        if open == 0 && !mine.is_empty() {
+            hints.push("every task is done or in review: conclude_step when you're through".to_owned());
+        }
+        if !hints.is_empty() {
+            v["hint"] = hints.join("; ").into();
+        }
+        out.push(v);
+    }
+    // Drafts aren't waiting for the owner: they aren't ready.
+    let waiting: Vec<i64> = crate::prs::sync::merge_order(conn, project_id)?
+        .into_iter()
+        .filter(|o| !o.record.data.get("draft").and_then(Value::as_bool).unwrap_or(false))
+        .map(|o| o.record.number)
+        .collect();
+    if waiting.len() > WAITING_PRS {
+        out.push(json!({"prs_waiting": waiting.len(), "hint": format!(
+            "{} PRs wait for the owner, #{} first: keep it to a step or two (a PR per step, each task a commit in it), \
+             and tell them what to try and merge before you stack more",
+            waiting.len(),
+            waiting[0]
+        )}));
+    }
+    Ok(Value::Array(out))
+}

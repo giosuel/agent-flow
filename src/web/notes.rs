@@ -173,7 +173,7 @@ async fn upload(
                 return Ok(r);
             }
             // A record (T-12) or a step (P9.R): a note can belong to either.
-            let (shows, step) = crate::notes::target(c, &project, q.record.trim())?;
+            let (shows, step) = crate::notes::sync::target(c, &project, q.record.trim())?;
             let r = records::sync::create(
                 c,
                 project.id,

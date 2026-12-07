@@ -42,7 +42,7 @@ pub async fn view(state: &AppState) -> View {
         .call(move |c| {
             let error: Option<String> =
                 c.query_row("SELECT value FROM settings WHERE key = 'consultant.error'", [], |r| r.get(0)).ok();
-            Ok((consultant::is_on(c)?, consultant::session_link(c, &f2)?, error.filter(|e| !e.is_empty())))
+            Ok((consultant::sync::is_on(c)?, consultant::sync::session_link(c, &f2)?, error.filter(|e| !e.is_empty())))
         })
         .await
         .unwrap_or((false, None, None));
@@ -73,9 +73,9 @@ async fn note_error(state: &AppState, e: &str) {
 async fn bring_up(state: &AppState) -> anyhow::Result<()> {
     consultant::login_ok().await?;
     let data = state.config.data_dir();
-    let token = state.db.call(consultant::new_token).await?;
+    let token = state.db.call(consultant::sync::new_token).await?;
     let folder = consultant::write_folder(&data, &token, &state.config.public_url, &state.config.flow_bin())?;
-    let resume = state.db.call(|c| consultant::resume_first(c)).await?;
+    let resume = state.db.call(|c| consultant::sync::resume_first(c)).await?;
     // With a user of its own, the server trusts the folder for Claude Code (no question to answer
     // on the first start); sharing the agents' user, the owner answers it once in tmux.
     if separate_user(state) {
@@ -112,7 +112,7 @@ async fn on(
         note_error(&state, &format!("{e:#}")).await;
         return Ok(Redirect::to("/settings?s=consultant").into_response());
     }
-    state.db.call(|c| consultant::set_on(c, true)).await?;
+    state.db.call(|c| consultant::sync::set_on(c, true)).await?;
     if !consultant::running(&state.config.data_dir()).await
         && let Err(e) = bring_up(&state).await
     {
@@ -129,7 +129,7 @@ async fn off(
     Extension(ip): Extension<ClientIp>,
 ) -> AppResult<Response> {
     actor.require_owner()?;
-    state.db.call(|c| consultant::set_on(c, false)).await?;
+    state.db.call(|c| consultant::sync::set_on(c, false)).await?;
     let _ = consultant::stop(&state.config.data_dir()).await;
     activity::write(&state.db, Entry::new(&actor, Via::Page, Action::Write, "consultant switched off").ip(Some(ip.0)))
         .await;
@@ -144,7 +144,7 @@ pub fn spawn_watchdog(state: AppState) {
         let mut tick = tokio::time::interval(every);
         loop {
             tick.tick().await;
-            let on = state.db.call(|c| consultant::is_on(c)).await.unwrap_or(false);
+            let on = state.db.call(|c| consultant::sync::is_on(c)).await.unwrap_or(false);
             if !on {
                 beat.round();
                 continue;
@@ -157,7 +157,7 @@ pub fn spawn_watchdog(state: AppState) {
                 }
             }
             let (root, folder) = (consultant::transcripts_root(), consultant::dir(&state.config.data_dir()));
-            if let Err(e) = state.db.call(move |c| consultant::ingest(c, &root, &folder)).await {
+            if let Err(e) = state.db.call(move |c| consultant::sync::ingest(c, &root, &folder)).await {
                 tracing::warn!("the consultant's conversations: {e:#}");
             }
             beat.round();

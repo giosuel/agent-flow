@@ -108,7 +108,7 @@ async fn dashboard(
     let data = state
         .db
         .call(move |c| {
-            let w = waiting::load(c)?;
+            let w = waiting::sync::load(c)?;
             let all_projects = projects::sync::list(c)?;
             let names: std::collections::HashMap<String, String> =
                 all_projects.iter().map(|p| (p.slug.clone(), p.name.clone())).collect();

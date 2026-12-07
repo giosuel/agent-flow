@@ -175,13 +175,13 @@ impl FlowMcp {
                 let buttons = |c: &rusqlite::Connection, id: i64| -> anyhow::Result<Vec<Value>> {
                     let mut out = Vec::new();
                     for b in actions::sync::for_record(c, id)? {
-                        let why = actions::enabled(c, &b)?.err();
+                        let why = actions::sync::enabled(c, &b)?.err();
                         out.push(json!({"id": b.id, "label": b.label, "state": b.state, "locked_because": why, "exit_code": b.exit_code}));
                     }
                     Ok(out)
                 };
                 let mut list = Vec::new();
-                for o in prs::merge_order(c, project.id)? {
+                for o in prs::sync::merge_order(c, project.id)? {
                     let r = &o.record;
                     list.push(json!({
                         "position": o.position, "id": r.ref_id, "title": r.title, "after": o.after.map(|n| format!("PR-{n}")),
@@ -192,7 +192,7 @@ impl FlowMcp {
                 let mut releases = Vec::new();
                 for r in records::sync::query(c, &records::Query { project_id: Some(project.id), kinds: vec![Kind::Release], states: vec!["waiting".into(), "planned".into()], ..Default::default() })? {
                     releases.push(json!({"id": r.ref_id, "tag": r.str("tag"), "title": r.title, "waits_for": r.data.get("waits_for"),
-                        "all_merged": crate::prs::release_ready(c, &r)?, "buttons": buttons(c, r.id)?}));
+                        "all_merged": crate::prs::sync::release_ready(c, &r)?, "buttons": buttons(c, r.id)?}));
                 }
                 Ok(Outcome::new(json!({"merge_order": list, "releases": releases})).summary("pull_requests").project(project.slug))
             })
@@ -258,7 +258,7 @@ impl FlowMcp {
                     },
                 )?;
                 // Everything still to test comes along (the owner, 2026-11-11).
-                let to_test = crate::totest::attach_to_release(&tx, &r, &a.name())?;
+                let to_test = crate::totest::sync::attach_to_release(&tx, &r, &a.name())?;
                 // Its Push tag button, so the agent doesn't write it by hand (Imaginarium's agent,
                 // 2026-11-12); GitHub's API makes the tag, so no folder is needed.
                 let mut button = Value::Null;

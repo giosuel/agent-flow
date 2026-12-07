@@ -8,11 +8,14 @@
 //! marks it), or the agent drops it. Every new release links the items open at the time, and keeps
 //! the first release an item came with; release and build pages show what's still open.
 
-use rusqlite::Connection;
 use serde_json::{Map, Value, json};
 
+use crate::q;
 use crate::records::{self, Kind, NewRecord, Patch, Query, Record};
+use crate::sql::Conn;
 use crate::util::now_ms;
+
+pub mod sync;
 
 pub fn check_category(c: &str) -> anyhow::Result<String> {
     let c = c.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -24,8 +27,8 @@ pub fn check_category(c: &str) -> anyhow::Result<String> {
 
 /// Adds something to test; `build` is the build it comes with, if the agent says (an item without
 /// one goes with the first build published after it, see `build_of`).
-pub fn add(
-    conn: &Connection,
+pub async fn add(
+    conn: &mut Conn,
     project_id: i64,
     author: &str,
     title: &str,
@@ -48,7 +51,7 @@ pub fn add(
     if let Some(b) = build {
         data.insert("build".into(), b.short_id().into());
     }
-    let r = records::sync::create(
+    let r = records::create(
         conn,
         project_id,
         author,
@@ -60,9 +63,10 @@ pub fn add(
             data,
             ..Default::default()
         },
-    )?;
+    )
+    .await?;
     if let Some(b) = build {
-        records::sync::link(conn, &r, b, "tests", author)?;
+        records::link(conn, &r, b, "tests", author).await?;
     }
     Ok(r)
 }
@@ -81,7 +85,7 @@ pub fn build_of(item: &Record, builds: &[&Record]) -> Option<String> {
 /// The owner's verdict on one item, from a page: works (tested, done), problem (stays open with
 /// the problem in their words) or skip (dropped: they won't try it). The agent hears each.
 /// A person marks an item tested (`by`: their username, D-272).
-pub fn owner_mark(conn: &Connection, item: &Record, verdict: &str, note: &str, by: &str) -> anyhow::Result<Record> {
+pub async fn owner_mark(conn: &mut Conn, item: &Record, verdict: &str, note: &str, by: &str) -> anyhow::Result<Record> {
     if item.kind != Kind::Test {
         anyhow::bail!("{} isn't something to test", item.ref_id);
     }
@@ -128,19 +132,16 @@ pub fn owner_mark(conn: &Connection, item: &Record, verdict: &str, note: &str, b
         _ => anyhow::bail!("the verdict is works, problem or skip"),
     };
     let news = if verdict == "works" && !note.is_empty() { format!("{news}. Note: \"{note}\"") } else { news };
-    let (r, _) = records::sync::update(
-        conn,
-        item,
-        by,
-        Patch { state, data, quiet: true, note: history.into(), ..Default::default() },
-    )?;
-    records::sync::event(conn, Some(item.project_id), Some(item.id), &format!("test.{verdict}"), &news, by)?;
+    let (r, _) =
+        records::update(conn, item, by, Patch { state, data, quiet: true, note: history.into(), ..Default::default() })
+            .await?;
+    records::event(conn, Some(item.project_id), Some(item.id), &format!("test.{verdict}"), &news, by).await?;
     Ok(r)
 }
 
 /// A project's open items, by category (in the order categories first appeared), oldest first.
-pub fn open_items(conn: &Connection, project_id: i64) -> anyhow::Result<Vec<Record>> {
-    let mut items = records::sync::query(
+pub async fn open_items(conn: &mut Conn, project_id: i64) -> anyhow::Result<Vec<Record>> {
+    let mut items = records::query(
         conn,
         &Query {
             project_id: Some(project_id),
@@ -149,7 +150,8 @@ pub fn open_items(conn: &Connection, project_id: i64) -> anyhow::Result<Vec<Reco
             limit: 0,
             ..Default::default()
         },
-    )?;
+    )
+    .await?;
     items.sort_by_key(|r| r.created_at);
     let mut order: Vec<String> = Vec::new();
     for r in &items {
@@ -163,17 +165,15 @@ pub fn open_items(conn: &Connection, project_id: i64) -> anyhow::Result<Vec<Reco
 }
 
 /// How many are open, per project.
-pub fn open_count(conn: &Connection, project_id: i64) -> anyhow::Result<i64> {
-    Ok(conn.query_row(
-        "SELECT count(*) FROM records WHERE project_id = ?1 AND kind = 'test' AND state = 'open'",
-        [project_id],
-        |r| r.get(0),
-    )?)
+pub async fn open_count(conn: &mut Conn, project_id: i64) -> anyhow::Result<i64> {
+    q!("SELECT count(*) FROM records WHERE project_id = ?1 AND kind = 'test' AND state = 'open'", project_id)
+        .one(conn)
+        .await
 }
 
 /// The ones tested or dropped, newest first.
-pub fn done_items(conn: &Connection, project_id: i64, limit: i64) -> anyhow::Result<Vec<Record>> {
-    let mut items = records::sync::query(
+pub async fn done_items(conn: &mut Conn, project_id: i64, limit: i64) -> anyhow::Result<Vec<Record>> {
+    let mut items = records::query(
         conn,
         &Query {
             project_id: Some(project_id),
@@ -182,7 +182,8 @@ pub fn done_items(conn: &Connection, project_id: i64, limit: i64) -> anyhow::Res
             limit: 0,
             ..Default::default()
         },
-    )?;
+    )
+    .await?;
     items.sort_by_key(|r| std::cmp::Reverse(r.updated_at));
     items.truncate(limit as usize);
     Ok(items)
@@ -190,24 +191,24 @@ pub fn done_items(conn: &Connection, project_id: i64, limit: i64) -> anyhow::Res
 
 /// A new release takes every open item along: linked to it, and the first release an item came
 /// with is kept on the item.
-pub fn attach_to_release(conn: &Connection, release: &Record, author: &str) -> anyhow::Result<usize> {
+pub async fn attach_to_release(conn: &mut Conn, release: &Record, author: &str) -> anyhow::Result<usize> {
     let tag = release.str("tag").to_owned();
     let label = if tag.is_empty() { release.title.clone() } else { tag };
-    let items = open_items(conn, release.project_id)?;
+    let items = open_items(conn, release.project_id).await?;
     for item in &items {
-        records::sync::link(conn, item, release, "tests", author)?;
+        records::link(conn, item, release, "tests", author).await?;
         if item.str("first_release").is_empty() {
             let mut data = Map::new();
             data.insert("first_release".into(), label.clone().into());
-            records::sync::update(conn, item, author, Patch { data, quiet: true, ..Default::default() })?;
+            records::update(conn, item, author, Patch { data, quiet: true, ..Default::default() }).await?;
         }
     }
     Ok(items.len())
 }
 
 /// The owner ticked these and sent: tested, it works. The agent hears it, with the owner's note.
-pub fn owner_tested(
-    conn: &Connection,
+pub async fn owner_tested(
+    conn: &mut Conn,
     project_id: i64,
     ids: &[i64],
     note: &str,
@@ -215,7 +216,7 @@ pub fn owner_tested(
 ) -> anyhow::Result<Vec<Record>> {
     let mut done = Vec::new();
     for &id in ids {
-        let r = records::sync::get(conn, id)?;
+        let r = records::get(conn, id).await?;
         if r.project_id != project_id || r.kind != Kind::Test || r.state != "open" {
             continue;
         }
@@ -226,7 +227,7 @@ pub fn owner_tested(
         if !note.trim().is_empty() {
             data.insert("owner_note".into(), note.trim().into());
         }
-        let (r, _) = records::sync::update(
+        let (r, _) = records::update(
             conn,
             &r,
             by,
@@ -237,7 +238,8 @@ pub fn owner_tested(
                 note: "tested by the owner: works".into(),
                 ..Default::default()
             },
-        )?;
+        )
+        .await?;
         done.push(r);
     }
     if !done.is_empty() {
@@ -247,15 +249,15 @@ pub fn owner_tested(
         } else {
             format!("Owner tested, works: {list}. Note: \"{}\"", note.trim())
         };
-        records::sync::event(conn, Some(project_id), done.first().map(|r| r.id), "test.tested", &what, by)?;
+        records::event(conn, Some(project_id), done.first().map(|r| r.id), "test.tested", &what, by).await?;
     }
     Ok(done)
 }
 
 /// The agent, after talking to the owner: tested and works, a problem (the item stays open, with
 /// the problem noted), or dropped (no longer needed).
-pub fn agent_resolve(
-    conn: &Connection,
+pub async fn agent_resolve(
+    conn: &mut Conn,
     item: &Record,
     result: &str,
     note: &str,
@@ -296,6 +298,6 @@ pub fn agent_resolve(
         }
         _ => anyhow::bail!("the result is works, problem or dropped"),
     };
-    let (r, _) = records::sync::update(conn, item, author, Patch { state, data, ..Default::default() })?;
+    let (r, _) = records::update(conn, item, author, Patch { state, data, ..Default::default() }).await?;
     Ok(r)
 }

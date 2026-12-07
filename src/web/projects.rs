@@ -323,7 +323,7 @@ async fn setup_code(
         .db
         .call(move |c| {
             let p = projects::sync::require(c, &s)?;
-            let code = crate::onboard::new_setup_code(c, p.id, &me)?;
+            let code = crate::onboard::sync::new_setup_code(c, p.id, &me)?;
             Ok((p, code))
         })
         .await?;
@@ -510,14 +510,14 @@ async fn list(
                 if questions > 0 {
                     waits.push((super::tone::tone("open"), plural(questions, "question", "questions")));
                 }
-                let merges = crate::prs::merge_order(c, p.id)?
+                let merges = crate::prs::sync::merge_order(c, p.id)?
                     .iter()
                     .filter(|o| o.after.is_none() && crate::prs::ready_in_order(o).is_ok())
                     .count() as i64;
                 if merges > 0 {
                     waits.push((super::tone::tone("ready"), format!("{merges} to merge")));
                 }
-                let to_test = crate::totest::open_count(c, p.id)?;
+                let to_test = crate::totest::sync::open_count(c, p.id)?;
                 if to_test > 0 {
                     waits.push((super::tone::tone("to test"), format!("{to_test} to test")));
                 }
@@ -1718,8 +1718,8 @@ fn build_project_page(
     let (external, external_done) = external_rows(c, &all, now)?;
     Ok(ProjectPage {
         path: Vec::new(),
-        to_test_open: crate::totest::open_count(c, p.id)?,
-        doc_line: super::projectdoc::short_line(&crate::projectdoc::get(c, p.id)?, now_ms()),
+        to_test_open: crate::totest::sync::open_count(c, p.id)?,
+        doc_line: super::projectdoc::short_line(&crate::projectdoc::sync::get(c, p.id)?, now_ms()),
         notes: None,
         dview: None,
         bview: None,
@@ -1814,7 +1814,7 @@ fn build_project_page(
             Vec::new()
         },
         tags: if tab == "prs" { super::buttons::tag_lines(c, p.id, &p.repo, tz)?.0 } else { Vec::new() },
-        tags_total: if tab == "prs" { crate::prs::repo_tags(c, p.id, 0)?.1 } else { 0 },
+        tags_total: if tab == "prs" { crate::prs::sync::repo_tags(c, p.id, 0)?.1 } else { 0 },
         notice: None,
         notice_bad: false,
         next: String::new(),

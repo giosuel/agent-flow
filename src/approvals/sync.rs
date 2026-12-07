@@ -308,3 +308,105 @@ pub fn create(
     }
     bail!("couldn't make a code; try again")
 }
+
+/// Does an approved request that needs only the database: everything but importing PRs, which
+/// asks GitHub first (see the web handler). `by` approved it, so it's done as them: what it
+/// writes carries their name, and the tokens it makes are theirs to answer for (they go when the
+/// person is removed). Approving and doing are two database calls: a token isn't made for someone
+/// removed or set up again between them (`auth::create_token_as`).
+pub fn execute(c: &mut Connection, a: &Approval, by: &Actor) -> anyhow::Result<Value> {
+    let who = by.name();
+    let s = |k: &str| a.args.get(k).and_then(Value::as_str).unwrap_or("").trim().to_owned();
+    let n = |k: &str| a.args.get(k).and_then(Value::as_i64).unwrap_or(0);
+    match a.action.as_str() {
+        "connect" => {
+            let (id, secret) = auth::sync::create_token_as(c, TokenKind::Device, &a.machine, None, by)?;
+            Ok(json!({"token": secret, "id": id, "name": a.machine}))
+        }
+        "token_create" => {
+            let kind: TokenKind = s("kind").parse()?;
+            let project = (kind == TokenKind::Project).then(|| s("project"));
+            let name = if s("name").is_empty() { format!("{} agent", s("project")) } else { s("name") };
+            let (id, secret) = auth::sync::create_token_as(c, kind, &name, project.as_deref(), by)?;
+            Ok(json!({"token": secret, "id": id, "name": name}))
+        }
+        "token_revoke" => {
+            if !auth::sync::revoke_token(c, n("id"))? {
+                bail!("no active token {}", n("id"));
+            }
+            Ok(json!({"revoked": n("id")}))
+        }
+        "token_rotate" => {
+            let tx = c.transaction()?;
+            let (kind, name, project): (String, String, Option<String>) = tx
+                .query_row(
+                    "SELECT t.kind, t.name, p.slug FROM tokens t LEFT JOIN projects p ON p.id = t.project_id
+                     WHERE t.id = ?1 AND t.revoked_at IS NULL",
+                    [n("id")],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?
+                .with_context(|| format!("no active token {}", n("id")))?;
+            let (id, secret) = auth::sync::create_token_as(&tx, kind.parse()?, &name, project.as_deref(), by)?;
+            auth::sync::revoke_token(&tx, n("id"))?;
+            tx.commit()?;
+            Ok(json!({"token": secret, "id": id, "name": name, "replaces": n("id")}))
+        }
+        "project_add" => {
+            let p = crate::projects::sync::create(c, &s("slug"), &s("name"), &who)?;
+            Ok(json!({"project": p.slug}))
+        }
+        // `flow project setup` in a folder without a code: the project with its M0 and token,
+        // set up in that folder on the asking machine.
+        "project_create" => {
+            let new = crate::onboard::NewProject {
+                name: s("name"),
+                slug: s("slug"),
+                folder: s("folder"),
+                description: s("description"),
+                ..Default::default()
+            };
+            let host = a.machine.rsplit('@').next().unwrap_or(&a.machine).to_owned();
+            let folder = std::path::PathBuf::from(s("folder"));
+            // The repository is set in the same transaction: refused (another project's by now),
+            // nothing is made, where there used to be a project left with a token nobody had.
+            let secret = crate::db::atomic(c, |c| {
+                let (id, secret) = crate::onboard::sync::create_records(c, &new, Some(&folder), Some(&host), true, by)?;
+                if !s("repo").is_empty() {
+                    let patch = crate::projects::ProjectPatch { repo: Some(s("repo")), ..Default::default() };
+                    crate::projects::sync::update(c, id, &patch, &who)?;
+                }
+                anyhow::Ok(secret)
+            })?;
+            Ok(json!({"project": new.slug, "name": new.name, "token": secret}))
+        }
+        // `flow builder add`: the builder and a token that can only connect as it.
+        "builder_create" => {
+            let tx = c.transaction()?;
+            let threads = a.args.get("threads").and_then(Value::as_f64).unwrap_or(8.0);
+            let memory = a.args.get("memory_gb").and_then(Value::as_f64).unwrap_or(16.0);
+            let name = s("name");
+            let b = crate::config::BuildServer {
+                name: crate::remote::sync::same_name(&tx, &name)?.unwrap_or(name),
+                // Starting limits from the machine: a quarter of its threads and memory free
+                // before another job starts, an eighth of its memory kept for its user.
+                min_threads: (threads / 4.0).round().max(1.0),
+                min_memory_gb: (memory / 4.0).round().max(2.0),
+                reserve_memory_gb: (memory / 8.0).round().max(1.0),
+                ..Default::default()
+            };
+            crate::remote::sync::add_daemon(&tx, &b)?;
+            let (id, secret) = auth::sync::create_token_as(&tx, TokenKind::Builder, &b.name, None, by)?;
+            tx.commit()?;
+            Ok(
+                json!({"token": secret, "id": id, "name": b.name, "min_threads": b.min_threads, "min_memory_gb": b.min_memory_gb, "reserve_memory_gb": b.reserve_memory_gb}),
+            )
+        }
+        "builder_remove" => {
+            crate::remote::sync::remove_server(c, &s("name"))?;
+            crate::builders::hub().drop_builder(&s("name"));
+            Ok(json!({"removed": s("name")}))
+        }
+        other => bail!("{other} isn't done here"),
+    }
+}

@@ -140,7 +140,7 @@ pub async fn poll_project(state: &AppState, p: &projects::Project) -> anyhow::Re
     match state.github.tags(&p.repo).await {
         Ok(tags) => {
             let repo = p.repo.clone();
-            state.db.call(move |c| prs::set_repo_tags(c, pid, &repo, &tags)).await?
+            state.db.call(move |c| prs::sync::set_repo_tags(c, pid, &repo, &tags)).await?
         }
         Err(e) => warn(state, &p.slug, format!("reading the tags of {} failed: {e:#}", p.repo)).await,
     }
@@ -154,7 +154,7 @@ pub async fn apply(state: &AppState, p: &projects::Project, repo: &str, info: Pr
         .db
         .call(move |c| {
             let tx = c.transaction()?;
-            let out = prs::sync(&tx, &project, &repo, &info, prs::GITHUB)?;
+            let out = prs::sync::upsert(&tx, &project, &repo, &info, prs::GITHUB)?;
             tx.commit()?;
             Ok(out)
         })
@@ -252,7 +252,8 @@ async fn check_releases(state: &AppState) -> anyhow::Result<()> {
             )?;
             let mut out = Vec::new();
             for r in waiting {
-                if r.data.get("notified_ready").and_then(Value::as_bool).unwrap_or(false) || !prs::release_ready(c, &r)?
+                if r.data.get("notified_ready").and_then(Value::as_bool).unwrap_or(false)
+                    || !prs::sync::release_ready(c, &r)?
                 {
                     continue;
                 }
@@ -294,7 +295,7 @@ async fn check_releases(state: &AppState) -> anyhow::Result<()> {
 
 /// Checks every watched PR and issue on other people's repositories.
 pub async fn poll_contributions(state: &AppState) -> anyhow::Result<()> {
-    let list = state.db.call(|c| crate::contributions::watched(c)).await?;
+    let list = state.db.call(|c| crate::contributions::sync::watched(c)).await?;
     for r in list {
         let (repo, number) =
             (r.str("repo").to_owned(), r.data.get("number").and_then(serde_json::Value::as_i64).unwrap_or(0));
@@ -304,7 +305,7 @@ pub async fn poll_contributions(state: &AppState) -> anyhow::Result<()> {
             // drafted a reply (or the owner sent one) since the list was read.
             Ok(info) => state
                 .db
-                .write(move |c| crate::contributions::update(c, &records::sync::get(c, r.id)?, &info))
+                .write(move |c| crate::contributions::sync::update(c, &records::sync::get(c, r.id)?, &info))
                 .await
                 .map(|_| ()),
             Err(e) => Err(e),

@@ -12,13 +12,16 @@
 use std::path::Path;
 
 use anyhow::bail;
-use rusqlite::{Connection, params};
 use serde_json::{Map, Value, json};
 
 use crate::github::PrInfo;
 use crate::projects::{self, MilestonePatch, NewMilestone, ProjectPatch};
+use crate::q;
 use crate::records::{self, Kind, NewRecord, Record};
+use crate::sql::Conn;
 use crate::util::now_ms;
+
+pub mod sync;
 
 pub const SLUG: &str = "lumen-demo";
 const NAME: &str = "Lumen (demo)";
@@ -28,8 +31,8 @@ const DAY: i64 = 24 * HOUR;
 
 // A local shorthand for records::create; a struct for its arguments would only add noise.
 #[allow(clippy::too_many_arguments)]
-fn rec(
-    c: &Connection,
+async fn rec(
+    c: &mut Conn,
     project: i64,
     kind: Kind,
     title: &str,
@@ -42,7 +45,7 @@ fn rec(
         Value::Object(m) => m,
         _ => Map::new(),
     };
-    records::sync::create(
+    records::create(
         c,
         project,
         SLUG,
@@ -56,15 +59,16 @@ fn rec(
             ..Default::default()
         },
     )
+    .await
 }
 
 /// Creates the demo project; refuses if it's there already.
-pub fn create(c: &mut Connection, data_dir: &Path) -> anyhow::Result<String> {
-    if projects::sync::get(c, SLUG)?.is_some() {
+pub async fn create(c: &mut Conn, data_dir: &Path) -> anyhow::Result<String> {
+    if projects::get(c, SLUG).await?.is_some() {
         bail!("{SLUG} exists already; archive it on its page, or look at it at /p/{SLUG}");
     }
-    let p = projects::sync::create(c, SLUG, NAME, "owner")?;
-    projects::sync::update(
+    let p = projects::create(c, SLUG, NAME, "owner").await?;
+    projects::update(
         c,
         p.id,
         &ProjectPatch {
@@ -82,52 +86,49 @@ pub fn create(c: &mut Connection, data_dir: &Path) -> anyhow::Result<String> {
             ..Default::default()
         },
         SLUG,
-    )?;
-    projects::sync::hello(c, p.id, "Lumen", "giosuel.ch", "Claude Opus 5.5", "high")?;
-    projects::sync::set_agent_note(c, p.id, "T-4 and T-5, with 2 subagents")?;
+    ).await?;
+    projects::hello(c, p.id, "Lumen", "giosuel.ch", "Claude Opus 5.5", "high").await?;
+    projects::set_agent_note(c, p.id, "T-4 and T-5, with 2 subagents").await?;
 
     // Milestones: three done with their tags, M3 under way with steps, two ahead.
-    let ms = |c: &Connection, name: &str, title: &str, parent: Option<i64>| {
-        projects::sync::add_milestone(
-            c,
-            p.id,
-            &NewMilestone { name, title, description: "", parent, before: None },
-            SLUG,
-        )
-    };
-    let set = |c: &Connection, m: &projects::Milestone, state: &str, tag: Option<&str>| {
+    async fn ms(
+        c: &mut Conn,
+        project: i64,
+        name: &str,
+        title: &str,
+        parent: Option<i64>,
+    ) -> anyhow::Result<projects::Milestone> {
+        projects::add_milestone(c, project, &NewMilestone { name, title, description: "", parent, before: None }, SLUG)
+            .await
+    }
+    async fn set(c: &mut Conn, m: &projects::Milestone, state: &str, tag: Option<&str>) -> anyhow::Result<()> {
         let patch = MilestonePatch { state: Some(state.into()), tag: tag.map(Into::into), ..Default::default() };
-        projects::sync::update_milestone(c, m, &patch, SLUG)
-    };
+        projects::update_milestone(c, m, &patch, SLUG).await?;
+        Ok(())
+    }
     for (n, t, tag) in
         [("M0", "Skeleton", "v0.0.1-m0"), ("M1", "Library import", "v0.0.2-m1"), ("M2", "Thumbnails", "v0.0.3-m2")]
     {
-        let m = ms(c, n, t, None)?;
-        set(c, &m, "closed", Some(tag))?;
+        let m = ms(c, p.id, n, t, None).await?;
+        set(c, &m, "closed", Some(tag)).await?;
     }
-    let m3 = ms(c, "M3", "Albums and tags", None)?;
-    set(c, &m3, "active", None)?;
-    let s1 = ms(c, "S1", "Album model", Some(m3.id))?;
-    set(c, &s1, "closed", None)?;
-    c.execute(
-        "UPDATE milestones SET summary = ?1 WHERE id = ?2",
-        rusqlite::params![
-            "Albums table, migrations and smart albums are in. The migration took less than planned: the schema from M1 already had a join table.",
-            s1.id
-        ],
-    )?;
-    let s2 = ms(c, "S2", "Album sidebar", Some(m3.id))?;
-    set(c, &s2, "active", None)?;
-    let s3 = ms(c, "S3", "Tag editor", Some(m3.id))?;
-    let s4 = ms(c, "S4", "End-of-M3 review", Some(m3.id))?;
-    projects::sync::set_review(
+    let m3 = ms(c, p.id, "M3", "Albums and tags", None).await?;
+    set(c, &m3, "active", None).await?;
+    let s1 = ms(c, p.id, "S1", "Album model", Some(m3.id)).await?;
+    set(c, &s1, "closed", None).await?;
+    q!("UPDATE milestones SET summary = ?1 WHERE id = ?2", "Albums table, migrations and smart albums are in. The migration took less than planned: the schema from M1 already had a join table.", s1.id).exec(c).await?;
+    let s2 = ms(c, p.id, "S2", "Album sidebar", Some(m3.id)).await?;
+    set(c, &s2, "active", None).await?;
+    let s3 = ms(c, p.id, "S3", "Tag editor", Some(m3.id)).await?;
+    let s4 = ms(c, p.id, "S4", "End-of-M3 review", Some(m3.id)).await?;
+    projects::set_review(
         c,
         &s4,
         &json!({"reviewers": ["correctness", "UX", "performance"], "commit": "9f3c2e1",
                 "owner_words": "rate the issues by importance and implement the ones you think are necessary", "reports": []}),
-    )?;
-    let m4 = ms(c, "M4", "Search", None)?;
-    ms(c, "M5", "Packaging", None)?;
+    ).await?;
+    let m4 = ms(c, p.id, "M4", "Search", None).await?;
+    ms(c, p.id, "M5", "Packaging", None).await?;
 
     // Tasks in every state.
     let body =
@@ -144,7 +145,7 @@ pub fn create(c: &mut Connection, data_dir: &Path) -> anyhow::Result<String> {
         (s3.id, "Suggest tags from EXIF data", "todo"),
         (m4.id, "Face grouping", "parked"),
     ] {
-        tasks.push(rec(c, p.id, Kind::Task, title, body, state, Some(m), json!({"estimate": "2 h"}))?);
+        tasks.push(rec(c, p.id, Kind::Task, title, body, state, Some(m), json!({"estimate": "2 h"})).await?);
     }
     // The review's findings: ranked, one skipped with its reason.
     for (title, importance, state, extra) in [
@@ -161,7 +162,7 @@ pub fn create(c: &mut Connection, data_dir: &Path) -> anyhow::Result<String> {
         if let (Some(d), Some(e)) = (data.as_object_mut(), extra.as_object()) {
             d.extend(e.clone());
         }
-        rec(c, p.id, Kind::Task, title, "", state, Some(s4.id), data)?;
+        rec(c, p.id, Kind::Task, title, "", state, Some(s4.id), data).await?;
     }
 
     // Questions: one blocking a task, with options; a plain one; one answered.
@@ -177,8 +178,8 @@ pub fn create(c: &mut Connection, data_dir: &Path) -> anyhow::Result<String> {
             {"title": "A: a list of names", "detail": "Fits 40 albums without scrolling; quick to scan."},
             {"title": "B: a grid of covers", "detail": "Prettier, but shows only about 10 at once."}
         ], "recommended": 1}),
-    )?;
-    records::sync::link(c, &q1, &tasks[5], "blocks", SLUG)?;
+    ).await?;
+    records::link(c, &q1, &tasks[5], "blocks", SLUG).await?;
     rec(
         c,
         p.id,
@@ -188,7 +189,8 @@ pub fn create(c: &mut Connection, data_dir: &Path) -> anyhow::Result<String> {
         "open",
         None,
         json!({}),
-    )?;
+    )
+    .await?;
     let q3 = rec(
         c,
         p.id,
@@ -198,8 +200,8 @@ pub fn create(c: &mut Connection, data_dir: &Path) -> anyhow::Result<String> {
         "open",
         None,
         json!({"options": [{"title": "Each PR on the one before", "detail": ""}, {"title": "All on main", "detail": ""}], "recommended": 1}),
-    )?;
-    let q3 = records::sync::answer_question(c, &q3, Some(1), "each on the one before, like always", "owner")?;
+    ).await?;
+    let q3 = records::answer_question(c, &q3, Some(1), "each on the one before, like always", "owner").await?;
 
     // Decisions and an ADR.
     let said = |days: i64| now_ms() - days * DAY;
@@ -212,7 +214,8 @@ pub fn create(c: &mut Connection, data_dir: &Path) -> anyhow::Result<String> {
         "current",
         None,
         json!({"owner_words": "keep the db small, put thumbnails in ~/.cache", "said_at": said(9), "source": "owner"}),
-    )?;
+    )
+    .await?;
     let d2 = rec(
         c,
         p.id,
@@ -222,8 +225,9 @@ pub fn create(c: &mut Connection, data_dir: &Path) -> anyhow::Result<String> {
         "current",
         None,
         json!({"owner_words": "each on the one before, like always", "said_at": said(1), "source": "owner"}),
-    )?;
-    records::sync::link(c, &d2, &q3, "answers", SLUG)?;
+    )
+    .await?;
+    records::link(c, &d2, &q3, "answers", SLUG).await?;
     rec(
         c,
         p.id,
@@ -233,7 +237,8 @@ pub fn create(c: &mut Connection, data_dir: &Path) -> anyhow::Result<String> {
         "current",
         None,
         json!({"owner_words": "do albums before search", "said_at": said(5), "source": "owner"}),
-    )?;
+    )
+    .await?;
     let adr = rec(
         c,
         p.id,
@@ -243,8 +248,9 @@ pub fn create(c: &mut Connection, data_dir: &Path) -> anyhow::Result<String> {
         "current",
         None,
         json!({"repo": REPO, "path": "docs/adr/0007-one-db-per-library.md", "adr_number": 7}),
-    )?;
-    records::sync::link(c, &adr, &d1, "records", SLUG)?;
+    )
+    .await?;
+    records::link(c, &adr, &d1, "records", SLUG).await?;
 
     // A stack of PRs (#12 ← #13 ← #14), a draft, and a merged one; buttons only echo.
     let mut prs = Vec::new();
@@ -274,12 +280,13 @@ pub fn create(c: &mut Connection, data_dir: &Path) -> anyhow::Result<String> {
             mergeable: "mergeable".into(),
             ci: "passing".into(),
         };
-        let (r, _) = crate::prs::sync(c, &projects::sync::get_by_id(c, p.id)?, REPO, &info, SLUG)?;
+        let project = projects::get_by_id(c, p.id).await?;
+        let (r, _) = crate::prs::upsert(c, &project, REPO, &info, SLUG).await?;
         prs.push(r);
     }
-    records::sync::link(c, &prs[1], &tasks[2], "implements", SLUG)?;
-    records::sync::link(c, &prs[2], &tasks[3], "implements", SLUG)?;
-    records::sync::link(c, &prs[3], &tasks[4], "implements", SLUG)?;
+    records::link(c, &prs[1], &tasks[2], "implements", SLUG).await?;
+    records::link(c, &prs[2], &tasks[3], "implements", SLUG).await?;
+    records::link(c, &prs[3], &tasks[4], "implements", SLUG).await?;
     let release = rec(
         c,
         p.id,
@@ -289,7 +296,8 @@ pub fn create(c: &mut Connection, data_dir: &Path) -> anyhow::Result<String> {
         "waiting",
         Some(m3.id),
         json!({"tag": "v0.0.4-m3", "waits_for": [prs[1].ref_id, prs[2].ref_id, prs[3].ref_id]}),
-    )?;
+    )
+    .await?;
     let requires = vec![prs[3].ref_id.clone()];
     let b = crate::actions::NewButton {
         label: "Push tag v0.0.4-m3",
@@ -298,11 +306,12 @@ pub fn create(c: &mut Connection, data_dir: &Path) -> anyhow::Result<String> {
         workdir: "~",
         requires: &requires,
     };
-    crate::actions::sync::add(c, &release, &b, SLUG)?;
+    crate::actions::add(c, &release, &b, SLUG).await?;
 
     // Two builds that `flow run lumen-demo` really runs: B-1 tried, B-2 waiting for feedback.
     let b1 =
-        build(c, p.id, data_dir, "M2 thumbnails", "f3a91c2", &["Thumbnails: open a folder of 500 photos"], "tried")?;
+        build(c, p.id, data_dir, "M2 thumbnails", "f3a91c2", &["Thumbnails: open a folder of 500 photos"], "tried")
+            .await?;
     for (title, state, words) in [
         ("Thumbnails", "works", "fast, even on the big folder"),
         ("General note", "note", "the window could remember its size"),
@@ -317,8 +326,8 @@ pub fn create(c: &mut Connection, data_dir: &Path) -> anyhow::Result<String> {
             data,
             ..Default::default()
         };
-        let fb = records::sync::create(c, p.id, "owner", new)?;
-        records::sync::link(c, &fb, &b1, "feedback_on", "owner")?;
+        let fb = records::create(c, p.id, "owner", new).await?;
+        records::link(c, &fb, &b1, "feedback_on", "owner").await?;
     }
     build(
         c,
@@ -328,7 +337,8 @@ pub fn create(c: &mut Connection, data_dir: &Path) -> anyhow::Result<String> {
         "8b04d7e",
         &["Albums: make an album and drag three photos onto it", "Rename: double-click an album's name"],
         "published",
-    )?;
+    )
+    .await?;
 
     // Screenshots, drawn here: two mockups, a test build, a spike test and a bug.
     for (i, (name, category, desc, link)) in [
@@ -343,12 +353,12 @@ pub fn create(c: &mut Connection, data_dir: &Path) -> anyhow::Result<String> {
     {
         let png = mock_png(i);
         let data = json!({"category": category, "mime": "image/png", "ext": "png", "size": png.len(), "width": 640, "height": 400});
-        let r = rec(c, p.id, Kind::Screenshot, name, desc, "current", None, data)?;
+        let r = rec(c, p.id, Kind::Screenshot, name, desc, "current", None, data).await?;
         let path = crate::screenshots::path(data_dir, SLUG, r.number, "png");
         std::fs::create_dir_all(path.parent().unwrap_or(data_dir))?;
         std::fs::write(&path, &png)?;
         if let Some(t) = link {
-            records::sync::link(c, &r, &tasks[t], "shows", SLUG)?;
+            records::link(c, &r, &tasks[t], "shows", SLUG).await?;
         }
     }
 
@@ -356,29 +366,16 @@ pub fn create(c: &mut Connection, data_dir: &Path) -> anyhow::Result<String> {
     let now = now_ms();
     for i in 0..300i64 {
         let at = now - (i * 7 * DAY / 300) - (i % 7) * 60_000;
-        c.execute(
-            "INSERT OR IGNORE INTO usage (message_id, at, folder, cwd, session, subagent, model, project_id, task_id,
+        q!("INSERT OR IGNORE INTO usage (message_id, at, folder, cwd, session, subagent, model, project_id, task_id,
                input, output, cache_write, cache_read)
-             VALUES (?1, ?2, '-home-viber-lumen-demo', '', 'lumen-demo-session', ?3, 'claude-opus-5-5', ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![
-                format!("demo-{i}"),
-                at,
-                i % 4 == 0,
-                p.id,
-                tasks[(i as usize) % tasks.len()].id,
-                40 + i % 90,
-                600 + (i * 37) % 2400,
-                (i * 911) % 12_000,
-                40_000 + (i * 1_733) % 90_000
-            ],
-        )?;
+             VALUES (?1, ?2, '-home-viber-lumen-demo', '', 'lumen-demo-session', ?3, 'claude-opus-5-5', ?4, ?5, ?6, ?7, ?8, ?9)", format!("demo-{i}"), at, i % 4 == 0, p.id, tasks[(i as usize) % tasks.len()].id, 40 + i % 90, 600 + (i * 37) % 2400, (i * 911) % 12_000, 40_000 + (i * 1_733) % 90_000).exec(c).await?;
     }
     Ok(format!("Created {NAME} at /p/{SLUG}: archive it from its page when you're done."))
 }
 
 /// A real build: a folder with a script that says it's the demo, packed like `flow publish`.
-fn build(
-    c: &Connection,
+async fn build(
+    c: &mut Conn,
     project: i64,
     data_dir: &Path,
     summary: &str,
@@ -416,6 +413,7 @@ fn build(
                "size": manifest.total, "files_count": manifest.files.len(), "features": feats,
                "ready_for_feedback": state == "published"}),
     )
+    .await
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -536,8 +534,8 @@ mod tests {
         let db = crate::db::Db::open(&dir.path().join("flow.db")).unwrap();
         let d = dir.path().to_owned();
         db.call_blocking(move |c| {
-            create(c, &d)?;
-            assert!(create(c, &d).is_err(), "only once");
+            super::sync::create(c, &d)?;
+            assert!(super::sync::create(c, &d).is_err(), "only once");
             let all = records::sync::query(c, &records::Query { limit: 0, ..Default::default() })?;
             for kind in [
                 Kind::Task,
@@ -555,7 +553,7 @@ mod tests {
             let png = std::fs::read(crate::screenshots::path(&d, SLUG, 1, "png"))?;
             assert_eq!(crate::screenshots::sniff(&png), Some(("image/png", "png")));
             assert_eq!(crate::screenshots::png_size(&png), Some((640, 400)));
-            let waiting = crate::waiting::load(c)?;
+            let waiting = crate::waiting::sync::load(c)?;
             assert_eq!(waiting.merges.len(), 1, "the stack's first PR can be merged now");
             assert_eq!(waiting.builds.len(), 1);
             Ok(())

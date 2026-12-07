@@ -2,11 +2,13 @@
 //! and watched: a new comment, a merge or a close is told to that project's agent. (This replaces
 //! the consultant's external-watch timer once the agents move over.)
 
-use rusqlite::Connection;
 use serde_json::{Map, Value};
 
 use crate::github::ItemInfo;
 use crate::records::{self, Kind, NewRecord, Patch, Query, Record};
+use crate::sql::Conn;
+
+pub mod sync;
 
 /// The state of one still open on GitHub, so still watched.
 const WATCHING: &str = "sent";
@@ -24,8 +26,8 @@ fn finished_state(github_state: &str) -> Option<&'static str> {
 pub const MAX_WATCHED: usize = 50;
 
 /// Refuses a new one when the project watches MAX_WATCHED already.
-pub fn check_room(conn: &Connection, project_id: i64) -> anyhow::Result<()> {
-    let open = records::sync::query(
+pub async fn check_room(conn: &mut Conn, project_id: i64) -> anyhow::Result<()> {
+    let open = records::query(
         conn,
         &Query {
             project_id: Some(project_id),
@@ -34,7 +36,8 @@ pub fn check_room(conn: &Connection, project_id: i64) -> anyhow::Result<()> {
             limit: 0,
             ..Default::default()
         },
-    )?
+    )
+    .await?
     .len();
     if open >= MAX_WATCHED {
         anyhow::bail!("this project watches {open} contributions already; that's the most at once");
@@ -43,18 +46,19 @@ pub fn check_room(conn: &Connection, project_id: i64) -> anyhow::Result<()> {
 }
 
 /// Starts watching `repo#number` for a project. Idempotent.
-pub fn track(
-    conn: &Connection,
+pub async fn track(
+    conn: &mut Conn,
     project_id: i64,
     repo: &str,
     number: i64,
     info: &ItemInfo,
     author: &str,
 ) -> anyhow::Result<Record> {
-    let existing = records::sync::query(
+    let existing = records::query(
         conn,
         &Query { project_id: Some(project_id), kinds: vec![Kind::Contribution], ..Default::default() },
-    )?
+    )
+    .await?
     .into_iter()
     .find(|r| r.str("repo") == repo && r.data.get("number").and_then(Value::as_i64) == Some(number));
     if let Some(r) = existing {
@@ -63,7 +67,7 @@ pub fn track(
     // The draft of this PR or issue, when it was sent some other way (its Send failed and the
     // agent opened it with the owner's go): it becomes the watched record instead of waiting on
     // the owner for good next to a second one (imaginarium/C-2 and C-3, 2026-11-24).
-    if let Some(d) = unsent_draft(conn, project_id, repo, info)? {
+    if let Some(d) = unsent_draft(conn, project_id, repo, info).await? {
         let mut data = Map::new();
         data.insert("number".into(), number.into());
         data.insert("url".into(), info.url.clone().into());
@@ -75,7 +79,7 @@ pub fn track(
         data.insert("reviews".into(), info.reviews.into());
         data.insert("review_comments".into(), info.review_comments.into());
         let state = finished_state(&info.state).unwrap_or(WATCHING);
-        let (r, _) = records::sync::update(
+        let (r, _) = records::update(
             conn,
             &d,
             author,
@@ -86,10 +90,11 @@ pub fn track(
                 note: format!("sent outside AgentFlow: {}", info.url),
                 ..Default::default()
             },
-        )?;
+        )
+        .await?;
         return Ok(r);
     }
-    check_room(conn, project_id)?;
+    check_room(conn, project_id).await?;
     let mut data = Map::new();
     data.insert("repo".into(), repo.into());
     data.insert("number".into(), number.into());
@@ -99,7 +104,7 @@ pub fn track(
     data.insert("reviews".into(), info.reviews.into());
     data.insert("review_comments".into(), info.review_comments.into());
     let state = finished_state(&info.state).unwrap_or(WATCHING);
-    records::sync::create(
+    records::create(
         conn,
         project_id,
         author,
@@ -111,13 +116,14 @@ pub fn track(
             ..Default::default()
         },
     )
+    .await
 }
 
 /// A draft PR or issue of the project, not sent yet, for the same repository with GitHub's title.
-fn unsent_draft(conn: &Connection, project_id: i64, repo: &str, info: &ItemInfo) -> anyhow::Result<Option<Record>> {
+async fn unsent_draft(conn: &mut Conn, project_id: i64, repo: &str, info: &ItemInfo) -> anyhow::Result<Option<Record>> {
     let kind = if info.is_pr { "pr" } else { "issue" };
     let title = info.title.trim();
-    Ok(records::sync::query(
+    Ok(records::query(
         conn,
         &Query {
             project_id: Some(project_id),
@@ -126,7 +132,8 @@ fn unsent_draft(conn: &Connection, project_id: i64, repo: &str, info: &ItemInfo)
             limit: 0,
             ..Default::default()
         },
-    )?
+    )
+    .await?
     .into_iter()
     .find(|r| {
         r.str("repo").eq_ignore_ascii_case(repo)
@@ -137,7 +144,7 @@ fn unsent_draft(conn: &Connection, project_id: i64, repo: &str, info: &ItemInfo)
 }
 
 /// Applies what GitHub says now; returns what to tell the agent, if anything changed.
-pub fn update(conn: &Connection, r: &Record, info: &ItemInfo) -> anyhow::Result<Option<String>> {
+pub async fn update(conn: &mut Conn, r: &Record, info: &ItemInfo) -> anyhow::Result<Option<String>> {
     let state = finished_state(&info.state).unwrap_or(r.state.as_str());
     let counts = [
         ("comments", info.comments, "new comment", "new comments"),
@@ -168,27 +175,29 @@ pub fn update(conn: &Connection, r: &Record, info: &ItemInfo) -> anyhow::Result<
     for (key, now, ..) in counts {
         data.insert(key.into(), now.into());
     }
-    let (r, _) = records::sync::update(
+    let (r, _) = records::update(
         conn,
         r,
         "github",
         // Only a state GitHub reports is written: "the state I read" would undo a change since.
         Patch { state: finished_state(&info.state).map(Into::into), data, quiet: true, ..Default::default() },
-    )?;
+    )
+    .await?;
     if news.is_empty() {
         return Ok(None);
     }
     let what = format!("{}: {} ({})", r.title, news.join(", "), r.str("url"));
-    records::sync::event(conn, Some(r.project_id), Some(r.id), "contribution.updated", &what, "github")?;
+    records::event(conn, Some(r.project_id), Some(r.id), "contribution.updated", &what, "github").await?;
     Ok(Some(what))
 }
 
 /// Contributions still worth watching: not merged or closed.
-pub fn watched(conn: &Connection) -> anyhow::Result<Vec<Record>> {
-    records::sync::query(
+pub async fn watched(conn: &mut Conn) -> anyhow::Result<Vec<Record>> {
+    records::query(
         conn,
         &Query { kinds: vec![Kind::Contribution], states: vec![WATCHING.into()], ..Default::default() },
     )
+    .await
 }
 
 #[cfg(test)]
@@ -221,16 +230,16 @@ mod tests {
                 reviews,
                 review_comments,
             };
-            let r = track(c, p.id, "ophymx/formulary", 4, &pr(0, 0), "consultant")?;
-            let news = update(c, &r, &pr(1, 3))?.unwrap();
+            let r = super::sync::track(c, p.id, "ophymx/formulary", 4, &pr(0, 0), "consultant")?;
+            let news = super::sync::update(c, &r, &pr(1, 3))?.unwrap();
             assert!(news.contains("1 new review") && news.contains("3 new comments on the code"), "{news}");
             let r = records::sync::get(c, r.id)?;
-            assert_eq!(update(c, &r, &pr(1, 3))?, None, "nothing new");
+            assert_eq!(super::sync::update(c, &r, &pr(1, 3))?, None, "nothing new");
             // A record from before reviews were counted takes today's numbers without news.
             let mut data = Map::new();
             data.insert("reviews".into(), Value::Null);
             let (old, _) = records::sync::update(c, &r, "t", Patch { data, quiet: true, ..Default::default() })?;
-            assert_eq!(update(c, &old, &pr(2, 3))?, None);
+            assert_eq!(super::sync::update(c, &old, &pr(2, 3))?, None);
             assert_eq!(records::sync::get(c, r.id)?.data.get("reviews").and_then(Value::as_i64), Some(2));
             Ok(())
         })
@@ -266,7 +275,7 @@ mod tests {
                 state: "merged".into(),
                 ..Default::default()
             };
-            let r = track(c, p.id, "bjornharrtell/plantuml-rs", 5, &pr, "imaginarium")?;
+            let r = super::sync::track(c, p.id, "bjornharrtell/plantuml-rs", 5, &pr, "imaginarium")?;
             assert_eq!(r.id, draft.id, "the draft itself, not a second record");
             assert_eq!(r.state, "merged");
             assert_eq!(r.title, "bjornharrtell/plantuml-rs#5: feat(core): optional graphviz feature");
@@ -275,7 +284,10 @@ mod tests {
             assert!(crate::outgoing::pending(&r).is_none(), "no longer waiting on the owner");
             // Another PR to the same repository doesn't take a draft that isn't its own.
             let other = ItemInfo { title: "fix: something else".into(), ..pr.clone() };
-            assert_ne!(track(c, p.id, "bjornharrtell/plantuml-rs", 6, &other, "imaginarium")?.id, draft.id);
+            assert_ne!(
+                super::sync::track(c, p.id, "bjornharrtell/plantuml-rs", 6, &other, "imaginarium")?.id,
+                draft.id
+            );
             Ok(())
         })
         .unwrap();
@@ -286,22 +298,26 @@ mod tests {
         let db = Db::open_memory();
         db.call_blocking(|c| {
             let p = crate::projects::sync::create(c, "imaginarium", "Imaginarium", "t")?;
-            let r = track(c, p.id, "loro-dev/loro", 1255, &item("open", 0), "consultant")?;
-            assert_eq!(track(c, p.id, "loro-dev/loro", 1255, &item("open", 0), "consultant")?.id, r.id, "once");
-            assert_eq!(update(c, &r, &item("open", 0))?, None);
-            let news = update(c, &r, &item("open", 2))?.unwrap();
+            let r = super::sync::track(c, p.id, "loro-dev/loro", 1255, &item("open", 0), "consultant")?;
+            assert_eq!(
+                super::sync::track(c, p.id, "loro-dev/loro", 1255, &item("open", 0), "consultant")?.id,
+                r.id,
+                "once"
+            );
+            assert_eq!(super::sync::update(c, &r, &item("open", 0))?, None);
+            let news = super::sync::update(c, &r, &item("open", 2))?.unwrap();
             assert!(news.contains("2 new comments"), "{news}");
             let r = records::sync::get(c, r.id)?;
-            let news = update(c, &r, &item("closed", 2))?.unwrap();
+            let news = super::sync::update(c, &r, &item("closed", 2))?.unwrap();
             assert!(news.contains("now closed"));
-            assert!(watched(c)?.is_empty());
+            assert!(super::sync::watched(c)?.is_empty());
             let events = crate::waiting::sync::unread(c, p.id, "imaginarium")?;
             assert_eq!(events.iter().filter(|e| e.kind == "contribution.updated").count(), 2);
             // Only so many are watched at once; closed ones don't count.
             for n in 0..MAX_WATCHED as i64 {
-                track(c, p.id, "loro-dev/loro", 2000 + n, &item("open", 0), "consultant")?;
+                super::sync::track(c, p.id, "loro-dev/loro", 2000 + n, &item("open", 0), "consultant")?;
             }
-            assert!(track(c, p.id, "loro-dev/loro", 9999, &item("open", 0), "consultant").is_err());
+            assert!(super::sync::track(c, p.id, "loro-dev/loro", 9999, &item("open", 0), "consultant").is_err());
             Ok(())
         })
         .unwrap();
@@ -314,9 +330,9 @@ mod tests {
         let db = Db::open_memory();
         db.call_blocking(|c| {
             let p = crate::projects::sync::create(c, "imaginarium", "Imaginarium", "t")?;
-            track(c, p.id, "loro-dev/loro", 1255, &item("open", 0), "consultant")?;
+            super::sync::track(c, p.id, "loro-dev/loro", 1255, &item("open", 0), "consultant")?;
             // The round starts: the watcher's snapshot.
-            let seen = watched(c)?.remove(0);
+            let seen = super::sync::watched(c)?.remove(0);
             // Meanwhile the agent drafts a comment (draft_contribution writes data.reply).
             let mut data = Map::new();
             data.insert(
@@ -330,7 +346,7 @@ mod tests {
                 Patch { data, quiet: true, ..Default::default() },
             )?;
             // GitHub answers: one new comment.
-            update(c, &seen, &item("open", 1))?;
+            super::sync::update(c, &seen, &item("open", 1))?;
             let now = records::sync::get(c, seen.id)?;
             assert_eq!(now.data["comments"], 1);
             assert_eq!(now.data["reply"]["body"], "Still on 1.17.", "the agent's draft is gone: {}", now.data);
@@ -339,7 +355,7 @@ mod tests {
             let seen = records::sync::get(c, seen.id)?;
             let closed = Patch { state: Some("closed".into()), quiet: true, ..Default::default() };
             records::sync::update(c, &seen, "github", closed)?;
-            update(c, &seen, &item("open", 2))?;
+            super::sync::update(c, &seen, &item("open", 2))?;
             assert_eq!(records::sync::get(c, seen.id)?.state, "closed");
             Ok(())
         })

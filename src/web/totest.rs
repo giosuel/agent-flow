@@ -168,7 +168,7 @@ pub fn view(
     is_owner: bool,
     now: i64,
 ) -> anyhow::Result<View> {
-    let items = crate::totest::open_items(c, project_id)?;
+    let items = crate::totest::sync::open_items(c, project_id)?;
     let current = match &place {
         Place::Release(r) => Some(if r.str("tag").is_empty() { r.title.clone() } else { r.str("tag").to_owned() }),
         Place::Build => latest_release(c, project_id)?,
@@ -224,7 +224,7 @@ async fn mark(
         .db
         .call(move |c| {
             let r = records::sync::find_str(c, &format!("{s}/{i}"), None)?;
-            crate::totest::owner_mark(c, &r, &v, &note, &by)
+            crate::totest::sync::owner_mark(c, &r, &v, &note, &by)
         })
         .await
         .map_err(|e| AppError::BadRequest(format!("{e:#}")))?;

@@ -457,7 +457,7 @@ async fn a_removed_persons_tokens_stop_working() {
     let code =
         s.db.call(move |c| {
             let p = crate::projects::sync::require(c, "vinculum")?;
-            crate::onboard::new_setup_code(c, p.id, &mira_actor)
+            crate::onboard::sync::new_setup_code(c, p.id, &mira_actor)
         })
         .await
         .unwrap();
@@ -480,7 +480,7 @@ async fn a_removed_persons_tokens_stop_working() {
     assert_eq!(status(device).await, StatusCode::UNAUTHORIZED, "the machine mira connected is cut off with her");
     assert_eq!(status(consultant).await, StatusCode::UNAUTHORIZED, "and the admin token she approved");
     assert_eq!(status(old).await, StatusCode::OK, "a token without an approver stays");
-    let redeemed = s.db.call(move |c| crate::onboard::redeem_setup_code(c, &code, "x@y").map(|_| ())).await;
+    let redeemed = s.db.call(move |c| crate::onboard::sync::redeem_setup_code(c, &code, "x@y").map(|_| ())).await;
     assert!(redeemed.is_err(), "her unused setup code is void");
 }
 
@@ -500,9 +500,9 @@ async fn signed_in(s: &TestServer, person: i64) -> Actor {
 /// what it found, so a token or setup code made after it would stay for good.
 #[tokio::test]
 async fn a_request_that_straddles_the_removal_makes_nothing() {
-    use crate::approvals::execute;
     use crate::approvals::sync::create;
     use crate::approvals::sync::decide;
+    use crate::approvals::sync::execute;
     let s = TestServer::start().await;
     let (admin, mira) = two_people(&s).await;
     let agent_secret = s.token(TokenKind::Project, Some("vinculum")).await;
@@ -536,7 +536,7 @@ async fn a_request_that_straddles_the_removal_makes_nothing() {
         }
         assert_eq!(tokens(c)?, 0, "a token was made for someone removed");
         assert!(crate::projects::sync::get(c, "lituus")?.is_none(), "the project stayed without its token");
-        assert!(crate::onboard::new_setup_code(c, vinculum, &mira_actor).is_err());
+        assert!(crate::onboard::sync::new_setup_code(c, vinculum, &mira_actor).is_err());
         assert_eq!(codes(c)?, 0, "a setup code was made for someone removed");
         assert!(auth::sync::create_token_by(c, TokenKind::Device, "mira@laptop", None, Some(mira)).is_err());
         // Rotate reaches only a token whose file is in the token folder (T-190).
@@ -552,7 +552,7 @@ async fn a_request_that_straddles_the_removal_makes_nothing() {
         let a = decide(c, &code, true, Some(admin))?;
         crate::people::sync::reset_admin(c, admin)?;
         assert!(execute(c, &a, &admin_actor).is_err(), "made from a browser signed out by the setup");
-        assert!(crate::onboard::new_setup_code(c, vinculum, &again).is_err(), "every browser of theirs");
+        assert!(crate::onboard::sync::new_setup_code(c, vinculum, &again).is_err(), "every browser of theirs");
         assert_eq!((tokens(c)?, codes(c)?), (0, 0));
         // A device link made in Settings would sign whoever holds that browser in as the admin.
         let links = |c: &rusqlite::Connection| -> anyhow::Result<i64> {
@@ -575,7 +575,7 @@ async fn a_request_that_straddles_the_removal_makes_nothing() {
         let (code, _) = create(c, "connect", &json!({}), "gio@new", "", None)?;
         let a = decide(c, &code, true, Some(admin))?;
         assert!(execute(c, &a, &anew)?["token"].is_string());
-        crate::onboard::new_setup_code(c, vinculum, &anew)?;
+        crate::onboard::sync::new_setup_code(c, vinculum, &anew)?;
         device(c, &anew)?;
         assert_eq!((tokens(c)?, codes(c)?, links(c)?), (1, 1, before + 1));
         Ok(())

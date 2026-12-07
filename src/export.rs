@@ -10,7 +10,10 @@ use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
 
 use crate::records::{self, Kind, Record};
+use crate::sql::Conn;
 use crate::util::fmt_utc;
+
+pub mod sync;
 
 /// Exports from the database at `db_path`, opened read-only: the program that runs it never
 /// migrates it, so it can run beside the server, and during an install before the old server stops.
@@ -18,7 +21,7 @@ pub fn export_from(db_path: &Path, dir: &Path) -> anyhow::Result<usize> {
     let conn =
         Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
     conn.busy_timeout(std::time::Duration::from_secs(10))?;
-    export(&conn, dir)
+    sync::export(&conn, dir)
 }
 
 fn record_md(out: &mut String, r: &Record) {
@@ -50,7 +53,7 @@ fn record_md(out: &mut String, r: &Record) {
 }
 
 /// One project as Markdown: its details, milestones and every record by kind.
-pub fn project_md(conn: &Connection, p: &crate::projects::Project) -> anyhow::Result<String> {
+pub async fn project_md(conn: &mut Conn, p: &crate::projects::Project) -> anyhow::Result<String> {
     let mut out = String::new();
     let _ = writeln!(out, "# {}\n", p.name);
     if !p.description.is_empty() {
@@ -62,7 +65,7 @@ pub fn project_md(conn: &Connection, p: &crate::projects::Project) -> anyhow::Re
         }
     }
     out.push('\n');
-    let ms = crate::projects::sync::milestones(conn, p.id)?;
+    let ms = crate::projects::milestones(conn, p.id).await?;
     if !ms.is_empty() {
         out.push_str("## Milestones\n\n");
         for m in &ms {
@@ -71,7 +74,7 @@ pub fn project_md(conn: &Connection, p: &crate::projects::Project) -> anyhow::Re
         }
         out.push('\n');
     }
-    let all = records::sync::query(conn, &records::Query { project_id: Some(p.id), limit: 0, ..Default::default() })?;
+    let all = records::query(conn, &records::Query { project_id: Some(p.id), limit: 0, ..Default::default() }).await?;
     for kind in Kind::ALL {
         let mut list: Vec<&Record> = all.iter().filter(|r| r.kind == kind).collect();
         if list.is_empty() {
@@ -87,12 +90,12 @@ pub fn project_md(conn: &Connection, p: &crate::projects::Project) -> anyhow::Re
 }
 
 /// Writes every project's Markdown; returns how many.
-pub fn export(conn: &Connection, dir: &Path) -> anyhow::Result<usize> {
+pub async fn export(conn: &mut Conn, dir: &Path) -> anyhow::Result<usize> {
     std::fs::create_dir_all(dir)?;
-    let list = crate::projects::sync::list(conn)?;
+    let list = crate::projects::list(conn).await?;
     for p in &list {
         let tmp = dir.join(format!(".{}.md.tmp", p.slug));
-        std::fs::write(&tmp, project_md(conn, p)?)?;
+        std::fs::write(&tmp, project_md(conn, p).await?)?;
         std::fs::rename(&tmp, dir.join(format!("{}.md", p.slug)))?;
     }
     Ok(list.len())

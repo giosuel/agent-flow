@@ -8,7 +8,6 @@
 //! unblocks it.
 
 use anyhow::bail;
-use rusqlite::Connection;
 use serde_json::{Map, Value, json};
 
 use crate::projects::{self, Milestone};
@@ -571,12 +570,11 @@ pub async fn step_prs(c: &mut Conn, step_id: i64) -> anyhow::Result<Vec<i64>> {
 /// Where the agent is, for hello: each step that's under way, with the tasks in doing, the next
 /// one, what's blocked by what and the step's open PRs; and, when more than a step or two of PRs
 /// wait for the owner, a line saying so.
-pub fn where_json(conn: &Connection, project_id: i64) -> anyhow::Result<Value> {
-    let ms = projects::sync::milestones(conn, project_id)?;
-    let mut tasks = records::sync::query(
-        conn,
-        &Query { project_id: Some(project_id), kinds: vec![Kind::Task], ..Default::default() },
-    )?;
+pub async fn where_json(conn: &mut Conn, project_id: i64) -> anyhow::Result<Value> {
+    let ms = projects::milestones(conn, project_id).await?;
+    let mut tasks =
+        records::query(conn, &Query { project_id: Some(project_id), kinds: vec![Kind::Task], ..Default::default() })
+            .await?;
     sort_by_position(&mut tasks);
     let mut out = Vec::new();
     for m in ms.iter().filter(|m| m.state == "active") {
@@ -599,7 +597,7 @@ pub fn where_json(conn: &Connection, project_id: i64) -> anyhow::Result<Value> {
             .map(|t| json!({"id": t.short_id(), "title": t.title, "estimate": t.data.get("estimate")}));
         let mut blocked = Vec::new();
         for t in mine.iter().filter(|t| t.state == "blocked") {
-            let qs = sync::blocking_questions(conn, t.id)?;
+            let qs = blocking_questions(conn, t.id).await?;
             let by = if qs.is_empty() {
                 t.str("blocked_note").to_owned()
             } else {
@@ -613,7 +611,7 @@ pub fn where_json(conn: &Connection, project_id: i64) -> anyhow::Result<Value> {
         if let Some(p) = parent {
             v["milestone"] = p.into();
         }
-        let prs = sync::step_prs(conn, m.id)?;
+        let prs = step_prs(conn, m.id).await?;
         let mut hints = Vec::new();
         if !prs.is_empty() {
             v["prs"] = prs.iter().map(|n| format!("#{n}")).collect::<Vec<_>>().into();
@@ -633,7 +631,8 @@ pub fn where_json(conn: &Connection, project_id: i64) -> anyhow::Result<Value> {
         out.push(v);
     }
     // Drafts aren't waiting for the owner: they aren't ready.
-    let waiting: Vec<i64> = crate::prs::merge_order(conn, project_id)?
+    let waiting: Vec<i64> = crate::prs::merge_order(conn, project_id)
+        .await?
         .into_iter()
         .filter(|o| !o.record.data.get("draft").and_then(Value::as_bool).unwrap_or(false))
         .map(|o| o.record.number)
@@ -719,7 +718,7 @@ mod tests {
         let t2 = block(c, &t2, "Q-1", "lumen").await?;
         assert_eq!(t2.state, "blocked");
         assert_eq!(blocking_questions(c, t2.id).await?.len(), 1);
-        let w = db.call_blocking(|c| where_json(c, p.id))?;
+        let w = db.call_blocking(|c| super::sync::where_json(c, p.id))?;
         assert_eq!(w[0]["step"], "S1");
         assert_eq!(w[0]["blocked"][0]["by"], "Q-1");
         let q = records::answer_question(c, &q, None, "a list", "owner").await?;
@@ -748,7 +747,7 @@ mod tests {
     #[test]
     fn where_names_a_steps_prs_and_a_deep_stack() {
         use crate::github::fake::pr;
-        use crate::prs::sync;
+        use crate::prs::sync::upsert;
         let db = Db::open_memory();
         db.call_blocking(|c| {
             let p = projects::sync::create(c, "lumen", "Lumen", "owner")?;
@@ -794,24 +793,24 @@ mod tests {
             let step = |w: &Value| w.as_array().unwrap().iter().find(|e| e["step"] == "S1").cloned().unwrap();
 
             // The step's one PR is named, without a hint.
-            sync(c, &p, "o/r", &pr(10, "main", "albums"), "poller")?;
-            let w = where_json(c, p.id)?;
+            upsert(c, &p, "o/r", &pr(10, "main", "albums"), "poller")?;
+            let w = super::sync::where_json(c, p.id)?;
             assert_eq!(step(&w)["prs"], json!(["#10"]));
             assert!(step(&w).get("hint").is_none());
 
             // A PR per task: the step says it's one PR.
-            sync(c, &p, "o/r", &pr(11, "albums", "smart-albums"), "poller")?;
-            let w = where_json(c, p.id)?;
+            upsert(c, &p, "o/r", &pr(11, "albums", "smart-albums"), "poller")?;
+            let w = super::sync::where_json(c, p.id)?;
             assert_eq!(step(&w)["prs"], json!(["#10", "#11"]));
             assert!(step(&w)["hint"].as_str().unwrap().contains("in 2 open PRs: a step is one PR"));
             assert_eq!(w.as_array().unwrap().len(), 1, "two waiting PRs are a step or two");
 
             // A third ready PR is one too many; a draft isn't waiting for the owner.
-            sync(c, &p, "o/r", &pr(12, "smart-albums", "covers"), "poller")?;
+            upsert(c, &p, "o/r", &pr(12, "smart-albums", "covers"), "poller")?;
             let mut draft = pr(13, "covers", "faces");
             draft.draft = true;
-            sync(c, &p, "o/r", &draft, "poller")?;
-            let w = where_json(c, p.id)?;
+            upsert(c, &p, "o/r", &draft, "poller")?;
+            let w = super::sync::where_json(c, p.id)?;
             let deep = w.as_array().unwrap().iter().find(|e| e.get("prs_waiting").is_some()).cloned().unwrap();
             assert_eq!(deep["prs_waiting"], 3);
             assert!(deep["hint"].as_str().unwrap().starts_with("3 PRs wait for the owner, #10 first"));
@@ -819,8 +818,8 @@ mod tests {
             // Merged PRs leave the step and the count.
             let mut merged = pr(10, "main", "albums");
             merged.state = "merged".into();
-            sync(c, &p, "o/r", &merged, "poller")?;
-            let w = where_json(c, p.id)?;
+            upsert(c, &p, "o/r", &merged, "poller")?;
+            let w = super::sync::where_json(c, p.id)?;
             assert_eq!(step(&w)["prs"], json!(["#11"]));
             assert!(step(&w).get("hint").is_none());
             assert!(w.as_array().unwrap().iter().all(|e| e.get("prs_waiting").is_none()));

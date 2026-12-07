@@ -271,3 +271,73 @@ pub fn mark_tagged_in(conn: &Connection, record: &Record, by: &str) -> anyhow::R
     )?;
     Ok(())
 }
+
+/// Why the button is disabled, or Ok when it can be pressed.
+pub fn enabled(conn: &Connection, a: &ActionRow) -> anyhow::Result<Result<(), String>> {
+    match a.state.as_str() {
+        "waiting" | "failed" => {}
+        "running" => return Ok(Err("running now".into())),
+        "done" => return Ok(Err("done".into())),
+        s => return Ok(Err(s.into())),
+    }
+    // An open question that blocks the PR or release holds its buttons (Imaginarium's agent,
+    // 2026-11-12: a Push tag button was live while the tag's name was still a question).
+    let waiting: Option<i64> = conn
+        .query_row(
+            "SELECT q.number FROM links l JOIN records q ON q.id = l.from_id
+             WHERE l.to_id = ?1 AND l.relation = 'blocks' AND q.kind = 'question' AND q.state = 'open'
+             ORDER BY q.number LIMIT 1",
+            [a.record_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(n) = waiting {
+        return Ok(Err(format!("waits for the answer to Q-{n}")));
+    }
+    for req in &a.requires {
+        let r = records::sync::find_str(conn, req, None)?;
+        if !records::is_finished(&r) {
+            return Ok(Err(format!("unlocks once {} is {}", records::display_id(&r), records::finished_word(r.kind))));
+        }
+    }
+    let record = records::sync::get(conn, a.record_id)?;
+    // A Merge button from before PRs were merged on GitHub (D-294) still runs only in order.
+    if record.kind == Kind::Pr && a.is_merge() {
+        if let Err(why) = crate::prs::merge_ready(&record) {
+            return Ok(Err(why));
+        }
+        // A stacked PR merges after the one it's based on; one at the bottom must be based on
+        // main.
+        if let Some(o) =
+            crate::prs::sync::merge_order(conn, record.project_id)?.into_iter().find(|o| o.record.id == record.id)
+        {
+            if let Some(after) = o.after {
+                return Ok(Err(format!("merge #{after} first")));
+            }
+            if let Err(why) = crate::prs::ready_in_order(&o) {
+                return Ok(Err(why));
+            }
+        }
+    }
+    Ok(Ok(()))
+}
+
+/// Marks an action running, if it may be pressed and the page showed this exact command.
+pub fn claim(conn: &Connection, id: i64, shown_hash: &str) -> anyhow::Result<ActionRow> {
+    let mut a = sync::get(conn, id)?.context("no such button")?;
+    if a.hash() != shown_hash {
+        bail!("this button's command isn't the one the page showed; reload and look again");
+    }
+    if let Err(why) = enabled(conn, &a)? {
+        bail!("can't run it now: {why}");
+    }
+    let n = conn.execute(
+        "UPDATE actions SET state = 'running', pressed_at = ?1 WHERE id = ?2 AND state IN ('waiting', 'failed')",
+        params![now_ms(), id],
+    )?;
+    if n == 0 {
+        bail!("it was pressed a moment ago");
+    }
+    a.server = sync::own_command(conn, &a)?;
+    Ok(a)
+}

@@ -280,24 +280,24 @@ async fn page(
     let (rows, file, history, old, sections) = state
         .db
         .call(move |c| {
-            let names = handbook::pages(c)?;
+            let names = handbook::sync::pages(c)?;
             let rows: Vec<(String, String)> = names
                 .iter()
-                .map(|n| (n.clone(), handbook::read(c, n).map(|g| blurb(&g.text)).unwrap_or_default()))
+                .map(|n| (n.clone(), handbook::sync::read(c, n).map(|g| blurb(&g.text)).unwrap_or_default()))
                 .collect();
             // On the desktop, the first page shows when none is picked.
             let name = want.or_else(|| names.first().cloned());
             let file = match &name {
-                Some(n) => handbook::read(c, n).ok(),
+                Some(n) => handbook::sync::read(c, n).ok(),
                 None => None,
             };
             let history = match (&file, q.history) {
-                (Some(f), Some(1)) => handbook::revisions(c, &f.name, 50)?,
+                (Some(f), Some(1)) => handbook::sync::revisions(c, &f.name, 50)?,
                 _ => Vec::new(),
             };
             let old = match (&file, q.rev) {
                 (Some(f), Some(r)) if r > 0 && r < f.rev => {
-                    handbook::revision_text(c, &f.name, r)?.map(|t| handbook::File {
+                    handbook::sync::revision_text(c, &f.name, r)?.map(|t| handbook::File {
                         name: f.name.clone(),
                         sections: handbook::split(&t),
                         text: t,
@@ -418,11 +418,11 @@ async fn save(
         .db
         // One write: the file is merged against the version that the save then replaces.
         .write(move |c| {
-            let cur = handbook::read(c, &form.f)?;
+            let cur = handbook::sync::read(c, &form.f)?;
             let (text, taken) = if form.base_rev == cur.rev {
                 (mine, Vec::new())
             } else {
-                let base = handbook::revision_text(c, &form.f, form.base_rev)?.unwrap_or_default();
+                let base = handbook::sync::revision_text(c, &form.f, form.base_rev)?.unwrap_or_default();
                 let m = crate::projectdoc::merge(&base, &cur.text, &mine);
                 if !m.conflicts.is_empty() {
                     return Ok(Saved::Conflicts(cur, m));
@@ -440,7 +440,7 @@ async fn save(
                 w if w.is_empty() => "the whole file".to_owned(),
                 w => w,
             };
-            match handbook::save(c, &form.f, &cur.version(), &text, &who, &what) {
+            match handbook::sync::save(c, &form.f, &cur.version(), &text, &who, &what) {
                 Ok(rev) => Ok(Saved::Done(rev, what, taken.join(", "))),
                 Err(handbook::SaveError::Unchanged) => Ok(Saved::Same),
                 Err(e) => {
@@ -454,7 +454,7 @@ async fn save(
         Ok(Saved::Done(rev, what, taken)) => {
             // The files on disk follow the committed text, written after the commit: never ahead of
             // the database, and not while every other writer waits on the write lock.
-            if let Err(e) = state.db.call(move |c| handbook::mirror(c, &data)).await {
+            if let Err(e) = state.db.call(move |c| handbook::sync::mirror(c, &data)).await {
                 tracing::warn!("writing out the handbook: {e:#}");
             }
             let e = Entry::new(&actor, Via::Page, Action::Write, format!("handbook: edited {f}, {what} (rev {rev})"))
@@ -490,7 +490,7 @@ async fn editor_again(
     conflicts: Vec<crate::projectdoc::Conflict>,
     why: Option<String>,
 ) -> AppResult<Response> {
-    let names = state.db.call(|c| handbook::pages(c)).await.unwrap_or_default();
+    let names = state.db.call(|c| handbook::sync::pages(c)).await.unwrap_or_default();
     let now = crate::util::now_ms();
     render(HandbookPage {
         nav: nav(state, actor, "/handbook").await.back_to("/handbook", "Handbook"),
@@ -543,9 +543,9 @@ async fn rev(
     let v = state
         .db
         .call(move |c| {
-            let cur = handbook::read(c, &q.f)?;
+            let cur = handbook::sync::read(c, &q.f)?;
             let changed = if cur.rev > q.since {
-                let base = handbook::revision_text(c, &q.f, q.since)?.unwrap_or_default();
+                let base = handbook::sync::revision_text(c, &q.f, q.since)?.unwrap_or_default();
                 crate::projectdoc::changed_sections(&base, &cur.text)
             } else {
                 String::new()
@@ -572,7 +572,7 @@ async fn api_bundle(
     if matches!(actor, Actor::Anonymous | Actor::Builder { .. }) {
         return Err(AppError::Forbidden("the handbook is for signed-in callers"));
     }
-    let (version, files) = state.db.call(|c| handbook::bundle(c)).await?;
+    let (version, files) = state.db.call(|c| handbook::sync::bundle(c)).await?;
     if q.have.as_deref() == Some(version.as_str()) {
         return Ok(Json(json!({"version": version, "unchanged": true})).into_response());
     }

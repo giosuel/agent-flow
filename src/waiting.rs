@@ -4,7 +4,6 @@
 //! The owner, 2026-11-11: merges "don't really matter that much. we could keep a separate count
 //! for that". So merges and releases are listed but not counted in the badge.
 
-use rusqlite::Connection;
 use serde_json::Value;
 
 use crate::q;
@@ -29,15 +28,16 @@ pub struct Waiting {
     pub drafts: Vec<Record>,
 }
 
-pub fn load(conn: &Connection) -> anyhow::Result<Waiting> {
-    let questions = records::sync::query(
+pub async fn load(conn: &mut Conn) -> anyhow::Result<Waiting> {
+    let questions = records::query(
         conn,
         &Query { kinds: vec![Kind::Question], states: vec!["open".into()], limit: 0, ..Default::default() },
-    )?;
+    )
+    .await?;
     // Urgent first, then questions that block something, then the oldest.
     let (going_ahead, questions): (Vec<Record>, Vec<Record>) = questions.into_iter().partition(is_going_ahead);
     let (in_chat, mut questions): (Vec<Record>, Vec<Record>) = questions.into_iter().partition(is_in_chat);
-    let blocking = sync::blocking_ids(conn)?;
+    let blocking = blocking_ids(conn).await?;
     questions.sort_by_key(|q| {
         let urgent = q.data.get("urgent").and_then(Value::as_bool).unwrap_or(false);
         (!urgent, !blocking.contains(&q.id), q.created_at)
@@ -45,44 +45,49 @@ pub fn load(conn: &Connection) -> anyhow::Result<Waiting> {
     // PRs that can be merged now (ready, and not waiting for a PR they're based on), in each
     // project's merge order; then releases whose PRs are all merged.
     let mut merges: Vec<Record> = Vec::new();
-    let mut with_prs: Vec<i64> = records::sync::query(
-        conn,
-        &Query { kinds: vec![Kind::Pr], states: vec!["open".into()], ..Default::default() },
-    )?
-    .iter()
-    .map(|r| r.project_id)
-    .collect();
+    let mut with_prs: Vec<i64> =
+        records::query(conn, &Query { kinds: vec![Kind::Pr], states: vec!["open".into()], ..Default::default() })
+            .await?
+            .iter()
+            .map(|r| r.project_id)
+            .collect();
     with_prs.sort_unstable();
     with_prs.dedup();
     for project_id in with_prs {
-        for o in crate::prs::merge_order(conn, project_id)? {
+        for o in crate::prs::merge_order(conn, project_id).await? {
             if o.after.is_none() && crate::prs::ready_in_order(&o).is_ok() {
                 merges.push(o.record);
             }
         }
     }
-    for r in records::sync::query(
+    for r in records::query(
         conn,
         &Query { kinds: vec![Kind::Release], states: vec!["waiting".into()], ..Default::default() },
-    )? {
-        if crate::prs::release_ready(conn, &r)? {
+    )
+    .await?
+    {
+        if crate::prs::release_ready(conn, &r).await? {
             merges.push(r);
         }
     }
-    let builds = records::sync::query(
+    let builds = records::query(
         conn,
         &Query { kinds: vec![Kind::Build], states: vec!["published".into()], limit: 0, ..Default::default() },
-    )?
+    )
+    .await?
     .into_iter()
     .filter(|r| r.data.get("ready_for_feedback").and_then(Value::as_bool).unwrap_or(false))
     .collect();
     // An archived project waits for nothing.
     let archived: Vec<i64> = {
-        let mut stmt = conn.prepare("SELECT id FROM projects WHERE status = 'archived'")?;
-        stmt.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?
+        q!("SELECT id FROM projects WHERE status = 'archived'")
+            .col(conn)
+            .await
+            .map(|v| v.into_iter().map(anyhow::Ok))?
+            .collect::<Result<_, _>>()?
     };
     let mut builds: Vec<Record> = builds;
-    let mut drafts: Vec<Record> = records::sync::query(
+    let mut drafts: Vec<Record> = records::query(
         conn,
         &Query {
             kinds: vec![Kind::Contribution],
@@ -90,7 +95,8 @@ pub fn load(conn: &Connection) -> anyhow::Result<Waiting> {
             limit: 0,
             ..Default::default()
         },
-    )?
+    )
+    .await?
     .into_iter()
     .filter(crate::outgoing::waits_for_owner)
     .collect();
@@ -270,7 +276,7 @@ mod tests {
                 NewRecord { kind: Some(Kind::Task), title: "t".into(), ..Default::default() },
             )?;
             records::sync::link(c, &blocker, &task, "blocks", "v")?;
-            let w = load(c)?;
+            let w = super::sync::load(c)?;
             let order: Vec<_> = w.questions.iter().map(|q| q.title.as_str()).collect();
             assert_eq!(order, ["urgent", "blocker", "old"]);
             assert_eq!(sync::count(c)?, 3);

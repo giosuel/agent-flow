@@ -53,8 +53,8 @@ impl TestServer {
         {
             let (h, d) = (handbook.clone(), data.path().to_owned());
             db.call(move |c| {
-                crate::handbook::import(c, &h)?;
-                crate::handbook::mirror(c, &d)
+                crate::handbook::sync::import(c, &h)?;
+                crate::handbook::sync::mirror(c, &d)
             })
             .await
             .unwrap();

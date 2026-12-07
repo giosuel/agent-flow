@@ -240,8 +240,8 @@ mod tests {
             write_token_file_here(&dir.path().join("lituus.token"), &local_secret)?;
             let (far, far_secret) =
                 auth::sync::create_token(c, TokenKind::Project, "Lituus on viber@mothman", Some("lituus"))?;
-            crate::onboard::mark_set_up(c, id, "/home/viber/lituus", "viber@mothman")?;
-            crate::onboard::mark_set_up(c, id, "/home/viber/lituus", &format!("viber@{here}"))?;
+            crate::onboard::sync::mark_set_up(c, id, "/home/viber/lituus", "viber@mothman")?;
+            crate::onboard::sync::mark_set_up(c, id, "/home/viber/lituus", &format!("viber@{here}"))?;
             // Rotating mothman's token here would overwrite the local agent's file and cut mothman
             // off.
             assert!(

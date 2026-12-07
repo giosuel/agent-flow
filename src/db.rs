@@ -432,9 +432,9 @@ mod tests {
             .collect::<Result<_, _>>()
             .unwrap();
         assert_eq!(states, ["withdrawn", "done", "waiting"], "only the old Merge that could still be pressed");
-        assert_eq!(crate::prs::repo_tags(&c, 1, 8).unwrap().1, 1, "o/a's tag");
+        assert_eq!(crate::prs::sync::repo_tags(&c, 1, 8).unwrap().1, 1, "o/a's tag");
         c.execute("UPDATE projects SET repo = 'o/b' WHERE id = 1", []).unwrap();
-        assert_eq!(crate::prs::repo_tags(&c, 1, 8).unwrap().1, 0, "o/a's tag isn't o/b's");
+        assert_eq!(crate::prs::sync::repo_tags(&c, 1, 8).unwrap().1, 0, "o/a's tag isn't o/b's");
     }
 
     /// Two writers at once: a transaction that reads before it writes waits for the other one.

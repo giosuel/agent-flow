@@ -212,7 +212,7 @@ async fn changes(
             if outgoing::fingerprint(&r) != fp {
                 anyhow::bail!("changed");
             }
-            outgoing::ask_changes(c, &r, &f.title, &f.body, &f.note, &who)
+            outgoing::sync::ask_changes(c, &r, &f.title, &f.body, &f.note, &who)
         })
         .await;
     match done {
@@ -240,7 +240,8 @@ async fn drop_it(
     let r = find(&state, slug, id).await?;
     let (rid, who) = (r.id, actor.name());
     // One write, as in `changes`.
-    let done = state.db.write(move |c| outgoing::drop_draft(c, &records::sync::get(c, rid)?, &f.note, &who)).await;
+    let done =
+        state.db.write(move |c| outgoing::sync::drop_draft(c, &records::sync::get(c, rid)?, &f.note, &who)).await;
     match done {
         Ok(_) => {
             activity::write(&state.db, log(&actor, &ip, &r, format!("dropped the draft {}", r.short_id()))).await;
@@ -307,7 +308,7 @@ pub fn draft_view(c: &rusqlite::Connection, r: &records::Record, now: i64) -> an
         crate::util::ago(drafted_at, now),
         if p.version > 1 { format!(" · version {}", p.version) } else { String::new() }
     );
-    let checks = outgoing::checks(c, r, &p)?;
+    let checks = outgoing::sync::checks(c, r, &p)?;
     let (mut diff, mut diff_more) = (Vec::new(), 0);
     if let Some(text) = outgoing::diff_text(&p) {
         for (i, line) in text.lines().enumerate() {

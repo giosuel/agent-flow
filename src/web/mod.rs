@@ -311,8 +311,8 @@ pub async fn serve(state: AppState) -> anyhow::Result<()> {
     match state
         .db
         .call(move |c| {
-            let n = crate::handbook::import(c, &from)?;
-            crate::handbook::mirror(c, &data)?;
+            let n = crate::handbook::sync::import(c, &from)?;
+            crate::handbook::sync::mirror(c, &data)?;
             Ok(n)
         })
         .await
@@ -337,7 +337,7 @@ pub async fn serve(state: AppState) -> anyhow::Result<()> {
         tracing::warn!("{recovered} button(s) were running when AgentFlow stopped; marked failed");
     }
     // Drafts that were being sent: back with the owner, who looks on GitHub first (T-172).
-    match state.db.call(crate::outgoing::recover_interrupted).await {
+    match state.db.call(crate::outgoing::sync::recover_interrupted).await {
         Ok(0) => {}
         Ok(n) => tracing::warn!("{n} draft(s) were being sent when AgentFlow stopped; back with the owner"),
         Err(e) => tracing::warn!("drafts being sent when AgentFlow stopped: {e:#}"),

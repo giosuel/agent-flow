@@ -340,11 +340,11 @@ pub(crate) fn hello_reply(
         "project": project_json(&projects::sync::get_by_id(c, project.id)?, now_ms()),
         // Your project document: rules for working on it, stack, roadmap, pointers.
         // Keep it current with edit_project_doc; the owner may edit it too.
-        "doc": doc_json(&crate::projectdoc::get(c, project.id)?),
+        "doc": doc_json(&crate::projectdoc::sync::get(c, project.id)?),
         "milestones": milestones_json(&ms, &counts),
         // Where you are: each step under way, its tasks in doing, the next one, and
         // what's blocked by what.
-        "where": crate::steps::where_json(c, project.id)?,
+        "where": crate::steps::sync::where_json(c, project.id)?,
         // Notes that come back today (a date that's here) or until resolved (a condition).
         "notes_back": notes_back(c, project.id)?,
         "open_questions": open.iter().map(|q| json!({"id": q.ref_id, "title": q.title})).collect::<Vec<_>>(),
@@ -476,7 +476,7 @@ impl FlowMcp {
                 let ms = projects::sync::milestones(c, project.id)?;
                 let counts = task_counts(c, project.id)?;
                 let reply = json!({"project": project_json(&project, now_ms()), "milestones": milestones_json(&ms, &counts),
-                    "doc": doc_json(&crate::projectdoc::get(c, project.id)?)});
+                    "doc": doc_json(&crate::projectdoc::sync::get(c, project.id)?)});
                 Ok(Outcome::new(reply).summary(format!("project_info {}", project.slug)).project(project.slug))
             })
             .await;
@@ -806,7 +806,7 @@ impl FlowMcp {
             .call(move |c| {
                 let tx = c.transaction()?;
                 let project = target_project(&tx, &a, p.project.as_deref(), true)?;
-                let old = crate::projectdoc::get(&tx, project.id)?;
+                let old = crate::projectdoc::sync::get(&tx, project.id)?;
                 let (text, what) = match p.section.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                     Some(sec) => {
                         let what = if p.text.trim().is_empty() {
@@ -818,7 +818,7 @@ impl FlowMcp {
                     }
                     None => (p.text.clone(), "the whole document".to_owned()),
                 };
-                let (d, changed) = crate::projectdoc::set(&tx, project.id, &text, &a.name(), &what)?;
+                let (d, changed) = crate::projectdoc::sync::set(&tx, project.id, &text, &a.name(), &what)?;
                 tx.commit()?;
                 Ok(Outcome::new(json!({"rev": d.rev, "changed": changed, "bytes": d.text.len()}))
                     .summary(format!("project document: {what}"))

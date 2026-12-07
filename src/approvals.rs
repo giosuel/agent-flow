@@ -9,7 +9,6 @@
 //! server does it; a result such as a new token is handed to the poller once, then cleared.
 
 use anyhow::{Context, bail};
-use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -419,46 +418,52 @@ pub async fn poll(c: &mut Conn, secret: &str) -> anyhow::Result<Option<Value>> {
 /// writes carries their name, and the tokens it makes are theirs to answer for (they go when the
 /// person is removed). Approving and doing are two database calls: a token isn't made for someone
 /// removed or set up again between them (`auth::create_token_as`).
-pub fn execute(c: &mut Connection, a: &Approval, by: &Actor) -> anyhow::Result<Value> {
+pub async fn execute(c: &mut Conn, a: &Approval, by: &Actor) -> anyhow::Result<Value> {
     let who = by.name();
     let s = |k: &str| a.args.get(k).and_then(Value::as_str).unwrap_or("").trim().to_owned();
     let n = |k: &str| a.args.get(k).and_then(Value::as_i64).unwrap_or(0);
     match a.action.as_str() {
         "connect" => {
-            let (id, secret) = auth::sync::create_token_as(c, TokenKind::Device, &a.machine, None, by)?;
+            let (id, secret) = auth::create_token_as(c, TokenKind::Device, &a.machine, None, by).await?;
             Ok(json!({"token": secret, "id": id, "name": a.machine}))
         }
         "token_create" => {
             let kind: TokenKind = s("kind").parse()?;
             let project = (kind == TokenKind::Project).then(|| s("project"));
             let name = if s("name").is_empty() { format!("{} agent", s("project")) } else { s("name") };
-            let (id, secret) = auth::sync::create_token_as(c, kind, &name, project.as_deref(), by)?;
+            let (id, secret) = auth::create_token_as(c, kind, &name, project.as_deref(), by).await?;
             Ok(json!({"token": secret, "id": id, "name": name}))
         }
         "token_revoke" => {
-            if !auth::sync::revoke_token(c, n("id"))? {
+            if !auth::revoke_token(c, n("id")).await? {
                 bail!("no active token {}", n("id"));
             }
             Ok(json!({"revoked": n("id")}))
         }
         "token_rotate" => {
-            let tx = c.transaction()?;
-            let (kind, name, project): (String, String, Option<String>) = tx
-                .query_row(
-                    "SELECT t.kind, t.name, p.slug FROM tokens t LEFT JOIN projects p ON p.id = t.project_id
+            let mut tx = crate::sql::tx(c).await?;
+            let (kind, name, project): (String, String, Option<String>) = q!(
+                "SELECT t.kind, t.name, p.slug FROM tokens t LEFT JOIN projects p ON p.id = t.project_id
                      WHERE t.id = ?1 AND t.revoked_at IS NULL",
-                    [n("id")],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )
-                .optional()?
-                .with_context(|| format!("no active token {}", n("id")))?;
-            let (id, secret) = auth::sync::create_token_as(&tx, kind.parse()?, &name, project.as_deref(), by)?;
-            auth::sync::revoke_token(&tx, n("id"))?;
-            tx.commit()?;
+                n("id")
+            )
+            .opt(&mut tx)
+            .await
+            .and_then(|o| {
+                o.map(|r| -> anyhow::Result<_> {
+                    let r = &r;
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })
+                .transpose()
+            })?
+            .with_context(|| format!("no active token {}", n("id")))?;
+            let (id, secret) = auth::create_token_as(&mut tx, kind.parse()?, &name, project.as_deref(), by).await?;
+            auth::revoke_token(&mut tx, n("id")).await?;
+            tx.commit().await?;
             Ok(json!({"token": secret, "id": id, "name": name, "replaces": n("id")}))
         }
         "project_add" => {
-            let p = crate::projects::sync::create(c, &s("slug"), &s("name"), &who)?;
+            let p = crate::projects::create(c, &s("slug"), &s("name"), &who).await?;
             Ok(json!({"project": p.slug}))
         }
         // `flow project setup` in a folder without a code: the project with its M0 and token,
@@ -475,24 +480,24 @@ pub fn execute(c: &mut Connection, a: &Approval, by: &Actor) -> anyhow::Result<V
             let folder = std::path::PathBuf::from(s("folder"));
             // The repository is set in the same transaction: refused (another project's by now),
             // nothing is made, where there used to be a project left with a token nobody had.
-            let secret = crate::db::atomic(c, |c| {
-                let (id, secret) = crate::onboard::create_records(c, &new, Some(&folder), Some(&host), true, by)?;
-                if !s("repo").is_empty() {
-                    let patch = crate::projects::ProjectPatch { repo: Some(s("repo")), ..Default::default() };
-                    crate::projects::sync::update(c, id, &patch, &who)?;
-                }
-                anyhow::Ok(secret)
-            })?;
+            let mut tx = crate::sql::tx(c).await?;
+            let (id, secret) =
+                crate::onboard::create_records(&mut tx, &new, Some(&folder), Some(&host), true, by).await?;
+            if !s("repo").is_empty() {
+                let patch = crate::projects::ProjectPatch { repo: Some(s("repo")), ..Default::default() };
+                crate::projects::update(&mut tx, id, &patch, &who).await?;
+            }
+            tx.commit().await?;
             Ok(json!({"project": new.slug, "name": new.name, "token": secret}))
         }
         // `flow builder add`: the builder and a token that can only connect as it.
         "builder_create" => {
-            let tx = c.transaction()?;
+            let mut tx = crate::sql::tx(c).await?;
             let threads = a.args.get("threads").and_then(Value::as_f64).unwrap_or(8.0);
             let memory = a.args.get("memory_gb").and_then(Value::as_f64).unwrap_or(16.0);
             let name = s("name");
             let b = crate::config::BuildServer {
-                name: crate::remote::sync::same_name(&tx, &name)?.unwrap_or(name),
+                name: crate::remote::same_name(&mut tx, &name).await?.unwrap_or(name),
                 // Starting limits from the machine: a quarter of its threads and memory free
                 // before another job starts, an eighth of its memory kept for its user.
                 min_threads: (threads / 4.0).round().max(1.0),
@@ -500,15 +505,15 @@ pub fn execute(c: &mut Connection, a: &Approval, by: &Actor) -> anyhow::Result<V
                 reserve_memory_gb: (memory / 8.0).round().max(1.0),
                 ..Default::default()
             };
-            crate::remote::sync::add_daemon(&tx, &b)?;
-            let (id, secret) = auth::sync::create_token_as(&tx, TokenKind::Builder, &b.name, None, by)?;
-            tx.commit()?;
+            crate::remote::add_daemon(&mut tx, &b).await?;
+            let (id, secret) = auth::create_token_as(&mut tx, TokenKind::Builder, &b.name, None, by).await?;
+            tx.commit().await?;
             Ok(
                 json!({"token": secret, "id": id, "name": b.name, "min_threads": b.min_threads, "min_memory_gb": b.min_memory_gb, "reserve_memory_gb": b.reserve_memory_gb}),
             )
         }
         "builder_remove" => {
-            crate::remote::sync::remove_server(c, &s("name"))?;
+            crate::remote::remove_server(c, &s("name")).await?;
             crate::builders::hub().drop_builder(&s("name"));
             Ok(json!({"removed": s("name")}))
         }
@@ -554,6 +559,7 @@ pub fn describe(a: &Approval) -> String {
 mod tests {
     use super::*;
     use crate::db::Db;
+    use rusqlite::Connection;
 
     #[test]
     fn a_connect_goes_from_request_to_token_once() {
@@ -566,7 +572,7 @@ mod tests {
             let a = sync::decide(c, &code.to_lowercase(), true, None)?;
             // Approved but not done yet: flow keeps waiting instead of getting nothing.
             assert_eq!(sync::poll(c, &poll)?.unwrap()["state"], "pending");
-            let out = execute(c, &a, &Actor::System("test"));
+            let out = super::sync::execute(c, &a, &Actor::System("test"));
             sync::finish(c, a.id, &out)?;
             let got = sync::poll(c, &poll)?.unwrap();
             assert_eq!(got["state"], "approved");
@@ -718,7 +724,7 @@ mod tests {
             let repo = crate::projects::ProjectPatch { repo: Some("giosuel/vinculum".into()), ..Default::default() };
             crate::projects::sync::update(c, a.id, &repo, "owner")?;
             let ap = sync::decide(c, &code, true, None)?;
-            let out = execute(c, &ap, &Actor::System("test"));
+            let out = super::sync::execute(c, &ap, &Actor::System("test"));
             assert!(format!("{:#}", out.unwrap_err()).contains("the repository of the project vinculum"));
             assert!(crate::projects::sync::get(c, "vinculum2")?.is_none(), "the failed setup left the project behind");
             let tokens: i64 = c.query_row("SELECT count(*) FROM tokens", [], |r| r.get(0))?;

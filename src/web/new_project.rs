@@ -125,8 +125,8 @@ async fn create(
             if crate::projects::sync::get(c, &p.slug)?.is_some() {
                 anyhow::bail!("a project {} exists already; pick another name", p.slug);
             }
-            let (id, _) = onboard::create_records(c, &p, None, None, false, &by)?;
-            onboard::new_setup_code(c, id, &by)
+            let (id, _) = onboard::sync::create_records(c, &p, None, None, false, &by)?;
+            onboard::sync::new_setup_code(c, id, &by)
         })
         .await;
     let code = match created {
