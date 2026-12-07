@@ -390,24 +390,13 @@ section { position: relative; }
 }
 
 /* ------------------------------------------------------------ Install */
-.install { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 0.8fr); gap: 18px; align-items: start; }
-.inst { border: 1px solid var(--line); border-radius: var(--r-xl); background: var(--panel); min-width: 0; overflow: hidden; }
-.inst-tabs { display: flex; flex-wrap: wrap; gap: 2px; padding: 8px 10px 0; border-bottom: 1px solid var(--line2); background: var(--band); }
-.inst-tabs label { padding: 10px 14px; border-bottom: 2px solid transparent; font: 500 13px var(--mono); color: var(--muted); cursor: pointer; white-space: nowrap; }
-.inst-tabs label:hover { color: var(--ink); }
-.inst input:focus-visible + .inst-tabs { outline: none; }
-.inst-p { display: none; padding: 20px; flex-direction: column; gap: 12px; }
-.inst-p p { font-size: 14px; color: var(--ink2); line-height: 1.55; }
-.inst-p .cmd { white-space: pre-wrap; overflow-wrap: anywhere; }
-#i-rel:checked ~ .inst-tabs [for='i-rel'], #i-deb:checked ~ .inst-tabs [for='i-deb'], #i-aur:checked ~ .inst-tabs [for='i-aur'], #i-src:checked ~ .inst-tabs [for='i-src'] { color: var(--accent-ink); border-bottom-color: var(--accent); }
-#i-rel:focus-visible ~ .inst-tabs [for='i-rel'], #i-deb:focus-visible ~ .inst-tabs [for='i-deb'], #i-aur:focus-visible ~ .inst-tabs [for='i-aur'], #i-src:focus-visible ~ .inst-tabs [for='i-src'] { outline: 2px solid var(--accent); outline-offset: -2px; }
-#i-rel:checked ~ .p-rel, #i-deb:checked ~ .p-deb, #i-aur:checked ~ .p-aur, #i-src:checked ~ .p-src { display: flex; }
-.then { border: 1px solid var(--line); border-radius: var(--r-xl); background: var(--panel); padding: 20px; display: flex; flex-direction: column; gap: 14px; min-width: 0; }
-.then ol { margin: 0; padding: 0; list-style: none; counter-reset: t; display: flex; flex-direction: column; gap: 14px; }
-.then li { counter-increment: t; display: grid; grid-template-columns: 26px minmax(0, 1fr); gap: 4px 12px; font-size: 14px; color: var(--ink2); }
-.then li::before { content: counter(t); grid-row: span 2; width: 26px; height: 26px; display: grid; place-items: center; border-radius: var(--r-sm); background: var(--accent-bg); box-shadow: inset 0 0 0 1px var(--accent-line); font: 500 12px var(--mono); color: var(--accent-ink); }
-.then .cmd { font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
-@media (max-width: 960px) { .install { grid-template-columns: minmax(0, 1fr); } }
+.inst-card { display: flex; flex-direction: column; gap: 18px; max-width: 980px; margin-inline: auto; padding: clamp(24px, 4vw, 48px); border: 1px solid var(--line); border-radius: var(--r-xl); background: var(--panel); }
+.inst-card .sec-title { max-width: none; }
+.inst-card .cmd { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 14px; }
+.inst-card p { color: var(--ink2); font-size: 16px; line-height: 1.6; }
+.inst-card p.sub { color: var(--muted); font-size: 14px; }
+.inst-card code.mono { font-size: 0.9em; color: var(--ink); overflow-wrap: anywhere; }
+.inst-card .cta { margin-top: 6px; }
 
 /* ------------------------------------------------------------ The footer */
 .foot { padding: 28px 0 40px; }
