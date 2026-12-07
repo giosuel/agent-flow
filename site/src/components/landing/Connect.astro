@@ -1,7 +1,6 @@
 ---
 import logo from '../../../../static/logo.svg?url';
 import Icon from '../Icon.astro';
-const base = import.meta.env.BASE_URL;
 ---
 
 <section class="sec" id="connect">
@@ -70,26 +69,5 @@ const base = import.meta.env.BASE_URL;
         </ul>
       </div>
     </div>
-
-    <h3 class="setup-h rv">Setting up a project</h3>
-    <ol class="setup rv">
-      <li><span>Connect the machine. This installs <code class="mono">flow</code> and asks for your approval in the browser, with the same short code on both sides.</span><code class="cmd">curl -fsSL https://flow.example/install.sh | sh</code></li>
-      <li><span>Set up the project, in its folder. This writes the MCP entry, the hooks and the token file, all kept out of git.</span><code class="cmd">cd ~/lumen && flow project setup</code></li>
-      <li><span>Start the agent. Its hooks run <code class="mono">flow hello</code> at every start, <code class="mono">flow news</code> before your prompts, and <code class="mono">flow sync</code> after each reply.</span><code class="cmd">claude</code></li>
-    </ol>
-
-    <figure class="json rv">
-      <figcaption><code class="mono">~/lumen/.mcp.json</code>, written by <code class="mono">flow project setup</code></figcaption>
-      <pre class="cmd">&#123;
-  "mcpServers": &#123;
-    "agentflow": &#123;
-      "type": "http",
-      "url": "https://flow.example/mcp",
-      "headersHelper": "flow mcp-headers --token-file ~/.config/agentflow/tokens/lumen.token"
-    &#125;
-  &#125;
-&#125;</pre>
-    </figure>
-    <p class="sub rv" style="margin-top: 14px">Claude reads the token from its file when it connects, so <code class="mono">.mcp.json</code> doesn't contain it. See <a href={`${base}docs/reference/mcp/`}>the MCP tools</a>.</p>
   </div>
 </section>

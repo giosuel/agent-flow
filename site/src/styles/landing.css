@@ -501,28 +501,17 @@ section { position: relative; }
   .wire.v { display: none; }
 }
 
-.setup-h { margin-top: clamp(40px, 5vw, 64px); font-size: 20px; font-weight: 600; }
-.setup { margin: 14px 0 0; padding-left: 22px; display: flex; flex-direction: column; gap: 14px; }
-.setup li { padding-left: 6px; color: var(--ink2); font-size: 15px; line-height: 1.55; }
-.setup li::marker { color: var(--muted); font-weight: 600; }
-.setup li > span { display: block; max-width: 80ch; }
-.setup .cmd { margin-top: 8px; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13px; }
-.json { margin: 28px 0 0; }
-.json figcaption { margin-bottom: 8px; font-size: var(--fs-sub); color: var(--muted); }
-.json pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13px; }
 
 /* ------------------------------------------------------------ Programs */
-.progs-wrap { overflow-x: auto; }
-.progs-t { width: 100%; border-collapse: collapse; }
-.progs-t th, .progs-t td { padding: 14px 18px 14px 0; border-bottom: 1px solid var(--line2); text-align: left; vertical-align: top; }
-.progs-t td { color: var(--ink2); font-size: 15px; line-height: 1.55; }
-.progs-t .bin { font: 600 15px var(--mono); color: var(--ink); white-space: nowrap; }
-.progs-t .cmds code { display: inline-block; margin: 0 10px 4px 0; font: 12.5px var(--mono); color: var(--accent-chip-ink); white-space: nowrap; }
-@media (max-width: 760px) {
-  .progs-t thead { display: none; }
-  .progs-t tr { display: grid; gap: 6px; padding: 14px 0; border-bottom: 1px solid var(--line2); }
-  .progs-t td { padding: 0; border: 0; }
-}
+.progs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 18px; }
+.prog { position: relative; display: flex; flex-direction: column; gap: 12px; padding: 26px; border: 1px solid var(--line); border-radius: var(--r-xl); background: linear-gradient(180deg, var(--panel), #09090B); min-width: 0; }
+.prog .bin { font: 600 clamp(18px, 1.6vw, 22px) var(--mono); color: var(--ink); }
+.prog .role { font: 500 11.5px var(--mono); letter-spacing: 0.14em; text-transform: uppercase; color: var(--accent); }
+.prog p { color: var(--ink2); font-size: 15px; line-height: 1.55; }
+.prog ul { list-style: none; margin: 4px 0 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+.prog li { font: 400 12.5px/1.6 var(--mono); color: var(--muted); }
+.prog li b { color: var(--accent-chip-ink); font-weight: 500; }
+@media (max-width: 960px) { .progs { grid-template-columns: minmax(0, 1fr); } }
 
 /* ------------------------------------------------------------ Install */
 .inst-card { display: flex; flex-direction: column; gap: 18px; max-width: 980px; margin-inline: auto; padding: clamp(24px, 4vw, 48px); border: 1px solid var(--line); border-radius: var(--r-xl); background: var(--panel); }
