@@ -356,7 +356,7 @@ pub async fn serve(state: AppState) -> anyhow::Result<()> {
         let _ = state
             .db
             .call(move |c| {
-                crate::secrets::load_all(c, &data);
+                crate::secrets::sync::load_all(c, &data);
                 Ok(())
             })
             .await;
@@ -638,11 +638,11 @@ async fn authenticate(State(state): State<AppState>, jar: CookieJar, mut req: Re
     let looked_up = state
         .db
         .call(move |c| match (bearer, cookie) {
-            (Some(token), _) => auth::token_lookup(c, &token, &from).map(|a| match a {
+            (Some(token), _) => auth::sync::token_lookup(c, &token, &from).map(|a| match a {
                 Some((actor, elsewhere)) => (Some(actor), true, elsewhere),
                 None => (None, true, None),
             }),
-            (None, Some(secret)) => auth::session_actor(c, &secret, &limits).map(|a| (a, false, None)),
+            (None, Some(secret)) => auth::sync::session_actor(c, &secret, &limits).map(|a| (a, false, None)),
             (None, None) => Ok((None, false, None)),
         })
         .await;

@@ -115,7 +115,7 @@ pub fn new_token(c: &mut Connection) -> anyhow::Result<String> {
         "UPDATE tokens SET revoked_at = ?1 WHERE kind = 'admin' AND name = ?2 AND revoked_at IS NULL",
         params![crate::util::now_ms(), NAME],
     )?;
-    let (_, secret) = auth::create_token(&tx, TokenKind::Admin, NAME, None)?;
+    let (_, secret) = auth::sync::create_token(&tx, TokenKind::Admin, NAME, None)?;
     tx.commit()?;
     Ok(secret)
 }
@@ -358,8 +358,8 @@ mod tests {
         db.call_blocking(move |c| {
             let a = new_token(c)?;
             let b = new_token(c)?;
-            assert!(auth::token_actor(c, &a, "x")?.is_none(), "the older one is revoked");
-            assert!(auth::token_actor(c, &b, "x")?.is_some());
+            assert!(auth::sync::token_actor(c, &a, "x")?.is_none(), "the older one is revoked");
+            assert!(auth::sync::token_actor(c, &b, "x")?.is_some());
             let d = write_folder(&data, &b, "https://flow.example", Path::new("/usr/bin/flow"))?;
             let s = std::fs::read_to_string(d.join(".claude/settings.local.json"))?;
             assert!(s.contains("mcp__agentflow") && !s.contains("Bash"), "{s}");

@@ -43,7 +43,7 @@ async fn people_get_in_with_setup_invite_and_device_links() {
     assert_eq!(whoami(admin_cookie.clone()).await, StatusCode::OK);
     let again = s.http.post(s.url(&format!("/setup/{setup}"))).header(ORIGIN, &s.base).send().await.unwrap();
     assert_eq!(again.status(), StatusCode::GONE, "it works once");
-    let admin = s.db.call(|c| crate::people::admin(c)).await.unwrap().unwrap();
+    let admin = s.db.call(|c| crate::people::sync::admin(c)).await.unwrap().unwrap();
     assert!(admin.admin && admin.username.is_none());
 
     // An invite makes someone new, who isn't the admin.
@@ -56,20 +56,21 @@ async fn people_get_in_with_setup_invite_and_device_links() {
     assert_eq!(res.status(), StatusCode::SEE_OTHER);
     assert_eq!(res.headers()["location"], "/welcome?next=/settings?add_passkey=1", "who are you first");
     let mira_cookie = cookie_of(&res);
-    let everyone = s.db.call(|c| crate::people::list(c)).await.unwrap();
+    let everyone = s.db.call(|c| crate::people::sync::list(c)).await.unwrap();
     assert_eq!(everyone.len(), 2);
     let mira = everyone.iter().find(|p| !p.admin).unwrap().clone();
     assert_eq!(mira.invited_by, Some(admin.id));
 
     // Only the admin's invites work: one made by someone else is refused and stays unused.
-    let forged = s
-        .db
-        .call(move |c| auth::create_login_link(c, auth::purpose::INVITE, None, Some(mira.id), auth::INVITE_MINUTES))
+    let forged =
+        s.db.call(move |c| {
+            auth::sync::create_login_link(c, auth::purpose::INVITE, None, Some(mira.id), auth::INVITE_MINUTES)
+        })
         .await
         .unwrap();
     let res = s.http.post(s.url(&format!("/invite/{forged}"))).header(ORIGIN, &s.base).send().await.unwrap();
     assert_eq!(res.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(s.db.call(|c| crate::people::list(c)).await.unwrap().len(), 2, "nobody new");
+    assert_eq!(s.db.call(|c| crate::people::sync::list(c)).await.unwrap().len(), 2, "nobody new");
 
     // A device link for someone named signs in as them; an unknown name is refused.
     s.db.call(move |c| Ok(c.execute("UPDATE people SET username = 'mira' WHERE id = ?1", [mira.id])?)).await.unwrap();
@@ -110,13 +111,14 @@ async fn people_get_in_with_setup_invite_and_device_links() {
     assert_ne!(whoami(admin_cookie).await, StatusCode::OK, "the admin's old browser is signed out");
     assert_eq!(whoami(cookie_of(&res)).await, StatusCode::OK);
     assert_eq!(whoami(mira_cookie).await, StatusCode::OK, "the others stay");
-    assert_eq!(s.db.call(|c| crate::people::list(c)).await.unwrap().len(), 2, "still the same admin");
+    assert_eq!(s.db.call(|c| crate::people::sync::list(c)).await.unwrap().len(), 2, "still the same admin");
 
     // An expired link shows that it expired.
-    let old =
-        s.db.call(move |c| auth::create_login_link(c, auth::purpose::DEVICE, Some(mira.id), None, auth::LINK_MINUTES))
-            .await
-            .unwrap();
+    let old = s
+        .db
+        .call(move |c| auth::sync::create_login_link(c, auth::purpose::DEVICE, Some(mira.id), None, auth::LINK_MINUTES))
+        .await
+        .unwrap();
     s.db.call(|c| Ok(c.execute("UPDATE login_links SET expires_at = 0 WHERE used_at IS NULL", [])?)).await.unwrap();
     let res = s.http.get(s.url(&format!("/device/{old}"))).send().await.unwrap();
     assert_eq!(res.status(), StatusCode::GONE);
@@ -133,7 +135,7 @@ async fn someone_new_says_who_they_are_first() {
     let s = TestServer::start().await;
     let admin = s.admin().await;
     let mira =
-        s.db.call(move |c| crate::people::create(c, false, Some(admin), webauthn_rs::prelude::Uuid::new_v4()))
+        s.db.call(move |c| crate::people::sync::create(c, false, Some(admin), webauthn_rs::prelude::Uuid::new_v4()))
             .await
             .unwrap();
     let cookie = s.cookie_for(mira).await;
@@ -173,7 +175,7 @@ async fn someone_new_says_who_they_are_first() {
     let res = post(vec![("username", "Mira"), ("email", "m@x.org"), ("icon", "fox"), ("next", "//evil.example")]).await;
     assert_eq!(res.status(), StatusCode::SEE_OTHER);
     assert_eq!(res.headers()["location"], "/", "only paths on this site");
-    let p = s.db.call(move |c| crate::people::get(c, mira)).await.unwrap().unwrap();
+    let p = s.db.call(move |c| crate::people::sync::get(c, mira)).await.unwrap().unwrap();
     assert_eq!((p.username.as_deref(), p.email.as_str(), p.icon.as_str()), (Some("mira"), "m@x.org", "fox"));
     let res = s.http.get(s.url("/")).header(COOKIE, &cookie).header("accept", "text/html").send().await.unwrap();
     assert_eq!(res.status(), StatusCode::OK, "everything opens now");
@@ -210,7 +212,7 @@ async fn settings_for_you_and_the_people() {
     )
     .await;
     assert_eq!(res.status(), StatusCode::SEE_OTHER);
-    let me = s.db.call(move |c| crate::people::get(c, admin)).await.unwrap().unwrap();
+    let me = s.db.call(move |c| crate::people::sync::get(c, admin)).await.unwrap().unwrap();
     assert_eq!((me.username.as_deref(), me.icon.as_str()), (Some("gio"), "fox"));
 
     // A link for another device of your own, with its QR code.
@@ -238,8 +240,8 @@ async fn settings_for_you_and_the_people() {
     // Someone who isn't the admin sees the people, but can't invite or withdraw the admin's invite.
     let mira =
         s.db.call(move |c| {
-            let m = crate::people::create(c, false, Some(admin), webauthn_rs::prelude::Uuid::new_v4())?;
-            crate::people::set_profile(c, m, "mira", "m@x.org", "frog")?;
+            let m = crate::people::sync::create(c, false, Some(admin), webauthn_rs::prelude::Uuid::new_v4())?;
+            crate::people::sync::set_profile(c, m, "mira", "m@x.org", "frog")?;
             Ok(m)
         })
         .await
@@ -288,12 +290,14 @@ async fn the_review_of_people_holds() {
     let first = secret(&ask(json!({"request": "setup"})).await);
     assert_eq!(post(format!("/setup/{first}"), "").await.status(), StatusCode::SEE_OTHER);
     assert_eq!(post(format!("/setup/{early}"), "").await.status(), StatusCode::GONE, "voided");
-    let admin = s.db.call(|c| crate::people::admin(c)).await.unwrap().unwrap().id;
-    s.db.call(move |c| crate::people::set_profile(c, admin, "giosuel", "me@giosuel.ch", "owl")).await.unwrap();
+    let admin = s.db.call(|c| crate::people::sync::admin(c)).await.unwrap().unwrap().id;
+    s.db.call(move |c| crate::people::sync::set_profile(c, admin, "giosuel", "me@giosuel.ch", "owl")).await.unwrap();
 
     // A setup link made for the first setup doesn't reset the admin made since.
     let stale =
-        s.db.call(|c| auth::create_login_link(c, auth::purpose::SETUP, None, None, auth::LINK_MINUTES)).await.unwrap();
+        s.db.call(|c| auth::sync::create_login_link(c, auth::purpose::SETUP, None, None, auth::LINK_MINUTES))
+            .await
+            .unwrap();
     assert_eq!(post(format!("/setup/{stale}"), "").await.status(), StatusCode::BAD_REQUEST);
 
     // Setting up again voids the admin's own links and push devices.
@@ -322,8 +326,8 @@ async fn the_review_of_people_holds() {
     // The admin removes someone: their browser is signed out, they can't come back.
     let mira =
         s.db.call(move |c| {
-            let m = crate::people::create(c, false, Some(admin), webauthn_rs::prelude::Uuid::new_v4())?;
-            crate::people::set_profile(c, m, "mira", "m@x.org", "frog")?;
+            let m = crate::people::sync::create(c, false, Some(admin), webauthn_rs::prelude::Uuid::new_v4())?;
+            crate::people::sync::set_profile(c, m, "mira", "m@x.org", "frog")?;
             Ok(m)
         })
         .await
@@ -350,14 +354,14 @@ async fn the_review_of_people_holds() {
     assert_eq!(res.status(), StatusCode::SEE_OTHER);
     let res = s.http.get(s.url("/welcome")).header(COOKIE, &mira_cookie).send().await.unwrap();
     assert_ne!(res.status(), StatusCode::OK, "signed out");
-    assert!(s.db.call(move |c| crate::people::get(c, mira)).await.unwrap().is_none());
+    assert!(s.db.call(move |c| crate::people::sync::get(c, mira)).await.unwrap().is_none());
 
     // Names that would pass for someone else.
     let (ok_stand_in, ok_project) =
         s.db.call(move |c| {
-            let x = crate::people::create(c, false, Some(admin), webauthn_rs::prelude::Uuid::new_v4())?;
+            let x = crate::people::sync::create(c, false, Some(admin), webauthn_rs::prelude::Uuid::new_v4())?;
             Ok((
-                crate::people::set_profile(c, x, "person-3", "x@x.org", "fox").is_err(),
+                crate::people::sync::set_profile(c, x, "person-3", "x@x.org", "fox").is_err(),
                 crate::projects::sync::create(c, "giosuel", "Giosuel", "owner").is_err(),
             ))
         })
@@ -383,8 +387,8 @@ pub(super) async fn two_people(s: &TestServer) -> (i64, i64) {
     let admin = s.admin().await;
     let mira =
         s.db.call(move |c| {
-            let m = crate::people::create(c, false, Some(admin), webauthn_rs::prelude::Uuid::new_v4())?;
-            crate::people::set_profile(c, m, "mira", "m@x.org", "frog")?;
+            let m = crate::people::sync::create(c, false, Some(admin), webauthn_rs::prelude::Uuid::new_v4())?;
+            crate::people::sync::set_profile(c, m, "mira", "m@x.org", "frog")?;
             Ok(m)
         })
         .await
@@ -484,8 +488,8 @@ async fn a_removed_persons_tokens_stop_working() {
 async fn signed_in(s: &TestServer, person: i64) -> Actor {
     let limits = s.state.limits();
     s.db.call(move |c| {
-        let secret = auth::create_session(c, person, "passkey", &limits, None, None)?;
-        Ok(auth::session_actor(c, &secret, &limits)?.expect("signed in a moment ago"))
+        let secret = auth::sync::create_session(c, person, "passkey", &limits, None, None)?;
+        Ok(auth::sync::session_actor(c, &secret, &limits)?.expect("signed in a moment ago"))
     })
     .await
     .unwrap()
@@ -496,7 +500,8 @@ async fn signed_in(s: &TestServer, person: i64) -> Actor {
 /// what it found, so a token or setup code made after it would stay for good.
 #[tokio::test]
 async fn a_request_that_straddles_the_removal_makes_nothing() {
-    use crate::approvals::{create, decide, execute};
+    use crate::approvals::sync::decide;
+    use crate::approvals::{create, execute};
     let s = TestServer::start().await;
     let (admin, mira) = two_people(&s).await;
     let agent_secret = s.token(TokenKind::Project, Some("vinculum")).await;
@@ -523,7 +528,7 @@ async fn a_request_that_straddles_the_removal_makes_nothing() {
             let (code, _) = create(c, action, args, "mira@laptop", "", None)?;
             approved.push(decide(c, &code, true, Some(mira))?);
         }
-        crate::people::remove(c, mira)?;
+        crate::people::sync::remove(c, mira)?;
         for a in &approved {
             let e = execute(c, a, &mira_actor).expect_err(&a.action);
             assert!(format!("{e:#}").contains("nothing was made"), "{}: {e:#}", a.action);
@@ -532,19 +537,19 @@ async fn a_request_that_straddles_the_removal_makes_nothing() {
         assert!(crate::projects::sync::get(c, "lituus")?.is_none(), "the project stayed without its token");
         assert!(crate::onboard::new_setup_code(c, vinculum, &mira_actor).is_err());
         assert_eq!(codes(c)?, 0, "a setup code was made for someone removed");
-        assert!(auth::create_token_by(c, TokenKind::Device, "mira@laptop", None, Some(mira)).is_err());
+        assert!(auth::sync::create_token_by(c, TokenKind::Device, "mira@laptop", None, Some(mira)).is_err());
         // Rotate reaches only a token whose file is in the token folder (T-190).
         let here = tempfile::tempdir()?;
         crate::tokens::write_token_file_here(&here.path().join("vinculum.token"), &agent_secret)?;
         let agent: i64 =
             c.query_row("SELECT id FROM tokens WHERE kind = 'project' ORDER BY id LIMIT 1", [], |r| r.get(0))?;
-        let e = crate::tokens::rotate(c, agent, here.path(), &mira_actor).expect_err("Rotate");
+        let e = crate::tokens::sync::rotate(c, agent, here.path(), &mira_actor).expect_err("Rotate");
         assert!(format!("{e:#}").contains("nothing was made"), "Rotate: {e:#}");
 
         // The admin set up again isn't removed: the browser that approved is signed out.
         let (code, _) = create(c, "connect", &json!({}), "gio@lost", "", None)?;
         let a = decide(c, &code, true, Some(admin))?;
-        crate::people::reset_admin(c, admin)?;
+        crate::people::sync::reset_admin(c, admin)?;
         assert!(execute(c, &a, &admin_actor).is_err(), "made from a browser signed out by the setup");
         assert!(crate::onboard::new_setup_code(c, vinculum, &again).is_err(), "every browser of theirs");
         assert_eq!((tokens(c)?, codes(c)?), (0, 0));
@@ -554,16 +559,18 @@ async fn a_request_that_straddles_the_removal_makes_nothing() {
         };
         let before = links(c)?;
         let device = |c: &rusqlite::Connection, by: &Actor| {
-            auth::create_login_link_as(c, auth::purpose::DEVICE, Some(admin), by, auth::LINK_MINUTES)
+            auth::sync::create_login_link_as(c, auth::purpose::DEVICE, Some(admin), by, auth::LINK_MINUTES)
         };
         assert!(device(c, &again).is_err(), "a device link from a browser signed out by the setup");
-        assert!(auth::create_login_link_as(c, auth::purpose::INVITE, None, &again, auth::INVITE_MINUTES).is_err());
+        assert!(
+            auth::sync::create_login_link_as(c, auth::purpose::INVITE, None, &again, auth::INVITE_MINUTES).is_err()
+        );
         assert!(device(c, &mira_actor).is_err(), "and none for someone removed");
         assert_eq!(links(c)?, before, "a link was left behind");
         // Signed in anew, the admin approves as before.
         let limits = auth::SessionLimits { idle_ms: 60_000, max_ms: 60_000 };
-        let secret = auth::create_session(c, admin, "passkey", &limits, None, None)?;
-        let anew = auth::session_actor(c, &secret, &limits)?.unwrap();
+        let secret = auth::sync::create_session(c, admin, "passkey", &limits, None, None)?;
+        let anew = auth::sync::session_actor(c, &secret, &limits)?.unwrap();
         let (code, _) = create(c, "connect", &json!({}), "gio@new", "", None)?;
         let a = decide(c, &code, true, Some(admin))?;
         assert!(execute(c, &a, &anew)?["token"].is_string());
@@ -689,7 +696,7 @@ async fn a_used_username_isnt_given_to_someone_else() {
     let s = TestServer::start().await;
     let (admin, mira) = two_people(&s).await;
     s.db.call(move |c| {
-        use crate::people::{create, remove, set_profile};
+        use crate::people::sync::{create, remove, set_profile};
         // mira renames herself: what she wrote before still says "mira".
         set_profile(c, mira, "mira-k", "m@x.org", "frog")?;
         let x = create(c, false, Some(admin), webauthn_rs::prelude::Uuid::new_v4())?;
@@ -722,21 +729,21 @@ async fn a_token_cant_take_a_persons_name() {
         let asked = create(c, "token_create", &json!({"kind": "admin", "name": "Giosuel"}), "viber@pc", "pc", None);
         assert!(asked.is_err(), "an admin token named like the admin was accepted for approval");
         assert!(create(c, "connect", &json!({}), "giosuel", "", None).is_err(), "a machine named like them");
-        assert!(auth::create_token(c, TokenKind::Admin, "GIOSUEL", None).is_err());
-        assert!(auth::create_token(c, TokenKind::Device, "giosuel", None).is_err());
+        assert!(auth::sync::create_token(c, TokenKind::Admin, "GIOSUEL", None).is_err());
+        assert!(auth::sync::create_token(c, TokenKind::Device, "giosuel", None).is_err());
         // The other way round.
-        auth::create_token(c, TokenKind::Admin, "helper", None)?;
-        let x = crate::people::create(c, false, Some(admin), webauthn_rs::prelude::Uuid::new_v4())?;
-        let e = crate::people::set_profile(c, x, "Helper", "x@x.org", "fox").expect_err("a token's name");
+        auth::sync::create_token(c, TokenKind::Admin, "helper", None)?;
+        let x = crate::people::sync::create(c, false, Some(admin), webauthn_rs::prelude::Uuid::new_v4())?;
+        let e = crate::people::sync::set_profile(c, x, "Helper", "x@x.org", "fox").expect_err("a token's name");
         assert!(format!("{e:#}").contains("is a token's name"), "{e:#}");
         // A builder writes under its name too, either way round.
-        assert!(auth::create_token(c, TokenKind::Builder, "giosuel", None).is_err(), "a builder named like them");
-        auth::create_token(c, TokenKind::Builder, "hq", None)?;
-        assert!(crate::people::set_profile(c, x, "hq", "x@x.org", "fox").is_err(), "a builder's name");
+        assert!(auth::sync::create_token(c, TokenKind::Builder, "giosuel", None).is_err(), "a builder named like them");
+        auth::sync::create_token(c, TokenKind::Builder, "hq", None)?;
+        assert!(crate::people::sync::set_profile(c, x, "hq", "x@x.org", "fox").is_err(), "a builder's name");
         // A revoked token's name stays on what it wrote: it isn't free for a person either.
         c.execute("UPDATE tokens SET revoked_at = 1", [])?;
-        assert!(crate::people::set_profile(c, x, "helper", "x@x.org", "fox").is_err(), "a revoked token's name");
-        assert!(crate::people::set_profile(c, x, "hq", "x@x.org", "fox").is_err(), "a revoked builder's name");
+        assert!(crate::people::sync::set_profile(c, x, "helper", "x@x.org", "fox").is_err(), "a revoked token's name");
+        assert!(crate::people::sync::set_profile(c, x, "hq", "x@x.org", "fox").is_err(), "a revoked builder's name");
         Ok(())
     })
     .await
@@ -750,15 +757,15 @@ async fn a_name_that_clashes_already_keeps_its_profile() {
     let s = TestServer::start().await;
     let (_, mira) = two_people(&s).await;
     s.db.call(move |c| {
-        use crate::people::{get, set_profile};
-        auth::create_token(c, TokenKind::Device, "mira@laptop", None)?;
+        use crate::people::sync::{get, set_profile};
+        auth::sync::create_token(c, TokenKind::Device, "mira@laptop", None)?;
         c.execute("UPDATE tokens SET name = 'mira'", [])?;
         c.execute("INSERT INTO projects (slug, name, created_at) VALUES ('mira', 'Mira', 0)", [])?;
         set_profile(c, mira, "mira", "mira@x.org", "owl")?;
         let p = get(c, mira)?.unwrap();
         assert_eq!((p.email.as_str(), p.icon.as_str()), ("mira@x.org", "owl"));
         // A new name is checked as ever, and the old one isn't hers to come back to.
-        auth::create_token(c, TokenKind::Admin, "helper", None)?;
+        auth::sync::create_token(c, TokenKind::Admin, "helper", None)?;
         assert!(set_profile(c, mira, "helper", "mira@x.org", "owl").is_err(), "a token's name");
         set_profile(c, mira, "mira-k", "mira@x.org", "owl")?;
         assert!(set_profile(c, mira, "mira", "mira@x.org", "owl").is_err(), "back to a token's name");
@@ -776,7 +783,8 @@ async fn links_made_on_the_server_arent_withdrawn_in_the_browser() {
     let (admin, mira) = two_people(&s).await;
     let rows =
         s.db.call(move |c| {
-            use auth::{LINK_MINUTES, create_login_link, purpose};
+            use crate::auth::sync::create_login_link;
+            use crate::auth::{LINK_MINUTES, purpose};
             create_login_link(c, purpose::SETUP, Some(admin), None, LINK_MINUTES)?;
             let setup = c.last_insert_rowid();
             create_login_link(c, purpose::DEVICE, Some(admin), None, LINK_MINUTES)?;

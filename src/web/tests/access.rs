@@ -39,10 +39,11 @@ async fn tokens_identify_and_are_logged() {
 async fn login_link_signs_in_once() {
     let s = TestServer::start().await;
     let admin = s.admin().await;
-    let link =
-        s.db.call(move |c| auth::create_login_link(c, auth::purpose::SIGNIN, Some(admin), None, auth::LINK_MINUTES))
-            .await
-            .unwrap();
+    let link = s
+        .db
+        .call(move |c| auth::sync::create_login_link(c, auth::purpose::SIGNIN, Some(admin), None, auth::LINK_MINUTES))
+        .await
+        .unwrap();
     // Opening the link only shows a confirmation; a link preview can't use it up.
     let page = s.http.get(s.url(&format!("/login/link/{link}"))).send().await.unwrap().text().await.unwrap();
     assert!(page.contains("Sign in on this device?"));
@@ -717,7 +718,7 @@ async fn rotate_is_offered_only_where_the_token_file_is() {
     let builder =
         s.db.call(|c| {
             c.execute("UPDATE projects SET machine = 'not-this-host' WHERE slug = 'herelocal'", [])?;
-            Ok(auth::create_token(c, TokenKind::Builder, "bigbox", None)?.0)
+            Ok(auth::sync::create_token(c, TokenKind::Builder, "bigbox", None)?.0)
         })
         .await
         .unwrap();

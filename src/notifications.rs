@@ -107,8 +107,8 @@ mod tests {
     fn kept_replaced_by_tag_and_read_all_at_once() {
         let db = Db::open_memory();
         db.call_blocking(|c| {
-            let me = crate::people::create(c, true, None, webauthn_rs::prelude::Uuid::new_v4())?;
-            let mira = crate::people::create(c, false, Some(me), webauthn_rs::prelude::Uuid::new_v4())?;
+            let me = crate::people::sync::create(c, true, None, webauthn_rs::prelude::Uuid::new_v4())?;
+            let mira = crate::people::sync::create(c, false, Some(me), webauthn_rs::prelude::Uuid::new_v4())?;
             store(c, "question", "Q-1 asked", "", "/p/x/Q-1", Some("q1"))?;
             store(c, "question", "Q-1 asked again", "", "/p/x/Q-1", Some("q1"))?;
             store(c, "build", "Build ready", "", "", None)?;

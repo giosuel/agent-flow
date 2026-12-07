@@ -582,7 +582,8 @@ mod tests {
 
     #[test]
     fn the_source_reads_as_you_only_for_who_said_it() {
-        use crate::people::{Names, create, set_profile};
+        use crate::people::Names;
+        use crate::people::sync::{create, set_profile};
         use webauthn_rs::prelude::Uuid;
         let db = crate::db::Db::open_memory();
         db.call_blocking(|c| {

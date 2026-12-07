@@ -7,12 +7,15 @@
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
+use crate::q;
+use crate::sql::Conn;
 use aes_gcm::Aes256Gcm;
 use aes_gcm::aead::{Aead, KeyInit};
 use anyhow::{Context, bail};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use rusqlite::{Connection, OptionalExtension, params};
+
+pub mod sync;
 
 /// Which token.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,25 +101,27 @@ pub fn check_token(token: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub fn store(c: &Connection, data_dir: &Path, which: GitHub, token: &str) -> anyhow::Result<()> {
+pub async fn store(c: &mut Conn, data_dir: &Path, which: GitHub, token: &str) -> anyhow::Result<()> {
     check_token(token)?;
-    c.execute(
+    q!(
         "INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-        params![which.key(), seal(data_dir, token)?],
-    )?;
+        which.key(),
+        seal(data_dir, token)?
+    )
+    .exec(c)
+    .await?;
     set_cached(which, Some(token.to_owned()));
     Ok(())
 }
 
-pub fn remove(c: &Connection, which: GitHub) -> anyhow::Result<()> {
-    c.execute("DELETE FROM settings WHERE key = ?1", [which.key()])?;
+pub async fn remove(c: &mut Conn, which: GitHub) -> anyhow::Result<()> {
+    q!("DELETE FROM settings WHERE key = ?1", which.key()).exec(c).await?;
     set_cached(which, None);
     Ok(())
 }
 
-pub fn load(c: &Connection, data_dir: &Path, which: GitHub) -> anyhow::Result<Option<String>> {
-    let sealed: Option<String> =
-        c.query_row("SELECT value FROM settings WHERE key = ?1", [which.key()], |r| r.get(0)).optional()?;
+pub async fn load(c: &mut Conn, data_dir: &Path, which: GitHub) -> anyhow::Result<Option<String>> {
+    let sealed: Option<String> = q!("SELECT value FROM settings WHERE key = ?1", which.key()).opt_one(c).await?;
     sealed.map(|s| open(data_dir, &s)).transpose()
 }
 
@@ -140,9 +145,9 @@ pub fn token(which: GitHub) -> Option<String> {
 }
 
 /// Loads both at start.
-pub fn load_all(c: &Connection, data_dir: &Path) {
+pub async fn load_all(c: &mut Conn, data_dir: &Path) {
     for which in [GitHub::Own, GitHub::External] {
-        match load(c, data_dir, which) {
+        match load(c, data_dir, which).await {
             Ok(t) => set_cached(which, t),
             Err(e) => tracing::warn!("the {which:?} GitHub token can't be read: {e:#}"),
         }
@@ -171,15 +176,15 @@ mod tests {
         let db = Db::open_memory();
         db.call_blocking(move |c| {
             let t = "github_pat_11ABCDEFG0123456789_abcdefghijklmnop";
-            store(c, &data, GitHub::External, t)?;
+            sync::store(c, &data, GitHub::External, t)?;
             let raw: String =
                 c.query_row("SELECT value FROM settings WHERE key = 'github.token.external'", [], |r| r.get(0))?;
             assert!(!raw.contains("abcdefghijklmnop"), "stored sealed");
-            assert_eq!(load(c, &data, GitHub::External)?.as_deref(), Some(t));
+            assert_eq!(sync::load(c, &data, GitHub::External)?.as_deref(), Some(t));
             assert_eq!(token(GitHub::External).as_deref(), Some(t));
-            assert!(store(c, &data, GitHub::Own, "no spaces allowed here at all").is_err());
-            remove(c, GitHub::External)?;
-            assert!(load(c, &data, GitHub::External)?.is_none());
+            assert!(sync::store(c, &data, GitHub::Own, "no spaces allowed here at all").is_err());
+            sync::remove(c, GitHub::External)?;
+            assert!(sync::load(c, &data, GitHub::External)?.is_none());
             assert!(token(GitHub::External).is_none());
             assert_eq!(hint(t), "mnop");
             Ok(())

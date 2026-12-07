@@ -560,7 +560,7 @@ mod tests {
             keys: SubscriptionKeys { p256dh: p256dh.into(), auth: auth.into() },
         };
         db.call_blocking(|c| {
-            let me = crate::people::create(c, true, None, webauthn_rs::prelude::Uuid::new_v4())?;
+            let me = crate::people::sync::create(c, true, None, webauthn_rs::prelude::Uuid::new_v4())?;
             assert!(
                 save_subscription(c, &sub("http://web.push.apple.com/1", ua, "BTBZMqHH6r4Tts7J_aSIgg"), "d", me)
                     .is_err()
@@ -589,7 +589,7 @@ mod tests {
             )?;
             assert_eq!(devices(c, me)?.len(), 1);
             // The endpoint stays with its person: another can't take it over (the security review).
-            let other = crate::people::create(c, false, Some(me), webauthn_rs::prelude::Uuid::new_v4())?;
+            let other = crate::people::sync::create(c, false, Some(me), webauthn_rs::prelude::Uuid::new_v4())?;
             assert!(
                 save_subscription(c, &sub("https://web.push.apple.com/1", ua, "BTBZMqHH6r4Tts7J_aSIgg"), "x", other)
                     .is_err()
@@ -661,7 +661,7 @@ mod tests {
         let (p256dh, auth_b64) = (B64.encode(ua_key.public_key().to_sec1_bytes()), B64.encode(auth));
         // Inserted directly: real subscriptions must be https, the stand-in is plain http.
         db.call_blocking(|c| {
-            assert_eq!(crate::people::create(c, true, None, webauthn_rs::prelude::Uuid::new_v4())?, 1);
+            assert_eq!(crate::people::sync::create(c, true, None, webauthn_rs::prelude::Uuid::new_v4())?, 1);
             for id in ["phone", "gone"] {
                 c.execute(
                     "INSERT INTO push_subscriptions (endpoint, p256dh, auth, device, created_at, person_id) VALUES (?1, ?2, ?3, 'd', 0, 1)",

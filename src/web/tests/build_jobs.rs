@@ -34,7 +34,7 @@ async fn jobs_run_on_a_builder_and_bring_back_what_was_asked() {
                 ..Default::default()
             };
             crate::remote::add_daemon(&tx, &b)?;
-            let (_, secret) = crate::auth::create_token(&tx, TokenKind::Builder, name, None)?;
+            let (_, secret) = crate::auth::sync::create_token(&tx, TokenKind::Builder, name, None)?;
             tx.commit()?;
             Ok(secret)
         })
@@ -511,7 +511,7 @@ async fn builders_are_taken_over_and_picked_per_project() {
         assert_eq!(crate::remote::same_name(c, "HQ")?.as_deref(), Some("hq"));
         let b = crate::config::BuildServer { name: "hq".into(), ..Default::default() };
         crate::remote::add_daemon(c, &b)?;
-        crate::auth::create_token(c, TokenKind::Builder, "hq", None)?;
+        crate::auth::sync::create_token(c, TokenKind::Builder, "hq", None)?;
         assert!(crate::remote::add_daemon(c, &b).is_err(), "taken once it has a token");
         Ok(())
     })
@@ -739,7 +739,7 @@ async fn blob_uploads_keep_the_free_space_floor() {
     let (secret, id) =
         s.db.call(move |c| {
             crate::remote::add_daemon(c, &crate::config::BuildServer { name: "hq-full".into(), ..Default::default() })?;
-            let (_, secret) = crate::auth::create_token(c, TokenKind::Builder, "hq-full", None)?;
+            let (_, secret) = crate::auth::sync::create_token(c, TokenKind::Builder, "hq-full", None)?;
             let pid = crate::projects::sync::get(c, "vinculum")?.unwrap().id;
             c.execute(
                 "INSERT INTO remote_jobs (server, project_id, actor, dir, command, state, reason, created_at, name)
@@ -834,7 +834,7 @@ async fn builder_home(
                 ..Default::default()
             };
             crate::remote::add_daemon(&tx, &b)?;
-            let (_, secret) = crate::auth::create_token(&tx, TokenKind::Builder, name, None)?;
+            let (_, secret) = crate::auth::sync::create_token(&tx, TokenKind::Builder, name, None)?;
             let p = crate::projects::sync::get(&tx, project)?.unwrap();
             crate::remote::set_project_server(&tx, p.id, name)?;
             tx.commit()?;

@@ -340,7 +340,7 @@ async fn the_live_log_stops_for_a_removed_person() {
     let seen = log_entry(&s, Action::Write, "probe before").await;
     let mut res = s.http.get(s.url(&format!("/log/stream?after={seen}"))).header(COOKIE, &cookie).send().await.unwrap();
     assert_eq!(res.status(), StatusCode::OK);
-    s.db.call(move |c| crate::people::remove(c, mira)).await.unwrap();
+    s.db.call(move |c| crate::people::sync::remove(c, mira)).await.unwrap();
     log_entry(&s, Action::Write, "probe after removal").await;
     let mut got = String::new();
     // Up to three rounds of the stream (2 s each); a stream that ends is what's wanted.

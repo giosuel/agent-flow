@@ -570,7 +570,7 @@ async fn stream(
             let round = state
                 .db
                 .call(move |c| {
-                    if !crate::auth::session_alive(c, session_id, &limits)? {
+                    if !crate::auth::sync::session_alive(c, session_id, &limits)? {
                         return Ok(None);
                     }
                     Ok(Some(logview::newer(c, &f, after)?))

@@ -80,12 +80,12 @@ async fn page(State(state): State<AppState>, uri: Uri, Path(secret): Path<String
     let found = state
         .db
         .call(move |c| {
-            let Some(link) = auth::peek_login_link(c, &s)? else { return Ok(None) };
+            let Some(link) = auth::sync::peek_login_link(c, &s)? else { return Ok(None) };
             if link.purpose != kind {
                 return Ok(None);
             }
             let name = |id: Option<i64>| -> anyhow::Result<String> {
-                Ok(id.map(|i| people::get(c, i)).transpose()?.flatten().map(|p| p.name()).unwrap_or_default())
+                Ok(id.map(|i| people::sync::get(c, i)).transpose()?.flatten().map(|p| p.name()).unwrap_or_default())
             };
             let person = name(registrant(&link))?;
             let inviter = name(link.made_by)?;
@@ -130,7 +130,7 @@ fn redeem(
     ip: &str,
 ) -> anyhow::Result<Option<(i64, String, bool)>> {
     let tx = c.transaction()?;
-    let Some(link) = auth::consume_login_link(&tx, secret)? else { return Ok(None) };
+    let Some(link) = auth::sync::consume_login_link(&tx, secret)? else { return Ok(None) };
     if link.purpose != kind {
         return Ok(None);
     }
@@ -139,12 +139,12 @@ fn redeem(
         purpose::SETUP => {
             // Only for the state it was made for (the security review): the first setup while
             // there's no admin, or this admin anew. Any other setup link stops working.
-            let id = match (people::admin(&tx)?, link.person) {
+            let id = match (people::sync::admin(&tx)?, link.person) {
                 (Some(a), Some(p)) if a.id == p => {
-                    people::reset_admin(&tx, a.id)?;
+                    people::sync::reset_admin(&tx, a.id)?;
                     a.id
                 }
-                (None, None) => people::create(&tx, true, None, handle)?,
+                (None, None) => people::sync::create(&tx, true, None, handle)?,
                 _ => anyhow::bail!(
                     "this setup link was made before the admin changed; run `sudo flow server setup` again for a new one"
                 ),
@@ -157,26 +157,26 @@ fn redeem(
         }
         purpose::INVITE => {
             // Only the admin invites (D-273), and only while they're still the admin.
-            let maker = link.made_by.map(|m| people::get(&tx, m)).transpose()?.flatten();
+            let maker = link.made_by.map(|m| people::sync::get(&tx, m)).transpose()?.flatten();
             if !maker.is_some_and(|m| m.admin) {
                 anyhow::bail!("this invite's admin isn't the admin any more");
             }
-            people::create(&tx, false, link.made_by, handle)?
+            people::sync::create(&tx, false, link.made_by, handle)?
         }
         _ => {
-            let id = link.person.map(|p| people::get(&tx, p)).transpose()?.flatten();
+            let id = link.person.map(|p| people::sync::get(&tx, p)).transpose()?.flatten();
             id.map(|p| p.id).ok_or_else(|| anyhow::anyhow!("this link's person was removed"))?
         }
     };
     if let Some((passkey, user, name)) = key {
-        if user != people::webauthn_id(&tx, person)? {
+        if user != people::sync::webauthn_id(&tx, person)? {
             anyhow::bail!("this passkey was made for someone else");
         }
-        crate::passkey::store(&tx, person, name, passkey)?;
+        crate::passkey::sync::store(&tx, person, name, passkey)?;
     }
     let method = if key.is_some() { "passkey" } else { "link" };
-    let session = auth::create_session(&tx, person, method, limits, ua, Some(ip))?;
-    let profile = people::get(&tx, person)?.is_some_and(|p| p.has_profile());
+    let session = auth::sync::create_session(&tx, person, method, limits, ua, Some(ip))?;
+    let profile = people::sync::get(&tx, person)?.is_some_and(|p| p.has_profile());
     tx.commit()?;
     Ok(Some((person, session, profile)))
 }
@@ -195,7 +195,7 @@ fn next(with_passkey: bool, profile: bool) -> &'static str {
 async fn log_use(state: &AppState, kind: &str, person: Option<i64>, ip: &str, ok: bool, why: String) {
     let what = match (ok, person) {
         (true, Some(p)) => {
-            let name = state.db.call(move |c| people::get(c, p)).await.ok().flatten().map(|p| p.name());
+            let name = state.db.call(move |c| people::sync::get(c, p)).await.ok().flatten().map(|p| p.name());
             format!("{kind} link used: {} signed in{why}", name.unwrap_or_else(|| format!("person {p}")))
         }
         _ => format!("{kind} link refused{why}"),
@@ -261,12 +261,13 @@ async fn passkey_start(State(state): State<AppState>, uri: Uri, Path(secret): Pa
     let started = state
         .db
         .call(move |c| {
-            let Some(link) = auth::peek_login_link(c, &secret)? else { return Ok(None) };
+            let Some(link) = auth::sync::peek_login_link(c, &secret)? else { return Ok(None) };
             if link.purpose != kind {
                 return Ok(None);
             }
             let who = registrant(&link);
-            let label = who.map(|p| people::get(c, p)).transpose()?.flatten().map(|p| p.name()).unwrap_or_default();
+            let label =
+                who.map(|p| people::sync::get(c, p)).transpose()?.flatten().map(|p| p.name()).unwrap_or_default();
             Ok(Some(pk.start_registration(c, who, &label, &client(&secret))?))
         })
         .await;

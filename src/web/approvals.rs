@@ -90,7 +90,7 @@ async fn request(
         .db
         .call(move |c| {
             let made = approvals::create(c, &action, &args, &machine, &by, Some(&ip2))?;
-            let a = approvals::by_code(c, &made.0)?;
+            let a = approvals::sync::by_code(c, &made.0)?;
             Ok((made, a))
         })
         .await;
@@ -122,7 +122,7 @@ struct PollBody {
 }
 
 async fn poll(State(state): State<AppState>, Json(body): Json<PollBody>) -> Response {
-    match state.db.call(move |c| approvals::poll(c, &body.poll)).await {
+    match state.db.call(move |c| approvals::sync::poll(c, &body.poll)).await {
         Ok(Some(v)) => Json(v).into_response(),
         Ok(None) => json_error(StatusCode::NOT_FOUND, "no such request"),
         Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
@@ -167,7 +167,7 @@ async fn page(
     Path(code): Path<String>,
 ) -> AppResult<Response> {
     actor.require_owner()?;
-    let a = state.db.call(move |c| approvals::by_code(c, &code)).await?.ok_or(AppError::NotFound)?;
+    let a = state.db.call(move |c| approvals::sync::by_code(c, &code)).await?.ok_or(AppError::NotFound)?;
     let now = crate::util::now_ms();
     render(ApprovePage {
         nav: nav(&state, &actor, "/settings").await,
@@ -215,7 +215,7 @@ async fn decide(
         };
         return Ok(axum::response::Redirect::to(&format!("/settings?s=clients&done={done}")).into_response());
     }
-    let a2 = state.db.call(move |c| approvals::by_code(c, &code)).await?.ok_or(AppError::NotFound)?;
+    let a2 = state.db.call(move |c| approvals::sync::by_code(c, &code)).await?.ok_or(AppError::NotFound)?;
     render(ApprovePage {
         nav: nav(&state, &actor, "/settings").await,
         what,
@@ -236,7 +236,7 @@ async fn decide_now(
 ) -> AppResult<(String, (bool, String))> {
     let c2 = code.clone();
     let me = actor.person();
-    let a = match state.db.call(move |c| approvals::decide(c, &c2, approve, me)).await {
+    let a = match state.db.call(move |c| approvals::sync::decide(c, &c2, approve, me)).await {
         Ok(a) => a,
         Err(e) => return Err(AppError::BadRequest(format!("{e:#}"))),
     };
@@ -251,7 +251,7 @@ async fn decide_now(
         };
         let id = a.id;
         let ok = done.is_ok();
-        state.db.call(move |c| approvals::finish(c, id, &done)).await?;
+        state.db.call(move |c| approvals::sync::finish(c, id, &done)).await?;
         if ok && (a.action == "builder_create" || a.action == "builder_remove") {
             crate::remote::reload(&state).await;
         }
@@ -368,7 +368,7 @@ async fn tokens(State(state): State<AppState>, Extension(actor): Extension<Actor
     if !matches!(actor, Actor::Device { .. } | Actor::Owner { .. }) {
         return json_error(StatusCode::FORBIDDEN, "only your own machines list tokens");
     }
-    match state.db.call(|c| crate::auth::list_tokens(c)).await {
+    match state.db.call(|c| crate::auth::sync::list_tokens(c)).await {
         Ok(list) => Json(json!({"tokens": list})).into_response(),
         Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
     }
@@ -398,7 +398,7 @@ async fn revoke_self(
     Extension(ClientIp(ip)): Extension<ClientIp>,
 ) -> Response {
     let Some(id) = actor.token_id() else { return json_error(StatusCode::BAD_REQUEST, "this needs a token") };
-    match state.db.call(move |c| crate::auth::revoke_token(c, id)).await {
+    match state.db.call(move |c| crate::auth::sync::revoke_token(c, id)).await {
         Ok(_) => {
             let e = Entry::new(
                 &actor,

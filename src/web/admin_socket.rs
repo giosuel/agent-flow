@@ -114,18 +114,18 @@ async fn answer(state: &AppState, req: &serde_json::Value) -> anyhow::Result<ser
             let (admin, everyone) = state
                 .db
                 .call(|c| {
-                    let admin = match people::admin(c)? {
+                    let admin = match people::sync::admin(c)? {
                         Some(a) => {
-                            let (keys, browsers) = people::counts(c, a.id)?;
+                            let (keys, browsers) = people::sync::counts(c, a.id)?;
                             // What they approved stops working with them: named before asking.
-                            let cut: Vec<String> = people::tokens_to_cut(c, a.id)?.iter().map(|t| t.whose()).collect();
+                            let cut: Vec<String> = people::sync::tokens_to_cut(c, a.id)?.iter().map(|t| t.whose()).collect();
                             Some(
                                 json!({"name": a.name(), "username": a.username, "passkeys": keys, "browsers": browsers, "tokens": cut}),
                             )
                         }
                         None => None,
                     };
-                    Ok((admin, people::list(c)?.len()))
+                    Ok((admin, people::sync::list(c)?.len()))
                 })
                 .await?;
             Ok(json!({"admin": admin, "people": everyone, "url": state.config.public_url}))
@@ -137,7 +137,7 @@ async fn answer(state: &AppState, req: &serde_json::Value) -> anyhow::Result<ser
             let admin = state
                 .db
                 .call(move |c| {
-                    let Some(a) = people::admin(c)? else { return Ok(None) };
+                    let Some(a) = people::sync::admin(c)? else { return Ok(None) };
                     let ok = match &a.username {
                         Some(u) => u.eq_ignore_ascii_case(&confirm),
                         None => confirm.eq_ignore_ascii_case("yes"),
@@ -166,7 +166,7 @@ async fn answer(state: &AppState, req: &serde_json::Value) -> anyhow::Result<ser
         "invite" => {
             let admin = state
                 .db
-                .call(|c| people::admin(c))
+                .call(|c| people::sync::admin(c))
                 .await?
                 .context("nobody is set up yet: run `sudo flow server setup` first")?;
             let (url, until) = link(state, purpose::INVITE, None, Some(admin.id), auth::INVITE_MINUTES).await?;
@@ -179,9 +179,9 @@ async fn answer(state: &AppState, req: &serde_json::Value) -> anyhow::Result<ser
                 .db
                 .call(move |c| {
                     if who.is_empty() {
-                        people::admin(c)?.context("nobody is set up yet: run `sudo flow server setup` first")
+                        people::sync::admin(c)?.context("nobody is set up yet: run `sudo flow server setup` first")
                     } else {
-                        people::by_username(c, &who)?.with_context(|| format!("nobody here is called {who:?}"))
+                        people::sync::by_username(c, &who)?.with_context(|| format!("nobody here is called {who:?}"))
                     }
                 })
                 .await?;
@@ -204,7 +204,7 @@ async fn link(
     made_by: Option<i64>,
     minutes: i64,
 ) -> anyhow::Result<(String, i64)> {
-    let secret = state.db.call(move |c| auth::create_login_link(c, kind, person, made_by, minutes)).await?;
+    let secret = state.db.call(move |c| auth::sync::create_login_link(c, kind, person, made_by, minutes)).await?;
     let url = format!("{}/{kind}/{secret}", state.config.public_url.trim_end_matches('/'));
     Ok((url, crate::util::now_ms() + minutes * 60_000))
 }
@@ -230,7 +230,7 @@ async fn announce(state: &AppState, what: &str) {
 
 /// On a server nobody is set up on yet, the way in: a setup link in the log.
 pub async fn first_start_link(state: &AppState) {
-    let none = state.db.call(|c| Ok(people::admin(c)?.is_none())).await.unwrap_or(false);
+    let none = state.db.call(|c| Ok(people::sync::admin(c)?.is_none())).await.unwrap_or(false);
     // Only when the server runs as its own user: otherwise its log is the agents' to read.
     if !none || state.config.agents_home.is_empty() {
         if none {

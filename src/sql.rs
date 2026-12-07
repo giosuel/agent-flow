@@ -152,6 +152,49 @@ impl<T: Clone + Into<Arg>> From<&Option<T>> for Arg {
     }
 }
 
+/// A value `q!` binds by reference, as rusqlite's `params!` did: an argument is never moved into
+/// the statement.
+pub trait ToArg {
+    fn to_arg(&self) -> Arg;
+}
+
+macro_rules! to_arg_via_from {
+    ($($t:ty),*) => {$(
+        impl ToArg for $t {
+            fn to_arg(&self) -> Arg {
+                Arg::from(self.clone())
+            }
+        }
+    )*};
+}
+to_arg_via_from!(i64, i32, i16, u32, u16, u8, usize, u64, bool, f64, String, Vec<u8>, serde_json::Value, Arg);
+
+impl ToArg for str {
+    fn to_arg(&self) -> Arg {
+        Arg::Text(self.to_owned())
+    }
+}
+impl ToArg for [u8] {
+    fn to_arg(&self) -> Arg {
+        Arg::Blob(self.to_vec())
+    }
+}
+impl ToArg for Cow<'_, str> {
+    fn to_arg(&self) -> Arg {
+        Arg::Text(self.to_string())
+    }
+}
+impl<T: ToArg> ToArg for Option<T> {
+    fn to_arg(&self) -> Arg {
+        self.as_ref().map_or(Arg::Null, ToArg::to_arg)
+    }
+}
+impl<T: ToArg + ?Sized> ToArg for &T {
+    fn to_arg(&self) -> Arg {
+        (**self).to_arg()
+    }
+}
+
 /// A statement and its values. Build it with `q!`.
 #[derive(Debug, Clone)]
 pub struct Q {
@@ -163,13 +206,18 @@ pub struct Q {
 #[macro_export]
 macro_rules! q {
     ($sql:expr $(, $arg:expr)* $(,)?) => {
-        $crate::sql::Q::new($sql)$(.bind($arg))*
+        $crate::sql::Q::new($sql)$(.bind_ref(&$arg))*
     };
 }
 
 impl Q {
     pub fn new(text: impl Into<Cow<'static, str>>) -> Q {
         Q { text: text.into(), args: Vec::new() }
+    }
+
+    pub fn bind_ref<T: ToArg + ?Sized>(mut self, v: &T) -> Q {
+        self.args.push(v.to_arg());
+        self
     }
 
     pub fn bind(mut self, v: impl Into<Arg>) -> Q {

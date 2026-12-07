@@ -221,7 +221,7 @@ pub async fn nav(state: &AppState, actor: &Actor, active: &str) -> Nav {
     let mut n = Nav::new(active);
     if actor.is_owner() {
         if let Some(id) = actor.person() {
-            let me = state.db.call(move |c| crate::people::get(c, id)).await.ok().flatten();
+            let me = state.db.call(move |c| crate::people::sync::get(c, id)).await.ok().flatten();
             n.me = me.map(|p| Me { name: p.name(), email: p.email, icon: p.icon });
         }
         n.waiting = state.db.call(|c| crate::waiting::count(c)).await.unwrap_or(0) as i64;
@@ -408,7 +408,7 @@ async fn login(State(state): State<AppState>, Extension(actor): Extension<Actor>
     if actor.is_owner() {
         return Ok(Redirect::to("/").into_response());
     }
-    let enrolled = state.db.call(|c| passkey::count(c)).await? > 0;
+    let enrolled = state.db.call(|c| passkey::sync::count(c)).await? > 0;
     let mut page = LoginPage::new(None, None);
     page.passkeys = enrolled && state.passkeys.available();
     page.passkey_elsewhere = enrolled && !state.passkeys.available();
@@ -452,9 +452,9 @@ async fn passkey_finish(
         .call(move |c| {
             let (name, person) = pk.finish_login(c, &body.id, &body.credential)?;
             // The Log names who signed in, not only the passkey's own name (the security review).
-            let who = crate::people::get(c, person)?.map(|p| p.name()).unwrap_or_default();
+            let who = crate::people::sync::get(c, person)?.map(|p| p.name()).unwrap_or_default();
             let what = format!("{who} signed in with passkey \"{name}\"");
-            Ok((what, auth::create_session(c, person, "passkey", &limits, ua.as_deref(), Some(&ip2))?))
+            Ok((what, auth::sync::create_session(c, person, "passkey", &limits, ua.as_deref(), Some(&ip2))?))
         })
         .await;
     match result {
@@ -498,15 +498,15 @@ async fn link_use(
             // A sign-in link names its person; setup, invite and device links have pages of their
             // own (links.rs).
             let tx = c.transaction()?;
-            let Some(link) = auth::consume_login_link(&tx, &secret)? else { return Ok(None) };
+            let Some(link) = auth::sync::consume_login_link(&tx, &secret)? else { return Ok(None) };
             // Only sign-in links here; a device, setup or invite link has its own page (refused
             // here, it stays unused).
             if link.purpose != auth::purpose::SIGNIN && link.purpose != "add-passkey" {
                 return Ok(None);
             }
-            let person = link.person.map(|p| crate::people::get(&tx, p)).transpose()?.flatten();
+            let person = link.person.map(|p| crate::people::sync::get(&tx, p)).transpose()?.flatten();
             let Some(person) = person else { return Ok(None) };
-            let session = auth::create_session(&tx, person.id, "link", &limits, ua.as_deref(), Some(&ip2))?;
+            let session = auth::sync::create_session(&tx, person.id, "link", &limits, ua.as_deref(), Some(&ip2))?;
             tx.commit()?;
             Ok(Some((link.purpose, session)))
         })
@@ -547,7 +547,7 @@ async fn logout(
     jar: CookieJar,
 ) -> AppResult<Response> {
     if let Actor::Owner { session_id, .. } = actor {
-        state.db.call(move |c| auth::end_session(c, session_id)).await?;
+        state.db.call(move |c| auth::sync::end_session(c, session_id)).await?;
     }
     let jar = jar.remove(Cookie::build(state.session_cookie_name()).path("/").build());
     Ok((jar, Redirect::to("/login")).into_response())

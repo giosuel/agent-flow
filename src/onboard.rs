@@ -176,7 +176,7 @@ fn create_records_in(
         &who,
     )?;
     let secret = match with_token {
-        true => Some(auth::create_token_as(tx, TokenKind::Project, p.name.trim(), Some(&p.slug), by)?.1),
+        true => Some(auth::sync::create_token_as(tx, TokenKind::Project, p.name.trim(), Some(&p.slug), by)?.1),
         // Set up later: the setup code brings the token.
         false => None,
     };
@@ -208,7 +208,7 @@ pub fn new_setup_code(c: &Connection, project_id: i64, by: &auth::Actor) -> anyh
         ],
     )?;
     let id = c.last_insert_rowid();
-    if let Err(e) = auth::require_standing(c, by) {
+    if let Err(e) = auth::sync::require_standing(c, by) {
         c.execute("DELETE FROM setup_codes WHERE id = ?1", [id])?;
         return Err(e);
     }
@@ -233,7 +233,7 @@ pub fn redeem_setup_code(c: &mut Connection, code: &str, machine: &str) -> anyho
     };
     let p = projects::sync::get_by_id(&tx, project_id)?;
     let name = format!("{} on {machine}", p.name);
-    let (_, secret) = auth::create_token_by(&tx, TokenKind::Project, &name, Some(&p.slug), made_by)?;
+    let (_, secret) = auth::sync::create_token_by(&tx, TokenKind::Project, &name, Some(&p.slug), made_by)?;
     tx.commit()?;
     Ok((p, secret))
 }

@@ -95,7 +95,7 @@ impl TestServer {
                 {
                     crate::projects::sync::create(c, p, p, "test")?;
                 }
-                Ok(auth::create_token(c, kind, "test", project.as_deref())?.1)
+                Ok(auth::sync::create_token(c, kind, "test", project.as_deref())?.1)
             })
             .await
             .unwrap()
@@ -106,10 +106,10 @@ impl TestServer {
     pub async fn admin(&self) -> i64 {
         self.db
             .call(|c| {
-                if let Some(a) = crate::people::admin(c)? {
+                if let Some(a) = crate::people::sync::admin(c)? {
                     return Ok(a.id);
                 }
-                let id = crate::people::create(c, true, None, webauthn_rs::prelude::Uuid::new_v4())?;
+                let id = crate::people::sync::create(c, true, None, webauthn_rs::prelude::Uuid::new_v4())?;
                 c.execute(
                     "UPDATE people SET username = 'giosuel', email = 'me@giosuel.ch', icon = 'owl' WHERE id = ?1",
                     [id],
@@ -130,7 +130,9 @@ impl TestServer {
     pub async fn cookie_for(&self, person: i64) -> String {
         let link = self
             .db
-            .call(move |c| auth::create_login_link(c, auth::purpose::SIGNIN, Some(person), None, auth::LINK_MINUTES))
+            .call(move |c| {
+                auth::sync::create_login_link(c, auth::purpose::SIGNIN, Some(person), None, auth::LINK_MINUTES)
+            })
             .await
             .unwrap();
         let res =
