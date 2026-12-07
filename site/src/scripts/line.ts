@@ -18,7 +18,7 @@ const LABEL: Record<Cat, string> = {
 const CHATTER: [Cat, string, string, string][] = [
   ['agents', 'orbit', 'orbit', 'update_task T-12 → done'],
   ['builds', 'orbit', 'orbit', 'Job #339 cargo build --release on forge: running'],
-  ['agents', 'kiln', 'kiln', 'conclude_step M2 review step: 6 findings, 4 fixed, 2 skipped'],
+  ['agents', 'kiln', 'kiln', 'conclude_step M2/R: 6 findings, 4 fixed, 2 skipped'],
   ['api', 'kiln', 'kiln', 'flow screenshot S-21 “Settings, narrow window”'],
   ['conversations', 'kiln', 'kiln', 'kiln → fixer: the import path drops EXIF dates'],
   ['agents', 'orbit', 'orbit', 'add_note N-9 “Sync slows down above 50k photos”'],
@@ -40,11 +40,15 @@ export function start() {
   const pad = (n: number) => String(n).padStart(2, '0');
   const hms = (d: Date) => `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 
-  // The log's first rows, dated a few seconds apart up to now.
+  // The clock, and the log's first rows dated a few seconds apart up to now.
+  const clock = $('[data-clock]');
+  const tick = () => (clock.textContent = hms(new Date()));
+  tick();
   const now = Date.now();
   root.querySelectorAll('[data-log] time').forEach((t, i) => (t.textContent = hms(new Date(now - (i * 11 + 3) * 1000))));
   const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
   if (reduced) return;
+  setInterval(tick, 1000);
 
   // ---- helpers
   const text = (key: string, value: string) => {
@@ -216,6 +220,7 @@ export function start() {
     }],
     [2300, () => {
       text('lumen', 'flow publish B-7');
+      $('[data-bled]').classList.add('busy');
       const m = $('[data-bmeter]');
       m.style.transition = 'none';
       m.style.width = '0%';
@@ -224,6 +229,7 @@ export function start() {
       m.style.width = '100%';
       log('api', 'lumen', 'lumen', 'flow publish B-7 “Drag photos onto an album”, 1 to try');
       setTimeout(() => {
+        $('[data-bled]').classList.remove('busy');
         text('bnum', 'B-7');
         $('[data-t="bname"]').textContent = '2026-11-24-1402-main-8b04d7e';
         $('[data-t="bcmd"]').innerHTML = '<span class="p">$ </span>flow run lumen 7';
