@@ -146,8 +146,6 @@
     </section>
     {% endif %}
 
-    {#- History without a box (D-268): the newest change, "Show all" at the bottom. -#}
-    {% if history.count > 0 %}{% call ui::history(history, short, true) %}{% endcall %}{% endif %}
   </div>
 
   <aside class="split-side stack-lg">
@@ -175,17 +173,6 @@
     </details>
     {% endif %}
     {% endif %}
-    <section class="card" aria-labelledby="links-h">
-      <div class="card-head"><h2 id="links-h">Linked records</h2></div>
-      <div class="card-body stack">
-      {% if links.is_empty() %}<p class="sub">Nothing linked yet.</p>{% endif %}
-      {% for g in links %}
-      <div class="stack-sm"><span class="sub">{{ g.label }}</span>
-        <ul class="rows">{% for (r, other) in g.items %}<li class="item-row"><span class="mono sub id-col">{% if *other %}{{ r.id }}{% else %}{{ r.short }}{% endif %}</span><div class="ttl"><a href="{{ r.url }}">{{ r.title }}</a></div><span class="chip">{{ r.state }}</span></li>{% endfor %}</ul>
-      </div>
-      {% endfor %}
-      </div>
-    </section>
     {% if !stale.is_empty() %}
     <section class="card warn-card" aria-labelledby="stale-h">
       <div class="card-head"><h2 id="stale-h">May be stale</h2></div>
@@ -195,5 +182,20 @@
     </section>
     {% endif %}
   </aside>
+  <div class="split-main stack-lg rec-end">
+    {#- Linked records and History close the page, History last, as sections without a box (the
+        owner, 2026-12-07: "i dont like this card-inside-a-card"). -#}
+    <section class="stack-sm" aria-labelledby="links-h">
+      <h2 class="label" id="links-h">Linked records</h2>
+      {% if links.is_empty() %}<p class="sub">Nothing linked yet.</p>{% endif %}
+      {% for g in links %}
+      <div class="stack-sm"><span class="sub">{{ g.label }}</span>
+        <ul class="rows">{% for (r, other) in g.items %}<li class="item-row"><span class="mono sub id-col">{% if *other %}{{ r.id }}{% else %}{{ r.short }}{% endif %}</span><div class="ttl"><a href="{{ r.url }}">{{ r.title }}</a></div><span class="chip">{{ r.state }}</span></li>{% endfor %}</ul>
+      </div>
+      {% endfor %}
+    </section>
+    {#- History without a box (D-268): the newest change, "Show all" at the bottom. -#}
+    {% if history.count > 0 %}{% call ui::history(history, short, true) %}{% endcall %}{% endif %}
+  </div>
 </div>
 {% endblock %}

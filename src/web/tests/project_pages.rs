@@ -710,6 +710,11 @@ async fn record_ids_in_texts_link_to_their_records_and_show_as_mentioned() {
     // Nothing mentioned, no group; T-9 doesn't exist, so it's nowhere.
     let page = owner_page(&s, &cookie, "/p/im/T-1").await;
     assert!(group(&page, "Mentioned").is_empty() && page.contains("Nothing linked yet."), "{page}");
+    // Linked records is a section like History, not a card, and History comes last, after the side
+    // column (the owner, 2026-12-07: "history should always be last").
+    let links = page.find(r#"<h2 class="label" id="links-h">Linked records</h2>"#).expect("{page}");
+    let (aside, history) = (page.find("</aside>").unwrap(), page.find(r#"<section class="changes"#).unwrap());
+    assert!(aside < links && links < history, "{page}");
 
     // The project document, and the question on the Dashboard.
     let page = owner_page(&s, &cookie, "/p/im/doc").await;
