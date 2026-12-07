@@ -330,7 +330,7 @@ fn fold(rows: Vec<(LogRow, bool)>, range: &str, tz: &Tz) -> Vec<Row> {
 /// merged by seq, each asked for a page older than the same `before`.
 async fn load(state: &AppState, filter: &Filter, before: Option<i64>) -> anyhow::Result<Vec<(LogRow, bool)>> {
     let f = filter.clone();
-    let rows = state.db.call(move |c| logview::page(c, &f, before, PAGE)).await?;
+    let rows = state.db.call(move |c| logview::sync::page(c, &f, before, PAGE)).await?;
     let cutoff = now_ms() - logview::READS_KEPT_DAYS * 86_400_000;
     // Only reads older than the cutoff are archived, so a full page of newer rows has none
     // between them (a day's margin for entries written out of order).
@@ -402,19 +402,19 @@ async fn page(
     let (cats, drops_raw, bars_raw, latest) = state
         .db
         .call(move |c| {
-            let cats = logview::category_counts(c, &f)?;
+            let cats = logview::sync::category_counts(c, &f)?;
             let mut drops = Vec::new();
             for col in ["project", "actor", "severity"] {
                 // Each dropdown counts without its own field, so its other values stay in reach.
                 let mut g = f.clone();
                 g.fields.retain(|(x, _, _)| x != col);
-                drops.push((col, logview::facet(c, &g, col)?));
+                drops.push((col, logview::sync::facet(c, &g, col)?));
             }
             let first: i64 = c.query_row("SELECT coalesce(min(at), ?1) FROM log", [now], |r| r.get(0))?;
             let from = f.from.unwrap_or(first);
             let to = f.to.unwrap_or(now + 1);
-            let bars = (from, to, logview::histogram(c, &f, from, to, BUCKETS)?);
-            Ok((cats, drops, bars, logview::latest_seq(c)?))
+            let bars = (from, to, logview::sync::histogram(c, &f, from, to, BUCKETS)?);
+            Ok((cats, drops, bars, logview::sync::latest_seq(c)?))
         })
         .await?;
     let loaded = load(&state, &filter, lq.before).await?;
@@ -573,7 +573,7 @@ async fn stream(
                     if !crate::auth::sync::session_alive(c, session_id, &limits)? {
                         return Ok(None);
                     }
-                    Ok(Some(logview::newer(c, &f, after)?))
+                    Ok(Some(logview::sync::newer(c, &f, after)?))
                 })
                 .await;
             let rows = match round {

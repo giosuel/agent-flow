@@ -50,10 +50,14 @@ async fn timing(
         .db
         .call(move |c| {
             let project = crate::mcp::target_project(c, &a, None, true)?;
-            let on =
-                crate::times::resolve_on(c, project.id, &project.slug, Some(b.on.as_str()).filter(|o| !o.is_empty()))?;
+            let on = crate::times::sync::resolve_on(
+                c,
+                project.id,
+                &project.slug,
+                Some(b.on.as_str()).filter(|o| !o.is_empty()),
+            )?;
             let place = if b.place.trim().is_empty() { "here" } else { b.place.as_str() };
-            crate::times::add(
+            crate::times::sync::add(
                 c,
                 project.id,
                 &on,

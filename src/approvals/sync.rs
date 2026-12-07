@@ -5,7 +5,7 @@
 use crate::auth::{self, Actor, TokenKind};
 use crate::util::{hash_secret, new_secret, now_ms};
 use anyhow::{Context, bail};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -144,4 +144,167 @@ pub fn poll(c: &Connection, secret: &str) -> anyhow::Result<Option<Value>> {
         ("done", _) if fetched.is_some() => Ok(Some(json!({"state": "done"}))),
         (state, _) => Ok(Some(json!({"state": state, "error": error}))),
     }
+}
+
+/// Checks a request's arguments before anyone is asked, so the owner only sees things that can
+/// be done.
+pub fn check_args(c: &Connection, action: &str, args: &Value) -> anyhow::Result<()> {
+    // Only what the action reads: the page shows the arguments, so an extra one ("note": "your
+    // laptop's own token") would be the requester's words next to the server's.
+    let known: &[&str] = match action {
+        "token_create" => &["kind", "project", "name"],
+        "token_revoke" | "token_rotate" => &["id"],
+        "project_add" => &["slug", "name"],
+        "project_create" => &["name", "slug", "folder", "description", "repo"],
+        "builder_create" => &["name", "threads", "memory_gb", "user"],
+        "builder_remove" => &["name"],
+        "import_prs" => &["project", "from", "to"],
+        _ => &[],
+    };
+    let Some(given) = args.as_object() else { bail!("the arguments must be an object") };
+    if let Some(k) = given.keys().find(|k| !known.contains(&k.as_str())) {
+        bail!("{action} takes no argument {k:?}");
+    }
+    if args.to_string().len() > MAX_ARGS_BYTES {
+        bail!("the arguments are too long");
+    }
+    let s = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("").trim().to_owned();
+    let n = |k: &str| args.get(k).and_then(Value::as_i64);
+    match action {
+        "connect" => Ok(()),
+        "token_create" => {
+            let kind: TokenKind = s("kind").parse()?;
+            match kind {
+                TokenKind::Project => {
+                    crate::projects::sync::require(c, &s("project"))?;
+                }
+                TokenKind::Admin => {}
+                TokenKind::Device => bail!("a machine's token comes from flow connect"),
+                TokenKind::Builder => bail!("a builder's token comes from flow builder add"),
+            }
+            if s("name").is_empty() && kind != TokenKind::Project {
+                bail!("give the token a name");
+            }
+            // An admin token writes under its name: not a person's (the second review).
+            if kind == TokenKind::Admin && crate::people::sync::name_owner(c, &s("name"))?.is_some() {
+                bail!("{:?} is a person's name here; give the token another name", s("name"));
+            }
+            Ok(())
+        }
+        "token_revoke" | "token_rotate" => {
+            let id = n("id").context("which token (its id, from flow token list)")?;
+            let active: bool = c
+                .query_row("SELECT revoked_at IS NULL FROM tokens WHERE id = ?1", [id], |r| r.get(0))
+                .optional()?
+                .unwrap_or(false);
+            if !active {
+                bail!("no active token {id}");
+            }
+            Ok(())
+        }
+        "project_add" | "project_create" => {
+            crate::projects::check_slug(&s("slug"))?;
+            if s("name").is_empty() || s("name").chars().count() > 60 {
+                bail!("give the project a name (up to 60 characters)");
+            }
+            if crate::projects::sync::get(c, &s("slug"))?.is_some() {
+                bail!("project {} exists already", s("slug"));
+            }
+            if action == "project_create" {
+                let f = s("folder");
+                if !f.starts_with('/') || f.len() > 500 || f.chars().any(char::is_control) {
+                    bail!("the project's folder must be an absolute path");
+                }
+                let repo = s("repo");
+                if !repo.is_empty() && !crate::projects::looks_like_repo(&repo) {
+                    bail!("repo {repo:?} isn't owner/name");
+                }
+                // Said when asked, not after the owner approved it.
+                if let Some(slug) = crate::projects::sync::repo_taken(c, &repo, 0)? {
+                    bail!("{repo} is the repository of the project {slug} already");
+                }
+            }
+            Ok(())
+        }
+        "builder_create" => {
+            let name = s("name");
+            let b = crate::config::BuildServer { name: name.clone(), ..Default::default() };
+            crate::remote::check_server(&b)?;
+            // One waiting for its machine (a former SSH builder) is taken over, whatever the case
+            // of its name ("HEADQUARTERS" takes over "headquarters").
+            let name = crate::remote::sync::same_name(c, &name)?.unwrap_or(name);
+            if crate::remote::sync::has_token(c, &name)? {
+                bail!("a builder called {name} exists already");
+            }
+            Ok(())
+        }
+        "builder_remove" => {
+            let name = s("name");
+            let known: bool =
+                c.query_row("SELECT EXISTS (SELECT 1 FROM build_servers WHERE name = ?1)", [&name], |r| r.get(0))?;
+            if !known {
+                bail!("no builder called {name}");
+            }
+            Ok(())
+        }
+        "import_prs" => {
+            let p = crate::projects::sync::require(c, &s("project"))?;
+            if p.repo.trim().is_empty() {
+                bail!("{} has no repository set", p.slug);
+            }
+            let (from, to) = (n("from").unwrap_or(0), n("to").unwrap_or(0));
+            if from < 1 || to < from || to - from > 2000 {
+                bail!("give a range of PR numbers, e.g. 300-374");
+            }
+            Ok(())
+        }
+        other => bail!("unknown request {other:?}"),
+    }
+}
+
+/// Records a request. Returns `(code, poll secret)`.
+pub fn create(
+    c: &Connection,
+    action: &str,
+    args: &Value,
+    machine: &str,
+    requested_by: &str,
+    ip: Option<&str>,
+) -> anyhow::Result<(String, String)> {
+    sync::expire(c)?;
+    // Anyone may ask to connect: those requests have their own limits, overall and per address,
+    // so they can't crowd out the owner's own requests (from connected machines, per machine).
+    let count = |sql: &str, p: &dyn rusqlite::ToSql| -> rusqlite::Result<i64> { c.query_row(sql, [p], |r| r.get(0)) };
+    let full = if requested_by.is_empty() {
+        count("SELECT count(*) FROM approvals WHERE state = 'pending' AND requested_by = ?1", &"")? >= MAX_PENDING
+            || count("SELECT count(*) FROM approvals WHERE state = 'pending' AND requested_by = '' AND ip IS ?1", &ip)?
+                >= MAX_PENDING_PER_IP
+    } else {
+        count("SELECT count(*) FROM approvals WHERE state = 'pending' AND requested_by = ?1", &requested_by)?
+            >= MAX_PENDING_PER_IP
+    };
+    if full {
+        bail!("too many requests are waiting for approval; try again in a few minutes");
+    }
+    check_args(c, action, args)?;
+    let machine = check_machine(machine)?;
+    // A connected machine's token is named after it, and writes under that name.
+    if action == "connect" && crate::people::sync::name_owner(c, &machine)?.is_some() {
+        bail!("{machine:?} is a person's name here; name the machine like viber@mothman");
+    }
+    let poll = new_secret("af_apv_");
+    let now = now_ms();
+    // A clash of six characters is unlikely but possible: try a few.
+    for _ in 0..5 {
+        let code = new_code();
+        let done = c.execute(
+            "INSERT OR IGNORE INTO approvals (code, poll_hash, action, args, machine, requested_by, ip, created_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![code, hash_secret(&poll), action, args.to_string(), machine, requested_by, ip, now, now + MINUTES * 60_000],
+        )?;
+        if done == 1 {
+            return Ok((code, poll));
+        }
+    }
+    bail!("couldn't make a code; try again")
 }

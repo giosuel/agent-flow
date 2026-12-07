@@ -294,7 +294,14 @@ async fn a_subagents_model_note_and_links_show() {
                 }],
                 ..Default::default()
             };
-            crate::sessionlog::store(c, &found, "a1b2c3", "-home-viber-vinculum", "/home/viber/vinculum", Some(pid))?;
+            crate::sessionlog::sync::store(
+                c,
+                &found,
+                "a1b2c3",
+                "-home-viber-vinculum",
+                "/home/viber/vinculum",
+                Some(pid),
+            )?;
             Ok(())
         })
         .await

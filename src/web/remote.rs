@@ -164,7 +164,7 @@ async fn start(State(state): State<AppState>, Extension(actor): Extension<Actor>
         .call(move |c| {
             let mut new = new;
             if let Some(on) = on {
-                match crate::times::resolve_on(c, new.project_id, &on_slug, Some(on.trim()))? {
+                match crate::times::sync::resolve_on(c, new.project_id, &on_slug, Some(on.trim()))? {
                     crate::times::On::Record(r) => new.on_record = Some(r.id),
                     crate::times::On::Step(m) => new.on_milestone = Some(m.id),
                 }

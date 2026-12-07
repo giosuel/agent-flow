@@ -6,9 +6,11 @@ use super::*;
 async fn the_bell_keeps_notifications_and_opening_it_reads_them() {
     let s = TestServer::start().await;
     let cookie = s.owner_cookie().await;
-    s.db.call(|c| crate::notifications::store(c, "question", "Vinculum asks: one icon?", "", "/p/vinculum/Q-1", None))
-        .await
-        .unwrap();
+    s.db.call(|c| {
+        crate::notifications::sync::store(c, "question", "Vinculum asks: one icon?", "", "/p/vinculum/Q-1", None)
+    })
+    .await
+    .unwrap();
     let get = |path: &'static str| {
         let (s, cookie) = (&s, cookie.clone());
         async move { s.http.get(s.url(path)).header(COOKIE, &cookie).send().await.unwrap().text().await.unwrap() }
@@ -26,7 +28,7 @@ async fn the_bell_keeps_notifications_and_opening_it_reads_them() {
     let panel = get("/notifications/panel").await;
     let upto = panel.split(r#"data-upto=""#).nth(1).and_then(|r| r.split('"').next()).unwrap().to_owned();
     s.db.call(move |c| {
-        crate::notifications::store(c, "build", "Lituus 0.4 is ready", "", "/p/lituus", None)?;
+        crate::notifications::sync::store(c, "build", "Lituus 0.4 is ready", "", "/p/lituus", None)?;
         c.execute("UPDATE notifications SET at = at + 1000 WHERE title = 'Lituus 0.4 is ready'", [])?;
         Ok(())
     })
@@ -358,7 +360,7 @@ async fn the_dashboard_has_an_overview_of_the_plan_today_the_machine_and_builds(
             five_hour: Some(crate::plan::Window { used_percentage: 42.0, resets_at: now / 1000 + 3_600 }),
             seven_day: Some(crate::plan::Window { used_percentage: 71.0, resets_at: now / 1000 + 2 * 86_400 }),
         };
-        crate::plan::store(c, &l, now, None, "m")?;
+        crate::plan::sync::store(c, &l, now, None, "m")?;
         Ok(())
     })
     .await
@@ -383,7 +385,7 @@ async fn the_plan_tile_says_resets_only_with_a_time() {
             five_hour: Some(crate::plan::Window { used_percentage: 42.0, resets_at: now / 1000 - 3_600 }),
             seven_day: Some(crate::plan::Window { used_percentage: 71.0, resets_at: now / 1000 + 2 * 86_400 }),
         };
-        crate::plan::store(c, &l, now - 2 * 3_600_000, None, "m")?;
+        crate::plan::sync::store(c, &l, now - 2 * 3_600_000, None, "m")?;
         Ok(())
     })
     .await

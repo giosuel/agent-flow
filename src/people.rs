@@ -467,10 +467,11 @@ mod tests {
             let cut: Vec<String> = tokens_to_cut(c, a)?.iter().map(|t| t.whose()).collect();
             assert_eq!(cut, vec!["the machine viber@mothman", "the project lituus"]);
             // A request waiting from the machine they connected is void too.
-            let (_, poll) = crate::approvals::create(c, "connect", &serde_json::json!({}), "m", "viber@mothman", None)?;
+            let (_, poll) =
+                crate::approvals::sync::create(c, "connect", &serde_json::json!({}), "m", "viber@mothman", None)?;
             // Results the terminal hasn't fetched yet: a token goes, a project added stays done.
             let unfetched = |c: &Connection, action: &str, args: serde_json::Value| -> anyhow::Result<String> {
-                let (code, poll) = crate::approvals::create(c, action, &args, "m", "viber@old", None)?;
+                let (code, poll) = crate::approvals::sync::create(c, action, &args, "m", "viber@old", None)?;
                 let ap = crate::approvals::sync::decide(c, &code, true, Some(a))?;
                 crate::approvals::sync::finish(c, ap.id, &Ok(serde_json::json!({"made": "x"})))?;
                 Ok(poll)

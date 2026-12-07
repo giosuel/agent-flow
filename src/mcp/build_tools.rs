@@ -57,7 +57,8 @@ impl FlowMcp {
                     crate::auth::Actor::Project { project_id, .. } if !p.all => Some(*project_id),
                     _ => None,
                 };
-                let v = crate::usage_report::report(c, project, crate::util::now_ms(), &crate::tz::Tz::default())?;
+                let v =
+                    crate::usage_report::sync::report(c, project, crate::util::now_ms(), &crate::tz::Tz::default())?;
                 Ok(Outcome::new(v).summary("usage"))
             })
             .await;

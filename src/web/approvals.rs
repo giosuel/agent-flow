@@ -89,7 +89,7 @@ async fn request(
     let created = state
         .db
         .call(move |c| {
-            let made = approvals::create(c, &action, &args, &machine, &by, Some(&ip2))?;
+            let made = approvals::sync::create(c, &action, &args, &machine, &by, Some(&ip2))?;
             let a = approvals::sync::by_code(c, &made.0)?;
             Ok((made, a))
         })

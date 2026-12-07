@@ -2019,11 +2019,11 @@ async fn finish(state: &crate::web::AppState, job: &Job, st: &str, reason: &str,
                 let on = match (on_record, on_milestone) {
                     (Some(r), _) => crate::records::sync::get(c, r).map(crate::times::On::Record),
                     (None, Some(m)) => crate::projects::sync::get_milestone(c, m).map(crate::times::On::Step),
-                    (None, None) => crate::times::resolve_on(c, project_id, &p.slug, None),
+                    (None, None) => crate::times::sync::resolve_on(c, project_id, &p.slug, None),
                 };
                 if let Ok(on) = on {
                     let what: String = what.chars().take(200).collect();
-                    crate::times::add(
+                    crate::times::sync::add(
                         c,
                         project_id,
                         &on,

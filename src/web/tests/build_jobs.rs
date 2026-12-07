@@ -603,7 +603,7 @@ async fn job_output_is_one_file_kept_a_month() {
                     crate::activity::Action::Output,
                     format!("a line at {at}"),
                 );
-                let seq = crate::activity::write_conn(c, &e)?;
+                let seq = crate::activity::sync::write_conn(c, &e)?;
                 c.execute("UPDATE log SET at = ?1 WHERE seq = ?2", [at, seq])?;
             }
             Ok(ids)

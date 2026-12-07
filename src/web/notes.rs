@@ -202,7 +202,7 @@ async fn upload(
                 records::sync::link(c, &r, target, "relates", &a.name())?;
             }
             // A subagent's upload: its `flow note` call may have come in already (D-229).
-            if let Err(e) = crate::sessionlog::tag_subagent_notes(c) {
+            if let Err(e) = crate::sessionlog::sync::tag_subagent_notes(c) {
                 tracing::warn!("tagging subagents' notes: {e:#}");
             }
             Ok(r)

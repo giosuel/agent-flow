@@ -322,13 +322,13 @@ pub async fn serve(state: AppState) -> anyhow::Result<()> {
         Err(e) => tracing::warn!("handbook: {e:#}"),
     }
     // Subagent runs from before their model was read get it from the usage records (D-228).
-    match state.db.call(|c| crate::sessionlog::backfill_models(c)).await {
+    match state.db.call(|c| crate::sessionlog::sync::backfill_models(c)).await {
         Ok(0) => {}
         Ok(n) => tracing::info!("session log: the model of {n} earlier subagent run(s) filled in"),
         Err(e) => tracing::warn!("session log: filling in models failed: {e:#}"),
     }
     // Sessions a stray title had named "\\" get their name back (see crate::sessionlog::is_name).
-    match state.db.call(|c| crate::sessionlog::repair_names(c)).await {
+    match state.db.call(|c| crate::sessionlog::sync::repair_names(c)).await {
         Ok(0) => {}
         Ok(n) => tracing::info!("session log: {n} session name(s) repaired"),
         Err(e) => tracing::warn!("session log: repairing names failed: {e:#}"),
@@ -451,7 +451,7 @@ async fn usage_round(state: &AppState) -> anyhow::Result<crate::usage::Stats> {
     let mut stats = crate::usage::Stats::default();
     for path in files {
         let p = path.clone();
-        let (offset, first_at) = state.db.call(move |c| crate::usage::file_state(c, &p)).await?;
+        let (offset, first_at) = state.db.call(move |c| crate::usage::sync::file_state(c, &p)).await?;
         let shown = path.display().to_string();
         let job = Job::ReadTranscript { root: root.clone(), path, offset, first_at };
         let read: Option<crate::usage::Read> = match run_async(job).await {
@@ -468,14 +468,14 @@ async fn usage_round(state: &AppState) -> anyhow::Result<crate::usage::Stats> {
             }
         };
         if let Some(read) = read {
-            let n = state.db.call(move |c| crate::usage::store(c, &read)).await?;
+            let n = state.db.call(move |c| crate::usage::sync::store(c, &read)).await?;
             if n > 0 {
                 stats.files += 1;
                 stats.calls += n;
             }
         }
     }
-    state.db.call(|c| crate::usage::assign_projects(c)).await?;
+    state.db.call(|c| crate::usage::sync::assign_projects(c)).await?;
     Ok(stats)
 }
 
@@ -489,8 +489,8 @@ fn spawn_archiver(state: AppState) {
             tick.tick().await;
             let data = state.config.data_dir();
             let now = crate::util::now_ms();
-            let _ = state.db.call(|c| crate::notifications::purge(c)).await;
-            match state.db.call(move |c| crate::logview::archive_old_reads(c, &data, now)).await {
+            let _ = state.db.call(|c| crate::notifications::sync::purge(c)).await;
+            match state.db.call(move |c| crate::logview::sync::archive_old_reads(c, &data, now)).await {
                 Ok(0) => {}
                 Ok(n) => tracing::info!("archived {n} reads older than 90 days"),
                 Err(e) => tracing::warn!("archiving old reads: {e:#}"),

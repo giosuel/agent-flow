@@ -453,12 +453,12 @@ async fn page(
         .db
         .call(move |c| {
             let projects = crate::projects::sync::list(c)?;
-            let buckets = usage::buckets(c, &bounds_q)?;
-            let per_project = usage::per_project(c, bounds_q[0], bounds_q[bounds_q.len() - 1])?;
-            let today_total = usage::per_project(c, today, end)?;
-            let fortnight = usage::per_project(c, fortnight_from, end)?;
+            let buckets = usage::sync::buckets(c, &bounds_q)?;
+            let per_project = usage::sync::per_project(c, bounds_q[0], bounds_q[bounds_q.len() - 1])?;
+            let today_total = usage::sync::per_project(c, today, end)?;
+            let fortnight = usage::sync::per_project(c, fortnight_from, end)?;
             let newest: Option<i64> = c.query_row("SELECT max(at) FROM usage", [], |r| r.get(0))?;
-            let week = usage::per_project(c, fortnight_days[7], end)?;
+            let week = usage::sync::per_project(c, fortnight_days[7], end)?;
             let plan = plan_data(c, now, bounds_q[0], bounds_q[bounds_q.len() - 1])?;
             Ok((projects, buckets, per_project, today_total, fortnight, newest, week, plan))
         })
@@ -663,7 +663,7 @@ async fn task_rows(state: &AppState, tz: &Tz, now: i64, days: i64) -> AppResult<
         .db
         .call(move |c| {
             let projects = crate::projects::sync::list(c)?;
-            let tasks = usage::per_task(c, from, to)?;
+            let tasks = usage::sync::per_task(c, from, to)?;
             let mut records = Vec::new();
             for t in &tasks {
                 records.push(match t.task_id {
@@ -781,12 +781,12 @@ struct PlanData {
 fn plan_data(c: &rusqlite::Connection, now: i64, from: i64, to: i64) -> anyhow::Result<PlanData> {
     use crate::plan::{FIVE_HOURS, WEEK};
     let total = |a: i64, b: i64| -> anyhow::Result<Tokens> {
-        Ok(usage::per_project(c, a, b)?.iter().fold(Tokens::default(), |mut acc, (_, _, t)| {
+        Ok(usage::sync::per_project(c, a, b)?.iter().fold(Tokens::default(), |mut acc, (_, _, t)| {
             acc.add(t);
             acc
         }))
     };
-    let latest = crate::plan::latest(c)?;
+    let latest = crate::plan::sync::latest(c)?;
     let since = |reset: Option<i64>, len: i64| -> anyhow::Result<Tokens> {
         match reset.filter(|r| *r > now) {
             Some(r) => total(r - len, now),
@@ -799,8 +799,8 @@ fn plan_data(c: &rusqlite::Connection, now: i64, from: i64, to: i64) -> anyhow::
         latest,
         five_now,
         week_now,
-        samples: crate::plan::between(c, from, to)?,
-        pace: crate::plan::week_pace(c, now)?,
+        samples: crate::plan::sync::between(c, from, to)?,
+        pace: crate::plan::sync::week_pace(c, now)?,
     })
 }
 

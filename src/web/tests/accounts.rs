@@ -313,7 +313,7 @@ async fn the_review_of_people_holds() {
     let again = secret(&ask(json!({"request": "setup", "confirm": "giosuel"})).await);
     assert_eq!(post(format!("/setup/{again}"), "").await.status(), StatusCode::SEE_OTHER);
     assert_eq!(post(format!("/device/{mine}"), "").await.status(), StatusCode::GONE, "the admin's device link went");
-    let devices = s.db.call(move |c| crate::push::devices(c, admin)).await.unwrap();
+    let devices = s.db.call(move |c| crate::push::sync::devices(c, admin)).await.unwrap();
     assert!(devices.is_empty(), "and their devices' notifications");
 
     // Another site can't post a link for a browser (login CSRF); ours can.
@@ -500,8 +500,9 @@ async fn signed_in(s: &TestServer, person: i64) -> Actor {
 /// what it found, so a token or setup code made after it would stay for good.
 #[tokio::test]
 async fn a_request_that_straddles_the_removal_makes_nothing() {
+    use crate::approvals::execute;
+    use crate::approvals::sync::create;
     use crate::approvals::sync::decide;
-    use crate::approvals::{create, execute};
     let s = TestServer::start().await;
     let (admin, mira) = two_people(&s).await;
     let agent_secret = s.token(TokenKind::Project, Some("vinculum")).await;
@@ -725,7 +726,7 @@ async fn a_token_cant_take_a_persons_name() {
     let s = TestServer::start().await;
     let admin = s.admin().await;
     s.db.call(move |c| {
-        use crate::approvals::create;
+        use crate::approvals::sync::create;
         let asked = create(c, "token_create", &json!({"kind": "admin", "name": "Giosuel"}), "viber@pc", "pc", None);
         assert!(asked.is_err(), "an admin token named like the admin was accepted for approval");
         assert!(create(c, "connect", &json!({}), "giosuel", "", None).is_err(), "a machine named like them");

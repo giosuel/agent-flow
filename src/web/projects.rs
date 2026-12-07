@@ -525,7 +525,7 @@ async fn list(
                     .first()
                     .map(|e| format!("{} · {}", e.summary, crate::util::ago(e.at, now)))
                     .unwrap_or_default();
-                let week = crate::usage::project_days(c, p.id, &week_days)?;
+                let week = crate::usage::sync::project_days(c, p.id, &week_days)?;
                 let max = week.iter().copied().max().unwrap_or(0).max(1);
                 let tokens = week
                     .iter()
@@ -1233,7 +1233,7 @@ fn build_project_page(
     tz: &Tz,
 ) -> anyhow::Result<ProjectPage> {
     let week_days = tz.days(now, 7);
-    let week = crate::usage::project_days(c, p.id, &week_days)?;
+    let week = crate::usage::sync::project_days(c, p.id, &week_days)?;
     let online = p.agent.online(now);
     let headline = {
         let mut parts = Vec::new();
@@ -1395,7 +1395,7 @@ fn build_project_page(
             if est > 0 {
                 sub.push(format!("estimated {}", crate::times::fmt_min(est)));
             }
-            let spent = crate::times::times_of(c, &p.slug, &counted, now)?.total_ms;
+            let spent = crate::times::sync::times_of(c, &p.slug, &counted, now)?.total_ms;
             if spent > 0 {
                 sub.push(format!("{} of agent time", crate::times::fmt_ms(spent)));
             }
@@ -1467,7 +1467,7 @@ fn build_project_page(
         if est > 0 {
             parts.push(format!("estimated {}", crate::times::fmt_min(est)));
         }
-        let spent = crate::times::times_of(c, &p.slug, &counted, now)?.total_ms;
+        let spent = crate::times::sync::times_of(c, &p.slug, &counted, now)?.total_ms;
         if spent > 0 {
             parts.push(format!("{} of agent time", crate::times::fmt_ms(spent)));
         }
@@ -1725,7 +1725,7 @@ fn build_project_page(
         bview: None,
         external,
         external_done,
-        session_url: crate::usage::session_link(c, p.id)?.map(|(u, _)| u),
+        session_url: crate::usage::sync::session_link(c, p.id)?.map(|(u, _)| u),
         nav: Nav::new(""),
         connect: None,
         slug: p.slug.clone(),
@@ -2124,11 +2124,11 @@ async fn load_record_page(
                     None => vec![r.clone()],
                 };
                 let counted: Vec<&Record> = siblings.iter().filter(|t| t.state != "skipped").collect();
-                let times = crate::times::times_of(c, &project.slug, &counted, now)?;
+                let times = crate::times::sync::times_of(c, &project.slug, &counted, now)?;
                 let share = times.share_ms.get(&r.id).copied().unwrap_or(0);
                 let raw = times.raw_ms.get(&r.id).copied().unwrap_or(0);
                 let est = crate::times::estimate_min(&r);
-                let spans = crate::times::doing_spans(c, &r, now)?;
+                let spans = crate::times::sync::doing_spans(c, &r, now)?;
                 Some(TimeView {
                     spent: crate::times::fmt_ms(share),
                     est: if est > 0 { crate::times::fmt_min(est) } else { String::new() },
@@ -2156,11 +2156,11 @@ async fn load_record_page(
                 None
             };
             let timings = if matches!(r.kind, Kind::Task | Kind::Pr) {
-                crate::times::rows(&crate::times::of_record(c, r.id)?, tz)
+                crate::times::rows(&crate::times::sync::of_record(c, r.id)?, tz)
             } else {
                 Vec::new()
             };
-            let session_url = crate::usage::session_link(c, project.id)?.map(|(u, _)| u);
+            let session_url = crate::usage::sync::session_link(c, project.id)?.map(|(u, _)| u);
             let draft = super::outgoing::draft_view(c, &r, now)?;
             // Everything still to test, on a release that isn't tagged yet and on every build.
             let to_test = match (r.kind, r.state.as_str()) {

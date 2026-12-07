@@ -15,10 +15,14 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read as _, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
+use crate::q;
+use crate::sql::{Conn, Row};
 use crate::util::expand_home;
+
+pub mod sync;
 
 #[derive(Deserialize)]
 struct Line {
@@ -120,12 +124,13 @@ pub fn folder_for(dir: &str) -> String {
 }
 
 /// The projects' checkouts (expanded) and their transcript folders.
-struct Checkouts(Vec<(PathBuf, String, i64)>);
+pub(crate) struct Checkouts(Vec<(PathBuf, String, i64)>);
 
 /// The projects' checkouts, for [`Checkouts::project`].
-fn checkouts(conn: &Connection) -> anyhow::Result<Checkouts> {
+async fn checkouts(conn: &mut Conn) -> anyhow::Result<Checkouts> {
     Ok(Checkouts(
-        crate::projects::sync::list(conn)?
+        crate::projects::list(conn)
+            .await?
             .into_iter()
             .filter(|p| !p.checkout.trim().is_empty())
             .map(|p| (expand_home(p.checkout.trim()), folder_for(&p.checkout), p.id))
@@ -149,15 +154,23 @@ impl Checkouts {
 }
 
 /// When the project's agent touched (created, changed, noted) which task, oldest first.
-fn task_touches(conn: &Connection, project_id: i64) -> anyhow::Result<Vec<(i64, i64)>> {
-    let mut stmt = conn.prepare(
+async fn task_touches(conn: &mut Conn, project_id: i64) -> anyhow::Result<Vec<(i64, i64)>> {
+    let rows = q!(
         "SELECT e.at, e.record_id FROM events e JOIN records r ON r.id = e.record_id
          JOIN projects p ON p.id = e.project_id
          WHERE e.project_id = ?1 AND r.kind = 'task' AND e.actor = p.slug
          ORDER BY e.at, e.seq",
-    )?;
-    let rows = stmt.query_map([project_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
-    Ok(rows.collect::<Result<_, _>>()?)
+        project_id
+    )
+    .rows(conn)
+    .await
+    .map(|v| {
+        v.into_iter().map(|r| -> anyhow::Result<_> {
+            let r = &r;
+            Ok((r.get(0)?, r.get(1)?))
+        })
+    })?;
+    rows.collect::<Result<_, _>>()
 }
 
 /// The task last touched at or before `at`.
@@ -242,7 +255,7 @@ impl Read {
     /// project), only Claude Code's own links are kept, and nothing is dated in the future.
     pub fn confine(&mut self, conn: &Connection, project_id: i64) -> anyhow::Result<()> {
         let now = crate::util::now_ms();
-        let own = checkouts(conn)?.0.into_iter().find(|(_, _, id)| *id == project_id);
+        let own = sync::checkouts(conn)?.0.into_iter().find(|(_, _, id)| *id == project_id);
         match own {
             Some((dir, folder, _)) => {
                 self.folder = folder;
@@ -263,12 +276,17 @@ impl Read {
 }
 
 /// Where the last round stopped in this file, and (for a subagent) the time of its first own call.
-pub fn file_state(conn: &Connection, path: &Path) -> anyhow::Result<(u64, Option<i64>)> {
-    Ok(conn
-        .query_row("SELECT offset, first_at FROM usage_files WHERE path = ?1", [path.to_string_lossy()], |r| {
-            Ok((r.get::<_, i64>(0)? as u64, r.get(1)?))
-        })
-        .optional()?
+pub async fn file_state(conn: &mut Conn, path: &Path) -> anyhow::Result<(u64, Option<i64>)> {
+    Ok(q!("SELECT offset, first_at FROM usage_files WHERE path = ?1", path.to_string_lossy())
+        .opt(conn)
+        .await
+        .and_then(|o| {
+            o.map(|r| -> anyhow::Result<_> {
+                let r = &r;
+                Ok((r.get::<i64>(0)? as u64, r.get(1)?))
+            })
+            .transpose()
+        })?
         .unwrap_or((0, None)))
 }
 
@@ -416,36 +434,41 @@ pub fn splits(path: &Path) -> anyhow::Result<Vec<(String, i64, bool)>> {
 
 /// Fills in what [`splits`] found for calls of `project_id` that don't have it yet; returns how
 /// many it filled.
-pub fn fill_split(conn: &mut Connection, project_id: i64, calls: &[(String, i64, bool)]) -> anyhow::Result<usize> {
-    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+pub async fn fill_split(conn: &mut Conn, project_id: i64, calls: &[(String, i64, bool)]) -> anyhow::Result<usize> {
+    let mut tx = crate::sql::tx(conn).await?;
     let mut n = 0;
     {
-        let mut stmt = tx.prepare(
-            "UPDATE usage SET cache_write_1h = min(max(?2, 0), cache_write), fast = ?3
-             WHERE message_id = ?1 AND project_id = ?4 AND cache_write_1h IS NULL",
-        )?;
         for (id, w1, fast) in calls {
-            n += stmt.execute(params![id, w1, fast, project_id])?;
+            n += q!(
+                "UPDATE usage SET cache_write_1h = min(max(?2, 0), cache_write), fast = ?3
+             WHERE message_id = ?1 AND project_id = ?4 AND cache_write_1h IS NULL",
+                id,
+                w1,
+                fast,
+                project_id
+            )
+            .exec(&mut tx)
+            .await?;
         }
     }
-    tx.commit()?;
-    Ok(n)
+    tx.commit().await?;
+    Ok(n as usize)
 }
 
 /// Stores what was read and moves the file's offset; returns how many calls were new.
-pub fn store(conn: &mut Connection, read: &Read) -> anyhow::Result<usize> {
-    store_as(conn, read, None)
+pub async fn store(conn: &mut Conn, read: &Read) -> anyhow::Result<usize> {
+    store_as(conn, read, None).await
 }
 
 /// Like [`store`]; `project` given, everything read counts for that project (an upload from
 /// `flow sync`, whose folders the server can't see).
-pub fn store_as(conn: &mut Connection, read: &Read, project: Option<i64>) -> anyhow::Result<usize> {
-    let checkouts = checkouts(conn)?;
+pub async fn store_as(conn: &mut Conn, read: &Read, project: Option<i64>) -> anyhow::Result<usize> {
+    let checkouts = checkouts(conn).await?;
     let mut touches: HashMap<i64, Vec<(i64, i64)>> = HashMap::new();
     // The write lock at once: a transaction that starts reading and writes later fails outright
     // ("database is locked", SQLITE_BUSY_SNAPSHOT) when another write lands in between, which
     // busy_timeout can't wait out; flow sync --all next to agents' hooks did (2026-11-17).
-    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let mut tx = crate::sql::tx(conn).await?;
     let mut calls = 0;
     let mut first_at = read.first_at;
     for c in &read.calls {
@@ -455,7 +478,7 @@ pub fn store_as(conn: &mut Connection, read: &Read, project: Option<i64>) -> any
         // carry the parent's older times.
         if read.subagent && first_at.is_none() {
             let repeated: bool =
-                tx.query_row("SELECT EXISTS (SELECT 1 FROM usage WHERE message_id = ?1)", [&c.id], |r| r.get(0))?;
+                q!("SELECT EXISTS (SELECT 1 FROM usage WHERE message_id = ?1)", &c.id).one(&mut tx).await?;
             if !repeated {
                 first_at = Some(c.at);
             }
@@ -464,34 +487,34 @@ pub fn store_as(conn: &mut Connection, read: &Read, project: Option<i64>) -> any
         let task = match project_id {
             Some(p) => {
                 if let std::collections::hash_map::Entry::Vacant(e) = touches.entry(p) {
-                    e.insert(task_touches(&tx, p)?);
+                    e.insert(task_touches(&mut tx, p).await?);
                 }
                 task_at(&touches[&p], when)
             }
             None => None,
         };
-        calls += tx.execute(
+        calls += q!(
             "INSERT OR IGNORE INTO usage (message_id, at, folder, cwd, session, subagent, model, project_id, task_id,
                                           input, output, cache_write, cache_read, cache_write_1h, fast)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
-            params![
-                c.id,
-                c.at,
-                read.folder,
-                c.cwd,
-                c.session,
-                read.subagent,
-                c.model,
-                project_id,
-                task,
-                c.usage.input_tokens,
-                c.usage.output_tokens,
-                c.usage.cache_creation_input_tokens,
-                c.usage.cache_read_input_tokens,
-                c.usage.write_1h(),
-                c.usage.fast()
-            ],
-        )?;
+            c.id,
+            c.at,
+            read.folder,
+            c.cwd,
+            c.session,
+            read.subagent,
+            c.model,
+            project_id,
+            task,
+            c.usage.input_tokens,
+            c.usage.output_tokens,
+            c.usage.cache_creation_input_tokens,
+            c.usage.cache_read_input_tokens,
+            c.usage.write_1h(),
+            c.usage.fast()
+        )
+        .exec(&mut tx)
+        .await?;
     }
     if !read.log.is_empty() {
         let cwd = if read.cwd.is_empty() {
@@ -500,40 +523,57 @@ pub fn store_as(conn: &mut Connection, read: &Read, project: Option<i64>) -> any
             read.cwd.as_str()
         };
         let project_id = project.or_else(|| checkouts.project(cwd, &read.folder));
-        crate::sessionlog::store(&tx, &read.log, &read.session, &read.folder, cwd, project_id)?;
+        crate::sessionlog::store(&mut tx, &read.log, &read.session, &read.folder, cwd, project_id).await?;
     }
     for r in &read.remotes {
-        tx.execute(
+        q!(
             "INSERT INTO remote_sessions (session, url, at, folder, cwd) VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT (session, url) DO UPDATE SET at = max(at, excluded.at)",
-            params![r.session, r.url, r.at, read.folder, r.cwd],
-        )?;
+            r.session,
+            r.url,
+            r.at,
+            read.folder,
+            r.cwd
+        )
+        .exec(&mut tx)
+        .await?;
     }
-    tx.execute(
+    q!(
         "INSERT INTO usage_files (path, offset, first_at) VALUES (?1, ?2, ?3)
          ON CONFLICT (path) DO UPDATE SET offset = excluded.offset, first_at = coalesce(first_at, excluded.first_at)",
-        params![read.path, read.offset as i64, first_at],
-    )?;
-    tx.commit()?;
-    Ok(calls)
+        read.path,
+        read.offset as i64,
+        first_at
+    )
+    .exec(&mut tx)
+    .await?;
+    tx.commit().await?;
+    Ok(calls as usize)
 }
 
 /// The newest link to a session of the project's agent, and when it was announced: the session
 /// worked in the project's checkout (the deepest one, for nested checkouts), or its transcripts are
 /// in the checkout's folder.
-pub fn session_link(conn: &Connection, project_id: i64) -> anyhow::Result<Option<(String, i64)>> {
-    let checkouts = checkouts(conn)?;
+pub async fn session_link(conn: &mut Conn, project_id: i64) -> anyhow::Result<Option<(String, i64)>> {
+    let checkouts = checkouts(conn).await?;
     let Some((dir, folder, _)) = checkouts.0.iter().find(|(_, _, id)| *id == project_id) else {
         return Ok(None);
     };
     let dir = dir.to_string_lossy().to_string();
-    let mut stmt = conn.prepare(
+    let rows = q!(
         "SELECT url, at, cwd, folder FROM remote_sessions
          WHERE cwd = ?1 OR substr(cwd, 1, length(?1) + 1) = ?1 || '/' OR folder = ?2
          ORDER BY at DESC LIMIT 50",
-    )?;
-    let rows = stmt.query_map(params![dir, folder], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?))
+        dir,
+        folder
+    )
+    .rows(conn)
+    .await
+    .map(|v| {
+        v.into_iter().map(|r| -> anyhow::Result<_> {
+            let r = &r;
+            Ok((r.get::<String>(0)?, r.get::<i64>(1)?, r.get::<String>(2)?, r.get::<String>(3)?))
+        })
     })?;
     for row in rows {
         let (url, at, cwd, folder) = row?;
@@ -547,28 +587,37 @@ pub fn session_link(conn: &Connection, project_id: i64) -> anyhow::Result<Option
 /// Calls without a project get one when they can: a checkout set since they were read, or the
 /// project the rest of their session works for (one agent per project, so a session is one
 /// project's, even the part spent in a directory of an older name).
-pub fn assign_projects(conn: &Connection) -> anyhow::Result<()> {
+pub async fn assign_projects(conn: &mut Conn) -> anyhow::Result<()> {
     // Deepest checkouts first, as for new calls, so a nested checkout keeps its own calls.
-    let mut checkouts = checkouts(conn)?.0;
+    let mut checkouts = checkouts(conn).await?.0;
     checkouts.sort_by_key(|(dir, _, _)| std::cmp::Reverse(dir.as_os_str().len()));
     for (dir, folder, id) in checkouts {
         let dir = dir.to_string_lossy().to_string();
-        conn.execute(
+        q!(
             "UPDATE usage SET project_id = ?1 WHERE project_id IS NULL
                AND (cwd = ?2 OR substr(cwd, 1, length(?2) + 1) = ?2 || '/' OR (cwd = '' AND folder = ?3))",
-            params![id, dir, folder],
-        )?;
+            id,
+            dir,
+            folder
+        )
+        .exec(conn)
+        .await?;
     }
     // Sessions with calls both with and without a project: one grouped read, then an indexed
     // update per session (a correlated UPDATE over every row took seconds, holding the lock).
-    let mut stmt = conn.prepare(
-        "SELECT session, project_id, count(*) FROM usage
+    let mut best: HashMap<String, (i64, i64)> = HashMap::new();
+    for row in q!("SELECT session, project_id, count(*) FROM usage
          WHERE project_id IS NOT NULL
            AND session IN (SELECT DISTINCT session FROM usage WHERE project_id IS NULL AND session != '')
-         GROUP BY session, project_id",
-    )?;
-    let mut best: HashMap<String, (i64, i64)> = HashMap::new();
-    for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)))? {
+         GROUP BY session, project_id")
+    .rows(conn)
+    .await
+    .map(|v| {
+        v.into_iter().map(|r| -> anyhow::Result<_> {
+            let r = &r;
+            Ok((r.get::<String>(0)?, r.get::<i64>(1)?, r.get::<i64>(2)?))
+        })
+    })? {
         let (session, project, n) = row?;
         let e = best.entry(session).or_insert((project, 0));
         if n > e.1 {
@@ -576,29 +625,28 @@ pub fn assign_projects(conn: &Connection) -> anyhow::Result<()> {
         }
     }
     for (session, (project, _)) in best {
-        conn.execute(
-            "UPDATE usage SET project_id = ?1 WHERE session = ?2 AND project_id IS NULL",
-            params![project, session],
-        )?;
+        q!("UPDATE usage SET project_id = ?1 WHERE session = ?2 AND project_id IS NULL", project, session)
+            .exec(conn)
+            .await?;
     }
     Ok(())
 }
 
 /// Everything at once, holding the connection (tests; the server reads files outside the lock).
 #[cfg(test)]
-pub fn ingest(conn: &mut Connection, root: &Path) -> anyhow::Result<Stats> {
+pub async fn ingest(conn: &mut Conn, root: &Path) -> anyhow::Result<Stats> {
     let mut stats = Stats::default();
     for path in transcripts(root) {
-        let (offset, first_at) = file_state(conn, &path)?;
+        let (offset, first_at) = file_state(conn, &path).await?;
         if let Some(read) = read_new(root, &path, offset, first_at)? {
-            let n = store(conn, &read)?;
+            let n = store(conn, &read).await?;
             if n > 0 {
                 stats.files += 1;
                 stats.calls += n;
             }
         }
     }
-    assign_projects(conn)?;
+    assign_projects(conn).await?;
     Ok(stats)
 }
 
@@ -653,7 +701,7 @@ impl Tokens {
     }
 }
 
-fn tokens_row(r: &rusqlite::Row, from: usize) -> rusqlite::Result<Tokens> {
+fn tokens_row(r: &Row, from: usize) -> anyhow::Result<Tokens> {
     let model: String = r.get(from)?;
     let fast: bool = r.get(from + 1)?;
     let calls: i64 = r.get(from + 2)?;
@@ -690,13 +738,23 @@ const QUARTER: i64 = 15 * 60_000;
 
 /// Totals per (bucket, project) for the buckets between consecutive `bounds` (the owner's local
 /// hours or days, see [`crate::tz`]). Project None is everything not in a project.
-pub fn buckets(conn: &Connection, bounds: &[i64]) -> anyhow::Result<Vec<(usize, Option<i64>, Tokens)>> {
+pub async fn buckets(conn: &mut Conn, bounds: &[i64]) -> anyhow::Result<Vec<(usize, Option<i64>, Tokens)>> {
     let (Some(&from), Some(&to)) = (bounds.first(), bounds.last()) else { return Ok(Vec::new()) };
-    let mut stmt = conn.prepare(&format!(
-        "SELECT (at - ?1) / ?3, project_id, {SUMS} FROM usage WHERE at >= ?1 AND at < ?2 GROUP BY 1, 2, {BY_PRICE}"
-    ))?;
-    let rows = stmt.query_map(params![from, to, QUARTER], |r| {
-        Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?, tokens_row(r, 2)?))
+    let rows = q!(
+        format!(
+            "SELECT (at - ?1) / ?3, project_id, {SUMS} FROM usage WHERE at >= ?1 AND at < ?2 GROUP BY 1, 2, {BY_PRICE}"
+        ),
+        from,
+        to,
+        QUARTER
+    )
+    .rows(conn)
+    .await
+    .map(|v| {
+        v.into_iter().map(|r| -> anyhow::Result<_> {
+            let r = &r;
+            Ok((r.get::<i64>(0)?, r.get::<Option<i64>>(1)?, tokens_row(r, 2)?))
+        })
     })?;
     let mut by: std::collections::BTreeMap<(usize, Option<i64>), Tokens> = Default::default();
     for row in rows {
@@ -709,19 +767,33 @@ pub fn buckets(conn: &Connection, bounds: &[i64]) -> anyhow::Result<Vec<(usize, 
 }
 
 /// One row per project (None: outside any project) for the window, with its session count.
-pub fn per_project(conn: &Connection, from: i64, to: i64) -> anyhow::Result<Vec<(Option<i64>, i64, Tokens)>> {
-    let mut stmt = conn
-        .prepare(&format!("SELECT project_id, {SUMS} FROM usage WHERE at >= ?1 AND at < ?2 GROUP BY 1, {BY_PRICE}"))?;
-    let rows = stmt.query_map(params![from, to], |r| Ok((r.get::<_, Option<i64>>(0)?, tokens_row(r, 1)?)))?;
+pub async fn per_project(conn: &mut Conn, from: i64, to: i64) -> anyhow::Result<Vec<(Option<i64>, i64, Tokens)>> {
+    let rows =
+        q!(format!("SELECT project_id, {SUMS} FROM usage WHERE at >= ?1 AND at < ?2 GROUP BY 1, {BY_PRICE}"), from, to)
+            .rows(conn)
+            .await
+            .map(|v| {
+                v.into_iter().map(|r| -> anyhow::Result<_> {
+                    let r = &r;
+                    Ok((r.get::<Option<i64>>(0)?, tokens_row(r, 1)?))
+                })
+            })?;
     let mut by: std::collections::BTreeMap<Option<i64>, Tokens> = Default::default();
     for row in rows {
         let (project, t) = row?;
         by.entry(project).or_default().add(&t);
     }
-    let mut stmt =
-        conn.prepare("SELECT project_id, count(DISTINCT session) FROM usage WHERE at >= ?1 AND at < ?2 GROUP BY 1")?;
     let sessions: std::collections::HashMap<Option<i64>, i64> =
-        stmt.query_map(params![from, to], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+        q!("SELECT project_id, count(DISTINCT session) FROM usage WHERE at >= ?1 AND at < ?2 GROUP BY 1", from, to)
+            .rows(conn)
+            .await
+            .map(|v| {
+                v.into_iter().map(|r| -> anyhow::Result<_> {
+                    let r = &r;
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+            })?
+            .collect::<Result<_, _>>()?;
     Ok(by.into_iter().map(|(p, t)| (p, sessions.get(&p).copied().unwrap_or(0), t)).collect())
 }
 
@@ -743,17 +815,25 @@ impl TaskUsage {
     }
 }
 
-pub fn per_task(conn: &Connection, from: i64, to: i64) -> anyhow::Result<Vec<TaskUsage>> {
-    let mut stmt = conn.prepare(&format!(
-        "SELECT task_id, project_id, subagent, min(at), max(at), {SUMS} FROM usage
-         WHERE at >= ?1 AND at < ?2 AND project_id IS NOT NULL GROUP BY 1, 2, 3, {BY_PRICE}"
-    ))?;
+pub async fn per_task(conn: &mut Conn, from: i64, to: i64) -> anyhow::Result<Vec<TaskUsage>> {
     type Row = (Option<i64>, Option<i64>, bool, i64, i64, Tokens);
-    let rows: Vec<Row> = stmt
-        .query_map(params![from, to], |r| {
+    let rows: Vec<Row> = q!(
+        format!(
+            "SELECT task_id, project_id, subagent, min(at), max(at), {SUMS} FROM usage
+         WHERE at >= ?1 AND at < ?2 AND project_id IS NOT NULL GROUP BY 1, 2, 3, {BY_PRICE}"
+        ),
+        from,
+        to
+    )
+    .rows(conn)
+    .await
+    .map(|v| {
+        v.into_iter().map(|r| -> anyhow::Result<_> {
+            let r = &r;
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, tokens_row(r, 5)?))
-        })?
-        .collect::<Result<_, _>>()?;
+        })
+    })?
+    .collect::<Result<_, _>>()?;
     let mut by: Vec<TaskUsage> = Vec::new();
     for (task, project, sub, first, last, t) in rows {
         let i = match by.iter().position(|x| x.task_id == task && x.project_id == project) {
@@ -784,16 +864,25 @@ pub fn per_task(conn: &Connection, from: i64, to: i64) -> anyhow::Result<Vec<Tas
 }
 
 /// A project's new tokens per bucket of `bounds` (the agent card's strip of local days).
-pub fn project_days(conn: &Connection, project_id: i64, bounds: &[i64]) -> anyhow::Result<Vec<i64>> {
+pub async fn project_days(conn: &mut Conn, project_id: i64, bounds: &[i64]) -> anyhow::Result<Vec<i64>> {
     let (Some(&from), Some(&to)) = (bounds.first(), bounds.last()) else { return Ok(Vec::new()) };
     let mut out = vec![0; bounds.len() - 1];
-    let mut stmt = conn.prepare(
+    for row in q!(
         "SELECT (at - ?2) / ?4, sum(input + cache_write + output) FROM usage
          WHERE project_id = ?1 AND at >= ?2 AND at < ?3 GROUP BY 1",
-    )?;
-    for row in
-        stmt.query_map(params![project_id, from, to, QUARTER], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?
-    {
+        project_id,
+        from,
+        to,
+        QUARTER
+    )
+    .rows(conn)
+    .await
+    .map(|v| {
+        v.into_iter().map(|r| -> anyhow::Result<_> {
+            let r = &r;
+            Ok((r.get::<i64>(0)?, r.get::<i64>(1)?))
+        })
+    })? {
         let (q, n) = row?;
         if let Some(i) = crate::tz::bucket(bounds, from + q * QUARTER) {
             out[i] += n;
@@ -820,6 +909,7 @@ pub fn short(n: i64) -> String {
 mod tests {
     use super::*;
     use crate::db::Db;
+    use rusqlite::params;
 
     fn call(id: &str, at: &str, session: &str, input: i64) -> String {
         format!(
@@ -868,12 +958,12 @@ mod tests {
                 crate::projects::ProjectPatch { checkout: Some("/home/viber/office".into()), ..Default::default() };
             crate::projects::sync::update(c, p.id, &patch, "t")?;
             for path in transcripts(root.path()) {
-                let (offset, first_at) = file_state(c, &path)?;
+                let (offset, first_at) = super::sync::file_state(c, &path)?;
                 if let Some(read) = read_new(root.path(), &path, offset, first_at)? {
-                    store(c, &read)?;
+                    super::sync::store(c, &read)?;
                 }
             }
-            let (url, _) = session_link(c, p.id)?.unwrap();
+            let (url, _) = super::sync::session_link(c, p.id)?.unwrap();
             assert_eq!(url, "https://claude.ai/code/session_01New");
             let calls: i64 = c.query_row("SELECT count(*) FROM usage", [], |r| r.get(0))?;
             assert_eq!(calls, 1, "the call that mentions the words still counts");
@@ -900,7 +990,7 @@ mod tests {
         db.call_blocking(|c| {
             for path in transcripts(root.path()) {
                 if let Some(read) = read_new(root.path(), &path, 0, None)? {
-                    store(c, &read)?;
+                    super::sync::store(c, &read)?;
                 }
             }
             fn row(c: &Connection, id: &str) -> (Option<i64>, bool) {
@@ -911,7 +1001,7 @@ mod tests {
             }
             assert_eq!(row(c, "m1"), (Some(0), true));
             assert_eq!(row(c, "m2"), (None, false));
-            let rows = per_project(c, 0, i64::MAX)?;
+            let rows = super::sync::per_project(c, 0, i64::MAX)?;
             let t = rows[0].2;
             // m1: (1000×4 + 10×20 + 1000×0.2 + 100×5) × 2 = 9800; m2: 4000 + 200 + 200 + 100×8 = 5200.
             assert_eq!((t.cost_micro, t.unpriced, t.calls), (9800 + 5200, 1, 3));
@@ -920,8 +1010,8 @@ mod tests {
             c.execute("UPDATE usage SET project_id = ?1", [p.id])?;
             let found = splits(&root.path().join("-home-viber-office/s1.jsonl"))?;
             assert_eq!(found, vec![("m1".to_owned(), 0, true)]);
-            assert_eq!(fill_split(c, p.id + 1, &[("m2".into(), 40, false)])?, 0, "not another project's");
-            assert_eq!(fill_split(c, p.id, &[("m2".into(), 40, false), ("m1".into(), 99, false)])?, 1);
+            assert_eq!(super::sync::fill_split(c, p.id + 1, &[("m2".into(), 40, false)])?, 0, "not another project's");
+            assert_eq!(super::sync::fill_split(c, p.id, &[("m2".into(), 40, false), ("m1".into(), 99, false)])?, 1);
             assert_eq!(row(c, "m2"), (Some(40), false));
             assert_eq!(row(c, "m1"), (Some(0), true), "what it had stays");
             Ok(())
@@ -975,17 +1065,17 @@ mod tests {
             c.execute("UPDATE events SET at = ?1 WHERE record_id = ?2", params![at("2026-11-11T00:30:00Z"), t1.id])?;
             c.execute("UPDATE events SET at = ?1 WHERE record_id = ?2", params![at("2026-11-11T02:00:00Z"), t2.id])?;
 
-            let s = ingest(c, root.path())?;
+            let s = super::sync::ingest(c, root.path())?;
             assert_eq!(s.calls, 2, "m1 once, m2 once");
-            assert_eq!(ingest(c, root.path())?, Stats::default(), "nothing new");
+            assert_eq!(super::sync::ingest(c, root.path())?, Stats::default(), "nothing new");
             // A line still being written is left for the next round.
             let mut f = std::fs::OpenOptions::new().append(true).open(&main)?;
             use std::io::Write;
             let next = call("m3", "2026-11-11T04:00:00Z", "s1", 9);
             f.write_all(&next.as_bytes()[..40])?;
-            assert_eq!(ingest(c, root.path())?.calls, 0);
+            assert_eq!(super::sync::ingest(c, root.path())?.calls, 0);
             f.write_all(&next.as_bytes()[40..])?;
-            assert_eq!(ingest(c, root.path())?.calls, 1);
+            assert_eq!(super::sync::ingest(c, root.path())?.calls, 1);
 
             let task_of = |id: &str| -> Option<i64> {
                 c.query_row("SELECT task_id FROM usage WHERE message_id = ?1", [id], |r| r.get(0)).unwrap()
@@ -996,13 +1086,13 @@ mod tests {
             // call is at 03:00, when the session was on T-2.
             assert_eq!(task_of("m2"), Some(t2.id));
 
-            let tasks = per_task(c, 0, i64::MAX)?;
+            let tasks = super::sync::per_task(c, 0, i64::MAX)?;
             let first = tasks.iter().find(|t| t.task_id == Some(t1.id)).unwrap();
             assert_eq!((first.main.calls, first.subagents.calls), (1, 0));
             assert_eq!(first.total().new_tokens(), 5 + 110);
             let second = tasks.iter().find(|t| t.task_id == Some(t2.id)).unwrap();
             assert_eq!((second.main.calls, second.subagents.calls), (1, 1), "m3, and the subagent's m2");
-            let rows = per_project(c, 0, i64::MAX)?;
+            let rows = super::sync::per_project(c, 0, i64::MAX)?;
             assert_eq!(
                 rows,
                 vec![(
@@ -1038,7 +1128,7 @@ mod tests {
                     with_cwd("m6", "s3", "/home/viber/office")
                 ),
             )?;
-            ingest(c, root.path())?;
+            super::sync::ingest(c, root.path())?;
             let project_of = |id: &str| -> Option<i64> {
                 c.query_row("SELECT project_id FROM usage WHERE message_id = ?1", [id], |r| r.get(0)).unwrap()
             };

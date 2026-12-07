@@ -3,8 +3,11 @@
 //! windows (`rate_limits`: how much is used, when each resets). `flow statusline` sends them here
 //! at most once a minute; the limits are the account's, so any session's sample stands for all.
 
-use rusqlite::{Connection, OptionalExtension, params};
+use crate::q;
+use crate::sql::{Conn, Row};
 use serde::{Deserialize, Serialize};
+
+pub mod sync;
 
 /// One window as Claude Code reports it: % used, and when it resets (Unix seconds).
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq)]
@@ -68,13 +71,18 @@ pub struct Stored {
 }
 
 /// Keeps a sample unless one came in the last 50 seconds.
-pub fn store(conn: &Connection, l: &Limits, at: i64, project_id: Option<i64>, machine: &str) -> anyhow::Result<Stored> {
+pub async fn store(
+    conn: &mut Conn,
+    l: &Limits,
+    at: i64,
+    project_id: Option<i64>,
+    machine: &str,
+) -> anyhow::Result<Stored> {
     let l = l.checked();
     if l.is_empty() {
         return Ok(Stored::default());
     }
-    let recent: bool =
-        conn.query_row("SELECT EXISTS (SELECT 1 FROM plan_samples WHERE at > ?1)", [at - 50_000], |r| r.get(0))?;
+    let recent: bool = q!("SELECT EXISTS (SELECT 1 FROM plan_samples WHERE at > ?1)", at - 50_000).one(conn).await?;
     if recent {
         return Ok(Stored::default());
     }
@@ -85,53 +93,48 @@ pub fn store(conn: &Connection, l: &Limits, at: i64, project_id: Option<i64>, ma
     {
         let Some(w) = w.filter(|w| w.used_percentage >= 80.0) else { continue };
         let ms = w.resets_at * 1000;
-        let seen: bool = conn.query_row(
-            &format!("SELECT EXISTS (SELECT 1 FROM plan_samples WHERE {pct} >= 80 AND abs({reset} - ?1) < 120000)"),
-            [ms],
-            |r| r.get(0),
-        )?;
+        let seen: bool = q!(
+            format!("SELECT EXISTS (SELECT 1 FROM plan_samples WHERE {pct} >= 80 AND abs({reset} - ?1) < 120000)"),
+            ms
+        )
+        .one(conn)
+        .await?;
         if !seen {
             crossed.push(Crossed { five, pct: w.used_percentage, reset: ms });
         }
     }
-    conn.execute(
+    q!(
         "INSERT INTO plan_samples (at, five_pct, five_reset, week_pct, week_reset, project_id, machine)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        params![
-            at,
-            l.five_hour.map(|w| w.used_percentage),
-            l.five_hour.map(|w| w.resets_at * 1000),
-            l.seven_day.map(|w| w.used_percentage),
-            l.seven_day.map(|w| w.resets_at * 1000),
-            project_id,
-            machine.chars().take(64).collect::<String>(),
-        ],
-    )?;
+        at,
+        l.five_hour.map(|w| w.used_percentage),
+        l.five_hour.map(|w| w.resets_at * 1000),
+        l.seven_day.map(|w| w.used_percentage),
+        l.seven_day.map(|w| w.resets_at * 1000),
+        project_id,
+        machine.chars().take(64).collect::<String>()
+    )
+    .exec(conn)
+    .await?;
     Ok(Stored { kept: true, crossed })
 }
 
-fn sample(r: &rusqlite::Row) -> rusqlite::Result<Sample> {
+fn sample(r: &Row) -> anyhow::Result<Sample> {
     Ok(Sample { at: r.get(0)?, five_pct: r.get(1)?, five_reset: r.get(2)?, week_pct: r.get(3)?, week_reset: r.get(4)? })
 }
 
 /// The newest sample.
-pub fn latest(conn: &Connection) -> anyhow::Result<Option<Sample>> {
-    Ok(conn
-        .query_row(
-            "SELECT at, five_pct, five_reset, week_pct, week_reset FROM plan_samples ORDER BY at DESC LIMIT 1",
-            [],
-            sample,
-        )
-        .optional()?)
+pub async fn latest(conn: &mut Conn) -> anyhow::Result<Option<Sample>> {
+    q!("SELECT at, five_pct, five_reset, week_pct, week_reset FROM plan_samples ORDER BY at DESC LIMIT 1")
+        .opt(conn)
+        .await
+        .and_then(|o| o.map(|r| sample(&r)).transpose())
 }
 
 /// The samples between two times, oldest first.
-pub fn between(conn: &Connection, from: i64, to: i64) -> anyhow::Result<Vec<Sample>> {
-    let mut stmt = conn.prepare(
-        "SELECT at, five_pct, five_reset, week_pct, week_reset FROM plan_samples WHERE at >= ?1 AND at < ?2 ORDER BY at",
-    )?;
-    let rows = stmt.query_map(params![from, to], sample)?;
-    Ok(rows.collect::<Result<_, _>>()?)
+pub async fn between(conn: &mut Conn, from: i64, to: i64) -> anyhow::Result<Vec<Sample>> {
+    let rows = q!("SELECT at, five_pct, five_reset, week_pct, week_reset FROM plan_samples WHERE at >= ?1 AND at < ?2 ORDER BY at", from, to).rows(conn).await.map(|v| v.into_iter().map(|r| sample(&r)))?;
+    rows.collect::<Result<_, _>>()
 }
 
 /// A window that's over: when it ran and how much of it was used at most; `limit_at` when it
@@ -145,20 +148,29 @@ pub struct Past {
 }
 
 /// The last `n` windows that ended before `now`, newest first: the 5-hour ones, or the weeks.
-pub fn past(conn: &Connection, five: bool, now: i64, n: usize) -> anyhow::Result<Vec<Past>> {
+pub async fn past(conn: &mut Conn, five: bool, now: i64, n: usize) -> anyhow::Result<Vec<Past>> {
     let (pct, reset, len) =
         if five { ("five_pct", "five_reset", FIVE_HOURS) } else { ("week_pct", "week_reset", WEEK) };
     // Resets can come a second apart between samples of one window: grouped by the minute.
-    let mut stmt = conn.prepare(&format!(
-        "SELECT {reset} / 60000 * 60000 AS r, max({pct}), min(CASE WHEN {pct} >= 100 THEN at END)
+    let rows = q!(
+        format!(
+            "SELECT {reset} / 60000 * 60000 AS r, max({pct}), min(CASE WHEN {pct} >= 100 THEN at END)
          FROM plan_samples WHERE {reset} IS NOT NULL AND {pct} IS NOT NULL
          GROUP BY r HAVING r <= ?1 ORDER BY r DESC LIMIT ?2"
-    ))?;
-    let rows = stmt.query_map(params![now, n as i64], |r| {
-        let end: i64 = r.get(0)?;
-        Ok(Past { start: end - len, end, peak: r.get(1)?, limit_at: r.get(2)? })
+        ),
+        now,
+        n as i64
+    )
+    .rows(conn)
+    .await
+    .map(|v| {
+        v.into_iter().map(|r| -> anyhow::Result<_> {
+            let r = &r;
+            let end: i64 = r.get(0)?;
+            Ok(Past { start: end - len, end, peak: r.get(1)?, limit_at: r.get(2)? })
+        })
     })?;
-    Ok(rows.collect::<Result<_, _>>()?)
+    rows.collect::<Result<_, _>>()
 }
 
 /// The middle value (the mean of the two middle ones for an even count).
@@ -236,8 +248,8 @@ impl Pace {
 }
 
 /// The current week's pace, from its samples; none without a sample of a week still running.
-pub fn week_pace(conn: &Connection, now: i64) -> anyhow::Result<Option<Pace>> {
-    let Some(last) = latest(conn)? else { return Ok(None) };
+pub async fn week_pace(conn: &mut Conn, now: i64) -> anyhow::Result<Option<Pace>> {
+    let Some(last) = latest(conn).await? else { return Ok(None) };
     let (Some(used), Some(reset)) = (last.week_pct, last.week_reset) else { return Ok(None) };
     if reset <= now {
         return Ok(None);
@@ -246,7 +258,7 @@ pub fn week_pace(conn: &Connection, now: i64) -> anyhow::Result<Option<Pace>> {
     // This week's samples (a reset can come a second apart between samples), never going down.
     let mut points = vec![(start, 0.0)];
     let mut top = 0.0_f64;
-    for s in between(conn, start, now + 1)? {
+    for s in between(conn, start, now + 1).await? {
         let (Some(p), Some(r)) = (s.week_pct, s.week_reset) else { continue };
         if (r - reset).abs() >= 120_000 {
             continue;
@@ -298,9 +310,9 @@ mod tests {
             let sample = |at: i64, pct: f64, r: i64| {
                 let l =
                     Limits { five_hour: None, seven_day: Some(Window { used_percentage: pct, resets_at: r / 1000 }) };
-                store(c, &l, at, None, "")
+                super::sync::store(c, &l, at, None, "")
             };
-            assert_eq!(week_pace(c, start + h)?, None, "no samples");
+            assert_eq!(super::sync::week_pace(c, start + h)?, None, "no samples");
             // Last week's sample doesn't count; this week: 30% by day 3, then 20 points in the
             // last day (one sample every 10 minutes, kept one every 20).
             sample(start - h, 90.0, start)?;
@@ -310,7 +322,7 @@ mod tests {
                 let at = now - DAY + k * 600_000;
                 sample(at, 30.0 + 20.0 * (k as f64 / 144.0), reset)?;
             }
-            let p = week_pace(c, now)?.unwrap();
+            let p = super::sync::week_pace(c, now)?.unwrap();
             assert_eq!((p.start, p.reset), (start, reset));
             assert!((p.used - 50.0).abs() < 1e-9, "{}", p.used);
             assert!((p.gone - 50.0).abs() < 1e-9, "3.5 of 7 days: {}", p.gone);
@@ -336,7 +348,7 @@ mod tests {
             assert_eq!(p.used_at(now + h), 50.0);
             // Used up: when it reached 100%.
             sample(now + h, 100.0, reset)?;
-            let p = week_pace(c, now + 2 * h)?.unwrap();
+            let p = super::sync::week_pace(c, now + 2 * h)?.unwrap();
             assert_eq!(p.runs_out(5.0), Some(now + h));
             assert_eq!(p.points.iter().filter(|(t, _)| *t >= now).count(), 3, "now, the 100% sample, and now again");
             Ok(())
@@ -352,11 +364,11 @@ mod tests {
                     five_hour: None,
                     seven_day: Some(Window { used_percentage: 4.0, resets_at: reset / 1000 }),
                 };
-                store(c, &l, start + 3_600_000, None, "")?;
-                let p = week_pace(c, start + 7_200_000)?.unwrap();
+                super::sync::store(c, &l, start + 3_600_000, None, "")?;
+                let p = super::sync::week_pace(c, start + 7_200_000)?.unwrap();
                 assert_eq!((p.day_rate, p.week_rate, p.full_day), (None, None, false));
                 assert_eq!((p.used, p.points.len()), (4.0, 3));
-                assert_eq!(week_pace(c, reset + 1)?, None);
+                assert_eq!(super::sync::week_pace(c, reset + 1)?, None);
                 Ok(())
             })
             .unwrap();
@@ -373,7 +385,7 @@ mod tests {
                     five_hour: None,
                     seven_day: Some(Window { used_percentage: pct, resets_at: reset / 1000 }),
                 };
-                store(c, &l, at, None, "")
+                super::sync::store(c, &l, at, None, "")
             };
             let t0 = start + 3 * DAY;
             sample(t0, 95.0)?;
@@ -381,7 +393,7 @@ mod tests {
             sample(t0 + 10 * 60_000, 100.0)?;
             // The page opened 5 and 6 hours later says the same time.
             for later in [5, 6] {
-                let p = week_pace(c, t0 + later * 3_600_000)?.unwrap();
+                let p = super::sync::week_pace(c, t0 + later * 3_600_000)?.unwrap();
                 assert_eq!(p.runs_out(0.0), Some(t0 + 10 * 60_000), "{later} h later");
             }
             Ok(())
@@ -416,26 +428,26 @@ mod tests {
             let l: Limits = serde_json::from_str(
                 r#"{"five_hour":{"used_percentage":42,"resets_at":1763419800},"seven_day":{"used_percentage":71.5,"resets_at":1763420400}}"#,
             )?;
-            let first = store(c, &l, 1_000_000, None, "viber")?;
+            let first = super::sync::store(c, &l, 1_000_000, None, "viber")?;
             assert!(first.kept);
             assert_eq!(first.crossed, vec![], "71% isn't past 80%");
-            assert!(!store(c, &l, 1_030_000, None, "viber")?.kept, "within the minute");
+            assert!(!super::sync::store(c, &l, 1_030_000, None, "viber")?.kept, "within the minute");
             let odd = Limits { five_hour: Some(Window { used_percentage: -3.0, resets_at: 1763419800 }), seven_day: None };
-            assert!(!store(c, &odd, 1_200_000, None, "viber")?.kept);
-            assert!(store(c, &l, 1_100_000, None, "viber")?.kept);
-            let s = latest(c)?.unwrap();
+            assert!(!super::sync::store(c, &odd, 1_200_000, None, "viber")?.kept);
+            assert!(super::sync::store(c, &l, 1_100_000, None, "viber")?.kept);
+            let s = super::sync::latest(c)?.unwrap();
             assert_eq!((s.at, s.five_pct, s.five_reset, s.week_pct), (1_100_000, Some(42.0), Some(1_763_419_800_000), Some(71.5)));
-            assert_eq!(between(c, 0, 2_000_000)?.len(), 2);
+            assert_eq!(super::sync::between(c, 0, 2_000_000)?.len(), 2);
             // Windows that are over, newest first, with their peak.
             let w = |pct: f64, reset: i64| Limits { five_hour: Some(Window { used_percentage: pct, resets_at: reset }), seven_day: None };
             let (r1, r2) = (1_763_400_000_i64, 1_763_418_000_i64);
             for (k, (pct, reset)) in [(30.0, r1), (96.0, r1), (40.0, r2), (100.0, r2), (5.0, r2 + 18_000)].iter().enumerate() {
-                let s = store(c, &w(*pct, *reset), 2_000_000 + k as i64 * 60_000, None, "")?;
+                let s = super::sync::store(c, &w(*pct, *reset), 2_000_000 + k as i64 * 60_000, None, "")?;
                 assert!(s.kept);
                 // 96% crosses in the first window, 100% in the second; never twice in one.
                 assert_eq!(!s.crossed.is_empty(), k == 1 || k == 3, "{k}: {s:?}");
             }
-            let p = past(c, true, r2 * 1000 + 1, 10)?;
+            let p = super::sync::past(c, true, r2 * 1000 + 1, 10)?;
             assert_eq!(p.len(), 2, "the one still running isn't over");
             assert_eq!((p[0].end, p[0].peak, p[0].start), (r2 * 1000, 100.0, r2 * 1000 - FIVE_HOURS));
             assert!(p[0].limit_at.is_some() && p[1].limit_at.is_none());

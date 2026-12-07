@@ -337,9 +337,9 @@ pub fn ingest(c: &mut Connection, transcripts: &Path, folder: &Path) -> anyhow::
     let d = transcripts.join(crate::usage::folder_for(&folder.display().to_string()));
     let mut calls = 0;
     for path in crate::usage::transcripts(&d) {
-        let (offset, first_at) = crate::usage::file_state(c, &path)?;
+        let (offset, first_at) = crate::usage::sync::file_state(c, &path)?;
         if let Some(read) = crate::usage::read_new(transcripts, &path, offset, first_at)? {
-            calls += crate::usage::store(c, &read)?;
+            calls += crate::usage::sync::store(c, &read)?;
         }
     }
     Ok(calls)

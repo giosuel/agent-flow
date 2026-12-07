@@ -345,9 +345,9 @@ async fn page(
         .call(move |c| {
             let names: HashMap<i64, (String, String)> =
                 crate::projects::sync::list(c)?.into_iter().map(|p| (p.id, (p.name, p.slug))).collect();
-            let pairs = sessionlog::session_threads(c, 1000)?;
-            let subs = sessionlog::subagent_threads(c, None, 5000)?;
-            let hits = if sql_terms.is_empty() { None } else { Some(sessionlog::search(c, &sql_terms)?) };
+            let pairs = sessionlog::sync::session_threads(c, 1000)?;
+            let subs = sessionlog::sync::subagent_threads(c, None, 5000)?;
+            let hits = if sql_terms.is_empty() { None } else { Some(sessionlog::sync::search(c, &sql_terms)?) };
             Ok((pairs, subs, hits, names))
         })
         .await?;
@@ -471,7 +471,7 @@ async fn page(
         }
         if let Some(t) = sel_key.and_then(|k| shown.iter().find(|t| t.key == k).copied()) {
             let key = t.key.clone();
-            let msgs = state.db.call(move |c| sessionlog::messages(c, &key)).await?;
+            let msgs = state.db.call(move |c| sessionlog::sync::messages(c, &key)).await?;
             let convs = split(msgs);
             // Links from here name the pair, also when it was shown as the newest.
             let hs = h.with(|x| x.t = t.key.clone());
@@ -538,7 +538,9 @@ async fn page(
             let keys: Vec<String> = runs.iter().rev().map(|t| t.key.clone()).collect();
             let convs = state
                 .db
-                .call(move |c| keys.iter().map(|k| sessionlog::messages(c, k)).collect::<anyhow::Result<Vec<_>>>())
+                .call(move |c| {
+                    keys.iter().map(|k| sessionlog::sync::messages(c, k)).collect::<anyhow::Result<Vec<_>>>()
+                })
                 .await?;
             let first = runs[0];
             let summary = types

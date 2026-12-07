@@ -74,9 +74,9 @@ pub fn load(c: &Connection, now: i64, tz: &Tz, online: usize, agents: usize) -> 
     // The plan's windows, with where their time is.
     let mut plan = Vec::new();
     let (mut plan_big, mut plan_sub) = (String::new(), String::new());
-    if let Some(s) = crate::plan::latest(c)? {
+    if let Some(s) = crate::plan::sync::latest(c)? {
         // The week's % is its pace's (the highest sample), as on Usage (04-2).
-        let pace = crate::plan::week_pace(c, now)?;
+        let pace = crate::plan::sync::week_pace(c, now)?;
         for (label, pct, reset, len) in
             [("5 hours", s.five_pct, s.five_reset, FIVE_HOURS), ("Week", s.week_pct, s.week_reset, WEEK)]
         {
@@ -124,11 +124,11 @@ pub fn load(c: &Connection, now: i64, tz: &Tz, online: usize, agents: usize) -> 
     // Today, from midnight in the owner's time zone (D-212), and a usual day of the last two weeks.
     let days = tz.days(now, 15);
     let (today_from, end) = (days[14], days[15]);
-    let rows = usage::per_project(c, today_from, end)?;
+    let rows = usage::sync::per_project(c, today_from, end)?;
     let today = sum(&rows);
     let mut daily: Vec<f64> = Vec::new();
     for w in days[..15].windows(2) {
-        let d = sum(&usage::per_project(c, w[0], w[1])?).usd();
+        let d = sum(&usage::sync::per_project(c, w[0], w[1])?).usd();
         if d > 0.0 {
             daily.push(d);
         }

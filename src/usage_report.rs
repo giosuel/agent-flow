@@ -3,11 +3,13 @@
 //! their cost today, in the current 5-hour window, over 7 days, and its costliest tasks. The `usage`
 //! MCP tool and `flow usage` both give this; the Usage page shows the same numbers.
 
-use rusqlite::Connection;
 use serde_json::{Value, json};
 
 use crate::plan::{FIVE_HOURS, Past, WEEK};
+use crate::sql::Conn;
 use crate::usage::{self, Tokens};
+
+pub mod sync;
 
 /// How big 100% of a window is: dollars at API prices, new tokens, and what that rests on. The
 /// median per 1% of finished windows used at least 10%; else this window so far, from 5% on.
@@ -82,8 +84,8 @@ fn pace_json(p: &crate::plan::Pace) -> Value {
     v
 }
 
-fn plan(c: &Connection, now: i64) -> anyhow::Result<Value> {
-    let Some(s) = crate::plan::latest(c)? else {
+async fn plan(c: &mut Conn, now: i64) -> anyhow::Result<Value> {
+    let Some(s) = crate::plan::latest(c).await? else {
         return Ok(
             json!({"note": "no status line has sent the plan's usage yet; `flow project setup` in a project's folder sets it up"}),
         );
@@ -101,12 +103,12 @@ fn plan(c: &Connection, now: i64) -> anyhow::Result<Value> {
             continue;
         }
         // The week's % is its pace's (the highest sample), as on the Usage page (04-2).
-        let pace = if five { None } else { crate::plan::week_pace(c, now)? };
+        let pace = if five { None } else { crate::plan::week_pace(c, now).await? };
         let pct = pace.as_ref().map_or(pct, |p| p.used);
-        let so_far = sum(&usage::per_project(c, reset - len, now)?, None);
+        let so_far = sum(&usage::per_project(c, reset - len, now).await?, None);
         let mut past = Vec::new();
-        for p in crate::plan::past(c, five, now, if five { 12 } else { 6 })? {
-            past.push((p, sum(&usage::per_project(c, p.start, p.end)?, None)));
+        for p in crate::plan::past(c, five, now, if five { 12 } else { 6 }).await? {
+            past.push((p, sum(&usage::per_project(c, p.start, p.end).await?, None)));
         }
         let mut w = json!({
             "used": pct,
@@ -134,18 +136,19 @@ fn plan(c: &Connection, now: i64) -> anyhow::Result<Value> {
 }
 
 /// The report: the plan, then `projects` (one, or every project with tokens when `project` is None).
-pub fn report(c: &Connection, project: Option<i64>, now: i64, tz: &crate::tz::Tz) -> anyhow::Result<Value> {
+pub async fn report(c: &mut Conn, project: Option<i64>, now: i64, tz: &crate::tz::Tz) -> anyhow::Result<Value> {
     let days = tz.days(now, 7);
     let (today, week_from, end) = (days[6], days[0], days[7]);
-    let five_from = crate::plan::latest(c)?.and_then(|s| s.five_reset).filter(|r| *r > now).map(|r| r - FIVE_HOURS);
-    let today_rows = usage::per_project(c, today, end)?;
-    let week_rows = usage::per_project(c, week_from, end)?;
+    let five_from =
+        crate::plan::latest(c).await?.and_then(|s| s.five_reset).filter(|r| *r > now).map(|r| r - FIVE_HOURS);
+    let today_rows = usage::per_project(c, today, end).await?;
+    let week_rows = usage::per_project(c, week_from, end).await?;
     let window_rows = match five_from {
-        Some(f) => usage::per_project(c, f, now)?,
+        Some(f) => usage::per_project(c, f, now).await?,
         None => Vec::new(),
     };
-    let tasks = usage::per_task(c, week_from, end)?;
-    let projects = crate::projects::sync::list(c)?;
+    let tasks = usage::per_task(c, week_from, end).await?;
+    let projects = crate::projects::list(c).await?;
     let mut ids: Vec<i64> = match project {
         Some(p) => vec![p],
         None => week_rows.iter().filter_map(|(p, _, _)| *p).collect(),
@@ -162,7 +165,7 @@ pub fn report(c: &Connection, project: Option<i64>, now: i64, tz: &crate::tz::Tz
         for (task, t) in mine.iter().take(10) {
             let (tid, title) = match task {
                 Some(tid) => {
-                    let r = crate::records::sync::get(c, *tid)?;
+                    let r = crate::records::get(c, *tid).await?;
                     (r.short_id(), r.title)
                 }
                 None => (String::new(), "not in a task".to_owned()),
@@ -181,7 +184,7 @@ pub fn report(c: &Connection, project: Option<i64>, now: i64, tz: &crate::tz::Tz
         out.push(v);
     }
     Ok(json!({
-        "plan": plan(c, now)?,
+        "plan": plan(c, now).await?,
         "projects": out,
         "all_projects_7_days": tokens_json(&sum(&week_rows, None)),
         "prices": "USD at Anthropic's API prices: input, output, cache reads and cache writes (5 min or 1 h) each at the model's price, fast mode doubled",

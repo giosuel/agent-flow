@@ -1,12 +1,15 @@
 //! The activity log: one row for everything that happens, written as it happens. The Log page (M8)
 //! reads it back; nothing is ever deleted.
 
-use rusqlite::{Connection, params};
 use serde_json::Value;
 
 use crate::auth::Actor;
 use crate::db::Db;
+use crate::q;
+use crate::sql::Conn;
 use crate::util::now_ms;
+
+pub mod sync;
 
 /// How the action reached AgentFlow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,32 +142,15 @@ impl Entry {
     }
 }
 
-pub fn write_conn(conn: &Connection, e: &Entry) -> rusqlite::Result<i64> {
-    conn.execute(
-        "INSERT INTO log (at, actor_kind, actor, project, via, action, summary, target, status, duration_ms, ip, detail, severity)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-        params![
-            now_ms(),
-            e.actor_kind,
-            e.actor,
-            e.project,
-            e.via.as_str(),
-            e.action.as_str(),
-            e.summary,
-            e.target,
-            e.status,
-            e.duration_ms,
-            e.ip,
-            e.detail.as_ref().map(|d| d.to_string()),
-            e.severity,
-        ],
-    )?;
-    Ok(conn.last_insert_rowid())
+pub async fn write_conn(conn: &mut Conn, e: &Entry) -> anyhow::Result<i64> {
+    let new_id = q!("INSERT INTO log (at, actor_kind, actor, project, via, action, summary, target, status, duration_ms, ip, detail, severity)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)", now_ms(), e.actor_kind, e.actor, e.project, e.via.as_str(), e.action.as_str(), e.summary, e.target, e.status, e.duration_ms, e.ip, e.detail.as_ref().map(|d| d.to_string()), e.severity).insert(conn).await?;
+    Ok(new_id)
 }
 
 /// Writes an entry. A failure to log is reported but never fails the request it describes.
 pub async fn write(db: &Db, e: Entry) {
-    if let Err(err) = db.call(move |c| Ok(write_conn(c, &e)?)).await {
+    if let Err(err) = db.call(move |c| Ok(sync::write_conn(c, &e)?)).await {
         tracing::error!("could not write to the activity log: {err:#}");
     }
 }

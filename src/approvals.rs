@@ -9,7 +9,7 @@
 //! server does it; a result such as a new token is handed to the poller once, then cleared.
 
 use anyhow::{Context, bail};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -85,7 +85,7 @@ pub fn check_machine(machine: &str) -> anyhow::Result<String> {
 
 /// Checks a request's arguments before anyone is asked, so the owner only sees things that can
 /// be done.
-pub fn check_args(c: &Connection, action: &str, args: &Value) -> anyhow::Result<()> {
+pub async fn check_args(c: &mut Conn, action: &str, args: &Value) -> anyhow::Result<()> {
     // Only what the action reads: the page shows the arguments, so an extra one ("note": "your
     // laptop's own token") would be the requester's words next to the server's.
     let known: &[&str] = match action {
@@ -113,7 +113,7 @@ pub fn check_args(c: &Connection, action: &str, args: &Value) -> anyhow::Result<
             let kind: TokenKind = s("kind").parse()?;
             match kind {
                 TokenKind::Project => {
-                    crate::projects::sync::require(c, &s("project"))?;
+                    crate::projects::require(c, &s("project")).await?;
                 }
                 TokenKind::Admin => {}
                 TokenKind::Device => bail!("a machine's token comes from flow connect"),
@@ -123,17 +123,15 @@ pub fn check_args(c: &Connection, action: &str, args: &Value) -> anyhow::Result<
                 bail!("give the token a name");
             }
             // An admin token writes under its name: not a person's (the second review).
-            if kind == TokenKind::Admin && crate::people::sync::name_owner(c, &s("name"))?.is_some() {
+            if kind == TokenKind::Admin && crate::people::name_owner(c, &s("name")).await?.is_some() {
                 bail!("{:?} is a person's name here; give the token another name", s("name"));
             }
             Ok(())
         }
         "token_revoke" | "token_rotate" => {
             let id = n("id").context("which token (its id, from flow token list)")?;
-            let active: bool = c
-                .query_row("SELECT revoked_at IS NULL FROM tokens WHERE id = ?1", [id], |r| r.get(0))
-                .optional()?
-                .unwrap_or(false);
+            let active: bool =
+                q!("SELECT revoked_at IS NULL FROM tokens WHERE id = ?1", id).opt_one(c).await?.unwrap_or(false);
             if !active {
                 bail!("no active token {id}");
             }
@@ -144,7 +142,7 @@ pub fn check_args(c: &Connection, action: &str, args: &Value) -> anyhow::Result<
             if s("name").is_empty() || s("name").chars().count() > 60 {
                 bail!("give the project a name (up to 60 characters)");
             }
-            if crate::projects::sync::get(c, &s("slug"))?.is_some() {
+            if crate::projects::get(c, &s("slug")).await?.is_some() {
                 bail!("project {} exists already", s("slug"));
             }
             if action == "project_create" {
@@ -157,7 +155,7 @@ pub fn check_args(c: &Connection, action: &str, args: &Value) -> anyhow::Result<
                     bail!("repo {repo:?} isn't owner/name");
                 }
                 // Said when asked, not after the owner approved it.
-                if let Some(slug) = crate::projects::sync::repo_taken(c, &repo, 0)? {
+                if let Some(slug) = crate::projects::repo_taken(c, &repo, 0).await? {
                     bail!("{repo} is the repository of the project {slug} already");
                 }
             }
@@ -169,23 +167,22 @@ pub fn check_args(c: &Connection, action: &str, args: &Value) -> anyhow::Result<
             crate::remote::check_server(&b)?;
             // One waiting for its machine (a former SSH builder) is taken over, whatever the case
             // of its name ("HEADQUARTERS" takes over "headquarters").
-            let name = crate::remote::sync::same_name(c, &name)?.unwrap_or(name);
-            if crate::remote::sync::has_token(c, &name)? {
+            let name = crate::remote::same_name(c, &name).await?.unwrap_or(name);
+            if crate::remote::has_token(c, &name).await? {
                 bail!("a builder called {name} exists already");
             }
             Ok(())
         }
         "builder_remove" => {
             let name = s("name");
-            let known: bool =
-                c.query_row("SELECT EXISTS (SELECT 1 FROM build_servers WHERE name = ?1)", [&name], |r| r.get(0))?;
+            let known: bool = q!("SELECT EXISTS (SELECT 1 FROM build_servers WHERE name = ?1)", &name).one(c).await?;
             if !known {
                 bail!("no builder called {name}");
             }
             Ok(())
         }
         "import_prs" => {
-            let p = crate::projects::sync::require(c, &s("project"))?;
+            let p = crate::projects::require(c, &s("project")).await?;
             if p.repo.trim().is_empty() {
                 bail!("{} has no repository set", p.slug);
             }
@@ -200,33 +197,42 @@ pub fn check_args(c: &Connection, action: &str, args: &Value) -> anyhow::Result<
 }
 
 /// Records a request. Returns `(code, poll secret)`.
-pub fn create(
-    c: &Connection,
+pub async fn create(
+    c: &mut Conn,
     action: &str,
     args: &Value,
     machine: &str,
     requested_by: &str,
     ip: Option<&str>,
 ) -> anyhow::Result<(String, String)> {
-    sync::expire(c)?;
+    expire(c).await?;
     // Anyone may ask to connect: those requests have their own limits, overall and per address,
     // so they can't crowd out the owner's own requests (from connected machines, per machine).
-    let count = |sql: &str, p: &dyn rusqlite::ToSql| -> rusqlite::Result<i64> { c.query_row(sql, [p], |r| r.get(0)) };
+    async fn count(c: &mut Conn, sql: &'static str, p: crate::sql::Arg) -> anyhow::Result<i64> {
+        q!(sql, p).one(c).await
+    }
     let full = if requested_by.is_empty() {
-        count("SELECT count(*) FROM approvals WHERE state = 'pending' AND requested_by = ?1", &"")? >= MAX_PENDING
-            || count("SELECT count(*) FROM approvals WHERE state = 'pending' AND requested_by = '' AND ip IS ?1", &ip)?
+        count(c, "SELECT count(*) FROM approvals WHERE state = 'pending' AND requested_by = ?1", "".into()).await?
+            >= MAX_PENDING
+            || count(
+                c,
+                "SELECT count(*) FROM approvals WHERE state = 'pending' AND requested_by = '' AND ip IS ?1",
+                ip.into(),
+            )
+            .await?
                 >= MAX_PENDING_PER_IP
     } else {
-        count("SELECT count(*) FROM approvals WHERE state = 'pending' AND requested_by = ?1", &requested_by)?
+        count(c, "SELECT count(*) FROM approvals WHERE state = 'pending' AND requested_by = ?1", requested_by.into())
+            .await?
             >= MAX_PENDING_PER_IP
     };
     if full {
         bail!("too many requests are waiting for approval; try again in a few minutes");
     }
-    check_args(c, action, args)?;
+    check_args(c, action, args).await?;
     let machine = check_machine(machine)?;
     // A connected machine's token is named after it, and writes under that name.
-    if action == "connect" && crate::people::sync::name_owner(c, &machine)?.is_some() {
+    if action == "connect" && crate::people::name_owner(c, &machine).await?.is_some() {
         bail!("{machine:?} is a person's name here; name the machine like viber@mothman");
     }
     let poll = new_secret("af_apv_");
@@ -234,11 +240,8 @@ pub fn create(
     // A clash of six characters is unlikely but possible: try a few.
     for _ in 0..5 {
         let code = new_code();
-        let done = c.execute(
-            "INSERT OR IGNORE INTO approvals (code, poll_hash, action, args, machine, requested_by, ip, created_at, expires_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![code, hash_secret(&poll), action, args.to_string(), machine, requested_by, ip, now, now + MINUTES * 60_000],
-        )?;
+        let done = q!("INSERT OR IGNORE INTO approvals (code, poll_hash, action, args, machine, requested_by, ip, created_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)", code, hash_secret(&poll), action, args.to_string(), machine, requested_by, ip, now, now + MINUTES * 60_000).exec(c).await?;
         if done == 1 {
             return Ok((code, poll));
         }
@@ -556,7 +559,7 @@ mod tests {
     fn a_connect_goes_from_request_to_token_once() {
         let db = Db::open_memory();
         db.call_blocking(|c| {
-            let (code, poll) = create(c, "connect", &json!({}), "viber@mothman", "", Some("10.0.8.5"))?;
+            let (code, poll) = super::sync::create(c, "connect", &json!({}), "viber@mothman", "", Some("10.0.8.5"))?;
             assert_eq!(code.len(), 7);
             assert_eq!(sync::poll(c, &poll)?.unwrap()["state"], "pending");
             assert!(sync::poll(c, "af_apv_wrong")?.is_none());
@@ -585,27 +588,40 @@ mod tests {
     fn requests_are_checked_denied_and_expire() {
         let db = Db::open_memory();
         db.call_blocking(|c| {
-            assert!(create(c, "token_create", &json!({"kind": "project", "project": "nope"}), "m", "d", None).is_err());
-            assert!(create(c, "token_create", &json!({"kind": "device", "name": "x"}), "m", "d", None).is_err());
-            assert!(create(c, "sudo", &json!({}), "m", "d", None).is_err());
-            assert!(create(c, "connect", &json!({}), "", "", None).is_err(), "names the machine");
+            assert!(
+                super::sync::create(c, "token_create", &json!({"kind": "project", "project": "nope"}), "m", "d", None)
+                    .is_err()
+            );
+            assert!(
+                super::sync::create(c, "token_create", &json!({"kind": "device", "name": "x"}), "m", "d", None)
+                    .is_err()
+            );
+            assert!(super::sync::create(c, "sudo", &json!({}), "m", "d", None).is_err());
+            assert!(super::sync::create(c, "connect", &json!({}), "", "", None).is_err(), "names the machine");
             let (code, poll) =
-                create(c, "project_add", &json!({"slug": "newp", "name": "New"}), "viber@pc", "pc", None)?;
+                super::sync::create(c, "project_add", &json!({"slug": "newp", "name": "New"}), "viber@pc", "pc", None)?;
             sync::decide(c, &code, false, None)?;
             assert_eq!(sync::poll(c, &poll)?.unwrap()["state"], "denied");
-            let (_, poll) = create(c, "connect", &json!({}), "viber@pc", "", None)?;
+            let (_, poll) = super::sync::create(c, "connect", &json!({}), "viber@pc", "", None)?;
             c.execute("UPDATE approvals SET expires_at = ?1 WHERE state = 'pending'", [now_ms() - 1])?;
             assert_eq!(sync::poll(c, &poll)?.unwrap()["state"], "expired");
             for i in 0..MAX_PENDING_PER_IP {
-                create(c, "connect", &json!({}), &format!("m{i}"), "", Some("10.0.0.1"))?;
+                super::sync::create(c, "connect", &json!({}), &format!("m{i}"), "", Some("10.0.0.1"))?;
             }
-            assert!(create(c, "connect", &json!({}), "m", "", Some("10.0.0.1")).is_err(), "one address is cut off");
-            for i in MAX_PENDING_PER_IP..MAX_PENDING {
-                create(c, "connect", &json!({}), &format!("m{i}"), "", Some(&format!("10.0.1.{i}")))?;
-            }
-            assert!(create(c, "connect", &json!({}), "m", "", Some("10.0.2.1")).is_err(), "a flood is cut off");
             assert!(
-                create(c, "project_add", &json!({"slug": "newp", "name": "New"}), "viber@pc", "pc", None).is_ok(),
+                super::sync::create(c, "connect", &json!({}), "m", "", Some("10.0.0.1")).is_err(),
+                "one address is cut off"
+            );
+            for i in MAX_PENDING_PER_IP..MAX_PENDING {
+                super::sync::create(c, "connect", &json!({}), &format!("m{i}"), "", Some(&format!("10.0.1.{i}")))?;
+            }
+            assert!(
+                super::sync::create(c, "connect", &json!({}), "m", "", Some("10.0.2.1")).is_err(),
+                "a flood is cut off"
+            );
+            assert!(
+                super::sync::create(c, "project_add", &json!({"slug": "newp", "name": "New"}), "viber@pc", "pc", None)
+                    .is_ok(),
                 "the owner still gets through"
             );
             Ok(())
@@ -618,18 +634,19 @@ mod tests {
         let db = Db::open_memory();
         db.call_blocking(|c| {
             let (adm, _) = auth::sync::create_token(c, TokenKind::Admin, "AgentFlow Consultant", None)?;
-            let (code, _) = create(c, "token_rotate", &json!({"id": adm}), "viber@pc", "viber@pc", None)?;
+            let (code, _) = super::sync::create(c, "token_rotate", &json!({"id": adm}), "viber@pc", "viber@pc", None)?;
             let what = describe(&sync::by_code(c, &code)?.unwrap());
             assert_eq!(
                 what,
                 format!("Replace the admin token \"AgentFlow Consultant\" (id {adm}); the new one goes to viber@pc")
             );
             // T-190: named by the machine that signed in, whatever the request says it is.
-            let (code, _) = create(c, "token_rotate", &json!({"id": adm}), "viber@giosuelio", "viber@mothman", None)?;
+            let (code, _) =
+                super::sync::create(c, "token_rotate", &json!({"id": adm}), "viber@giosuelio", "viber@mothman", None)?;
             let what = describe(&sync::by_code(c, &code)?.unwrap());
             assert!(what.ends_with("goes to viber@mothman (it says it's viber@giosuelio)"), "{what}");
             let (dev, _) = auth::sync::create_token(c, TokenKind::Device, "viber@mothman", None)?;
-            let (code, _) = create(c, "token_revoke", &json!({"id": dev}), "viber@pc", "pc", None)?;
+            let (code, _) = super::sync::create(c, "token_revoke", &json!({"id": dev}), "viber@pc", "pc", None)?;
             assert_eq!(sync::pending(c)?[0].code, code);
             assert_eq!(describe(&sync::pending(c)?[0]), format!("Revoke the machine viber@mothman's token (id {dev})"));
             Ok(())
@@ -643,15 +660,23 @@ mod tests {
         db.call_blocking(|c| {
             let (adm, _) = auth::sync::create_token(c, TokenKind::Admin, "x", None)?;
             assert!(
-                create(c, "token_rotate", &json!({"id": adm, "note": "your laptop's token"}), "m", "d", None).is_err()
+                super::sync::create(
+                    c,
+                    "token_rotate",
+                    &json!({"id": adm, "note": "your laptop's token"}),
+                    "m",
+                    "d",
+                    None
+                )
+                .is_err()
             );
-            assert!(create(c, "connect", &json!({"note": "the owner's phone"}), "m", "", None).is_err());
-            assert!(create(c, "project_add", &json!(["x"]), "m", "d", None).is_err(), "not an object");
+            assert!(super::sync::create(c, "connect", &json!({"note": "the owner's phone"}), "m", "", None).is_err());
+            assert!(super::sync::create(c, "project_add", &json!(["x"]), "m", "d", None).is_err(), "not an object");
             // What flow sends still goes through.
             let builder = json!({"name": "testbox", "threads": 16, "memory_gb": 64, "user": "builder"});
-            create(c, "builder_create", &builder, "m", "d", None)?;
+            super::sync::create(c, "builder_create", &builder, "m", "d", None)?;
             let long = json!({"slug": "x", "name": "x".repeat(MAX_ARGS_BYTES)});
-            assert!(create(c, "project_add", &long, "m", "d", None).is_err(), "too long");
+            assert!(super::sync::create(c, "project_add", &long, "m", "d", None).is_err(), "too long");
             Ok(())
         })
         .unwrap();
@@ -662,8 +687,8 @@ mod tests {
         let db = Db::open_memory();
         db.call_blocking(|c| {
             let left = |c: &Connection| c.query_row("SELECT count(*) FROM approvals", [], |r| r.get::<_, i64>(0));
-            let (_, poll) = create(c, "connect", &json!({}), "m", "", Some("1.2.3.4"))?;
-            let (code, _) = create(c, "connect", &json!({}), "m2", "", Some("1.2.3.4"))?;
+            let (_, poll) = super::sync::create(c, "connect", &json!({}), "m", "", Some("1.2.3.4"))?;
+            let (code, _) = super::sync::create(c, "connect", &json!({}), "m2", "", Some("1.2.3.4"))?;
             sync::decide(c, &code, false, None)?;
             c.execute("UPDATE approvals SET expires_at = ?1 WHERE state = 'pending'", [now_ms() - 1])?;
             // Expired or decided a moment ago: still there for the terminal that asked.
@@ -688,7 +713,7 @@ mod tests {
             let args = json!({"slug": "vinculum2", "name": "Vinculum 2", "folder": "/home/viber/vinculum2",
                               "repo": "giosuel/vinculum"});
             // Asked while the repository is free; another project takes it before the owner approves.
-            let (code, _) = create(c, "project_create", &args, "viber@pc", "pc", None)?;
+            let (code, _) = super::sync::create(c, "project_create", &args, "viber@pc", "pc", None)?;
             let a = crate::projects::sync::create(c, "vinculum", "Vinculum", "t")?;
             let repo = crate::projects::ProjectPatch { repo: Some("giosuel/vinculum".into()), ..Default::default() };
             crate::projects::sync::update(c, a.id, &repo, "owner")?;
@@ -702,7 +727,7 @@ mod tests {
             // Asked now, it's refused right away, whatever the case of the name.
             let args = json!({"slug": "vinculum3", "name": "Vinculum 3", "folder": "/home/viber/vinculum3",
                               "repo": "Giosuel/Vinculum"});
-            let refused = create(c, "project_create", &args, "viber@pc", "pc", None).unwrap_err();
+            let refused = super::sync::create(c, "project_create", &args, "viber@pc", "pc", None).unwrap_err();
             assert!(format!("{refused:#}").contains("the repository of the project vinculum"), "{refused:#}");
             Ok(())
         })

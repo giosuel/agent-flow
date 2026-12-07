@@ -270,8 +270,8 @@ async fn log_entry(s: &TestServer, action: crate::activity::Action, summary: &st
             name: "giosuel".into(),
         };
         let e = crate::activity::Entry::new(&owner, crate::activity::Via::Page, action, summary);
-        crate::activity::write_conn(c, &e)?;
-        crate::logview::latest_seq(c)
+        crate::activity::sync::write_conn(c, &e)?;
+        crate::logview::sync::latest_seq(c)
     })
     .await
     .unwrap()

@@ -66,7 +66,7 @@ async fn the_usage_page_shows_the_plan_and_the_cost() {
     // The week was past 80% with its first sample: one push, in the bell.
     let mut usage_pushes = Vec::new();
     for _ in 0..50 {
-        let bell = s.db.call(|c| crate::notifications::list(c, 1, 10)).await.unwrap();
+        let bell = s.db.call(|c| crate::notifications::sync::list(c, 1, 10)).await.unwrap();
         usage_pushes = bell.into_iter().filter(|n| n.kind == "usage").collect();
         if !usage_pushes.is_empty() {
             break;
@@ -90,7 +90,7 @@ async fn a_plan_window_that_has_reset_says_so_once() {
             five_hour: Some(Window { used_percentage: 70.0, resets_at: (now - 3_600_000) / 1000 }),
             seven_day: None,
         };
-        crate::plan::store(c, &l, now - 7_200_000, None, "m")?;
+        crate::plan::sync::store(c, &l, now - 7_200_000, None, "m")?;
         Ok(())
     })
     .await
@@ -114,8 +114,8 @@ async fn the_weeks_number_and_its_pace_agree() {
         let l =
             |pct: f64| Limits { five_hour: None, seven_day: Some(Window { used_percentage: pct, resets_at: reset }) };
         // One session says 50%; an idle one then sends the 30% of its last reply.
-        assert!(crate::plan::store(c, &l(50.0), now - 2 * 3_600_000, None, "a")?.kept);
-        assert!(crate::plan::store(c, &l(30.0), now - 3_600_000, None, "b")?.kept);
+        assert!(crate::plan::sync::store(c, &l(50.0), now - 2 * 3_600_000, None, "a")?.kept);
+        assert!(crate::plan::sync::store(c, &l(30.0), now - 3_600_000, None, "b")?.kept);
         Ok(())
     })
     .await
@@ -152,7 +152,7 @@ async fn the_usage_page_draws_the_weeks_pace() {
         for (at, pct) in [(start + 2 * day, 20.0), (now - day, 30.0), (now - 12 * h, 45.0), (now - 60_000, 60.0)] {
             let l =
                 Limits { five_hour: None, seven_day: Some(Window { used_percentage: pct, resets_at: reset / 1000 }) };
-            crate::plan::store(c, &l, at, None, "m")?;
+            crate::plan::sync::store(c, &l, at, None, "m")?;
         }
         Ok(())
     })

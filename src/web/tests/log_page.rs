@@ -55,9 +55,9 @@ async fn conversations_log_sessions_and_subagents_from_the_transcripts() {
     .unwrap();
     let path = root.path().to_owned();
     s.db.call(move |c| {
-        crate::usage::ingest(c, &path)?;
+        crate::usage::sync::ingest(c, &path)?;
         // Read again: nothing twice.
-        crate::usage::ingest(c, &path)?;
+        crate::usage::sync::ingest(c, &path)?;
         Ok(())
     })
     .await
@@ -253,7 +253,7 @@ async fn the_dashboards_warnings_are_on_the_page_it_opens() {
                 detail: None,
                 severity: "warn",
             };
-            crate::activity::write_conn(c, &e)?;
+            crate::activity::sync::write_conn(c, &e)?;
         }
         Ok(())
     })
@@ -282,7 +282,7 @@ async fn archived_reads_take_their_place_among_older_entries() {
     let data = s.state.config.data_dir();
     s.db.call(move |c| {
         c.execute("UPDATE log SET at = at - 100 * 86400000 WHERE summary LIKE 'probe %'", [])?;
-        crate::logview::archive_old_reads(c, &data, crate::util::now_ms())
+        crate::logview::sync::archive_old_reads(c, &data, crate::util::now_ms())
     })
     .await
     .unwrap();

@@ -443,10 +443,10 @@ async fn render_page(
         .db
         .call(move |c| {
             let passkeys = passkey::sync::list(c, me)?;
-            let devices = push::devices(c, me)?;
+            let devices = push::sync::devices(c, me)?;
             let toggles = Kind::ALL
                 .iter()
-                .map(|&k| Ok((k, push::is_enabled(c, Some(me), k)?)))
+                .map(|&k| Ok((k, push::sync::is_enabled(c, Some(me), k)?)))
                 .collect::<anyhow::Result<Vec<_>>>()?;
             let tokens = auth::sync::list_tokens(c)?;
             let rotatable = tokens::sync::rotatable(c, &token_dir)?;
@@ -814,7 +814,7 @@ async fn push_subscribe(
     let device = if device.is_empty() { "Browser".to_owned() } else { device };
     let name = device.clone();
     let Some(me) = actor.person() else { return json_error(StatusCode::FORBIDDEN, "sign in first") };
-    match state.db.call(move |c| push::save_subscription(c, &body.subscription, &device, me)).await {
+    match state.db.call(move |c| push::sync::save_subscription(c, &body.subscription, &device, me)).await {
         Ok(()) => {
             log(&state, &actor, &ip, Action::Write, format!("notifications turned on for {name}")).await;
             Json(json!({"ok": true})).into_response()
@@ -831,7 +831,7 @@ async fn push_remove(
 ) -> AppResult<Redirect> {
     actor.require_owner()?;
     let me = actor.person().unwrap_or(0);
-    if !state.db.call(move |c| push::remove_device(c, id, me)).await? {
+    if !state.db.call(move |c| push::sync::remove_device(c, id, me)).await? {
         return Err(AppError::NotFound);
     }
     log(&state, &actor, &ip, Action::Write, format!("notifications turned off for device {id}")).await;
@@ -945,7 +945,7 @@ async fn notify_save(
         .db
         .call(move |c| {
             for k in Kind::ALL {
-                push::set_enabled(c, me, k, on.contains(&k))?;
+                push::sync::set_enabled(c, me, k, on.contains(&k))?;
             }
             Ok(())
         })

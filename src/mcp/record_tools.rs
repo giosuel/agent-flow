@@ -1119,8 +1119,8 @@ impl FlowMcp {
             .db
             .call(move |c| {
                 let project = target_project(c, &a, None, true)?;
-                let on = crate::times::resolve_on(c, project.id, &project.slug, p.on.as_deref())?;
-                let t = crate::times::add(
+                let on = crate::times::sync::resolve_on(c, project.id, &project.slug, p.on.as_deref())?;
+                let t = crate::times::sync::add(
                     c,
                     project.id,
                     &on,

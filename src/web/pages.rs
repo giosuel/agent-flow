@@ -226,7 +226,7 @@ pub async fn nav(state: &AppState, actor: &Actor, active: &str) -> Nav {
         }
         n.waiting = state.db.call(|c| crate::waiting::sync::count(c)).await.unwrap_or(0) as i64;
         let me = actor.person().unwrap_or(0);
-        n.unread = state.db.call(move |c| crate::notifications::unread(c, me)).await.unwrap_or(0);
+        n.unread = state.db.call(move |c| crate::notifications::sync::unread(c, me)).await.unwrap_or(0);
         let now = crate::util::now_ms();
         n.projects = state
             .db

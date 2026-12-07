@@ -101,8 +101,8 @@ async fn step(
             };
             let tasks: Vec<Record> = crate::steps::sync::tasks_of(c, m.id)?;
             let now = crate::util::now_ms();
-            let (times, _) = crate::times::step_times(c, m.id, now)?;
-            let timings = crate::times::of_step(c, m.id)?;
+            let (times, _) = crate::times::sync::step_times(c, m.id, now)?;
+            let timings = crate::times::sync::of_step(c, m.id)?;
             let from = m.started_at.unwrap_or(i64::MAX);
             let to = m.closed_at.unwrap_or(now);
             let all = crate::records::sync::query(c, &crate::records::Query { project_id: Some(p.id), limit: 0, ..Default::default() })?;
