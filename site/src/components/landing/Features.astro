@@ -1,30 +1,23 @@
 ---
 import Icon from '../Icon.astro';
 // What's in it, one line each (the owner, 2026-12-07: the cards with their mock screens were too
-// much). The line above shows the moving parts; this is the list.
+// much; then, without icons, "this loooks too boring now, maybe add icons?").
 const items = [
-  ['question', 'accent', 'Questions become decisions', 'Agents ask with numbered options and a recommendation. Your answer is kept in your words and unblocks the tasks that waited.'],
+  ['question', 'accent', 'Questions and decisions', 'Agents ask with numbered options and a recommendation. Your answer is kept in your words and unblocks the tasks that waited.'],
   ['list', 'accent', 'The plan', 'Milestones, steps and tasks with estimates, and the time each one really took.'],
   ['merge', 'accent', 'Pull requests, in order', 'Listed in the order to merge them, each ready or saying why not. You merge on GitHub.'],
   ['build', 'accent', 'Test builds', '<code>flow run</code> starts any build on any of your machines. You mark what to try Works, Problem or Skip.'],
   ['fork', 't-teal', 'Contributions', 'PRs, issues and comments on other people\'s repositories are drafted by agents and sent by you.'],
-  ['list', 't-blue', 'The log', 'Every MCP call, API call and button press, kept for good and searchable.'],
+  ['history', 't-blue', 'The log', 'Every MCP call, API call, page view and button press. Nothing is deleted, and you can search it.'],
   ['chart', 't-orange', 'Usage and machines', 'What the tokens cost per agent and project, and how the server and build machines are doing.'],
-  ['server', 'accent', 'Build servers', 'Heavy builds and tests run on a stronger machine that connects itself: no SSH, no open ports.'],
+  ['server', 'accent', 'Build servers', 'Heavy builds and tests run on a stronger machine. It connects out to the server, so it needs no SSH access or open port.'],
 ];
 ---
 
 <section class="sec" id="features">
   <div class="wrap">
     <div class="sec-top rv">
-      <div>
-        <div class="sec-head"><span class="n">02</span><span>What's in it</span><span class="rule"></span></div>
-        <h2 class="sec-title">Everything the agents keep, in one place.</h2>
-      </div>
-      <p class="sec-lead">
-        Agents keep their plan, questions, decisions, pull requests and builds in AgentFlow instead of
-        Markdown files in the repository. You answer, try and tag from any device.
-      </p>
+      <h2 class="sec-title">What's in it</h2>
     </div>
     <ul class="feats rv">
       {items.map(([icon, tone, title, text]) => (
