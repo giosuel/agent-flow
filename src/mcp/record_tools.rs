@@ -669,9 +669,10 @@ fn update_one(
     if to_doing {
         data.insert("started_at".into(), now_ms().into());
     }
-    // Leaving blocked drops the note on what blocked it.
+    // Leaving blocked drops the note on what blocked it, and where it waited.
     if state.as_deref().is_some_and(|s| s != "blocked") && r.state == "blocked" {
         data.insert("blocked_note".into(), Value::Null);
+        data.insert("blocked_from".into(), Value::Null);
     }
     let (mut r, mut changed) = records::update(
         tx,

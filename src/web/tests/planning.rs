@@ -1325,6 +1325,9 @@ async fn plan_links_carry_any_name() {
         ("add_milestone", json!({"name": "M#2 a?", "title": "Keybinds"})),
         ("add_milestone", json!({"name": "50%", "title": "Read binds", "step_of": "M#2 a?"})),
         ("add_task", json!({"milestone": "50%", "title": "Parse binds", "estimate": "1 h"})),
+        // A second step, picked below, so 50%'s row in the list picks its board (the picked one
+        // opens its page, D-308).
+        ("add_milestone", json!({"name": "K2", "title": "Write binds", "step_of": "M#2 a?"})),
     ] {
         let (ok, r) = mcp_tool(&s, &token, &sess, name, args).await;
         assert!(ok, "{name}: {r}");
@@ -1332,7 +1335,7 @@ async fn plan_links_carry_any_name() {
     let cookie = s.owner_cookie().await;
     let plan = owner_page(&s, &cookie, "/p/vinculum/plan").await;
     assert!(plan.contains(r#"href="/p/vinculum/plan/M%232%20a%3F""#), "{plan}");
-    let board = owner_page(&s, &cookie, "/p/vinculum/plan/M%232%20a%3F").await;
+    let board = owner_page(&s, &cookie, "/p/vinculum/plan/M%232%20a%3F?step=K2").await;
     assert!(board.contains(r#"href="/p/vinculum/plan/M%232%20a%3F?step=50%25""#), "{board}");
     let step = owner_page(&s, &cookie, "/p/vinculum/plan/M%232%20a%3F?step=50%25").await;
     assert!(step.contains("Parse binds"), "{step}");
@@ -1341,4 +1344,59 @@ async fn plan_links_carry_any_name() {
     assert!(task.contains(r#"href="/p/vinculum/plan/M%232%20a%3F?step=50%25""#), "{task}");
     let res = s.http.get(s.url("/p/vinculum?ms=M%232+a%3F&step=50%25")).header(COOKIE, &cookie).send().await.unwrap();
     assert_eq!(res.headers()[LOCATION], "/p/vinculum/plan/M%232%20a%3F?step=50%25");
+}
+
+/// The board (D-307, D-308): four columns, a blocked task waits where it was blocked with a
+/// chip, back there once unblocked; parked tasks fold under the board; no step line, the picked
+/// step in the list opens its page.
+#[tokio::test]
+async fn the_board_keeps_blocked_tasks_in_their_column() {
+    let s = TestServer::start().await;
+    let token = s.token(TokenKind::Project, Some("vinculum")).await;
+    let sess = mcp_session(&s, &token).await;
+    let call = |name: &'static str, args: Value| {
+        let (s, token, sess) = (&s, token.clone(), sess.clone());
+        async move { mcp_tool(s, &token, &sess, name, args).await }
+    };
+    assert!(call("add_milestone", json!({"name": "M4", "title": "Keybinds"})).await.0);
+    assert!(call("add_milestone", json!({"name": "K1", "title": "Read binds", "step_of": "M4"})).await.0);
+    let (ok, r) = call(
+        "add_tasks",
+        json!({"milestone": "K1", "tasks": [
+        {"title": "Parse", "estimate": "2 h"}, {"title": "Store", "estimate": "1 h"},
+        {"title": "Wait for the UX pass", "estimate": "1 h"}, {"title": "Later", "estimate": "1 h", "state": "parked"}]}),
+    )
+    .await;
+    assert!(ok, "{r}");
+    assert!(call("update_task", json!({"id": "T-2", "state": "review"})).await.0);
+    // T-1 waits on a question (from To do), T-2 on a question while in review, T-3 on a note.
+    let (ok, q) = call("ask_question", json!({"title": "Wide or narrow?", "blocks": ["T-1", "T-2"]})).await;
+    assert!(ok, "{q}");
+    assert!(
+        call("update_task", json!({"id": "T-3", "state": "blocked", "blocked_by": "the UX agent's review"})).await.0
+    );
+    let cookie = s.owner_cookie().await;
+    let plan = owner_page(&s, &cookie, "/p/vinculum/plan/M4?step=K1").await;
+    assert!(!plan.contains("Blocked or parked") && !plan.contains("step-line"), "{plan}");
+    let col = |title: &str| {
+        let at = plan.find(&format!(r#"<span class="label">{title}</span>"#)).unwrap_or_else(|| panic!("{title}"));
+        let next = r#"<span class="label">"#;
+        let end = plan[at + 1..].find(next).map_or(plan.len(), |e| at + 1 + e);
+        plan[at..end].to_owned()
+    };
+    let (todo, review) = (col("To do"), col("In review"));
+    assert!(todo.contains("Parse") && todo.contains("blocked by Q-1"), "{todo}");
+    assert!(todo.contains("Wait for the UX pass") && todo.contains("waits for the UX agent"), "{todo}");
+    assert!(review.contains("Store") && review.contains("blocked by Q-1") && !review.contains("Parse"), "{review}");
+    assert!(plan.contains(r#"<span>Parked · 1</span>"#) && !todo.contains("Later"), "{plan}");
+    // The picked step opens its page.
+    assert!(step_bar_link(&plan).contains("/p/vinculum/steps/"), "{plan}");
+    // The answer sends each back where it was blocked.
+    let (ok, a) = call("answer_question", json!({"id": "Q-1", "owner_words": "wide"})).await;
+    assert!(ok, "{a}");
+    for (id, want) in [("T-1", "todo"), ("T-2", "review")] {
+        let (_, t) = call("get_record", json!({"id": id})).await;
+        assert_eq!(t["state"], want, "{t}");
+        assert!(t["data"].get("blocked_from").is_none(), "{t}");
+    }
 }

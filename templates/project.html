@@ -122,13 +122,10 @@
       {% if !b.rail.is_empty() %}
       <details class="srail" open data-srail>
         <summary>{% for s in b.rail %}{% if s.on %}<span class="srail-i {{ s.class }}" aria-hidden="true"></span><span class="mono k">{{ s.name }}</span><span class="t">{{ s.title }}</span>{% endif %}{% endfor %}<span class="sub">{{ b.steps }} steps</span>{{ crate::web::icons::icon("chevron")|safe }}</summary>
-        <nav class="navlist" aria-label="Steps">{% for s in b.rail %}<a class="srail-row {{ s.class }}{% if s.on %} on{% endif %}" href="{{ s.href }}" data-ms{% if s.on %} aria-current="true"{% endif %}><span class="srail-i {{ s.class }}" aria-hidden="true"></span><span class="mono k" title="{{ s.name }}">{{ s.name }}</span><span class="t">{{ s.title }}</span><span class="mono sub n">{{ s.count }}</span></a>{% endfor %}</nav>
+        <nav class="navlist" aria-label="Steps" data-rail-scroll>{% for s in b.rail %}<a class="srail-row {{ s.class }}{% if s.on %} on{% endif %}" href="{{ s.href }}"{% if s.opens %} title="Open {{ s.name }}'s page"{% else %} data-ms{% endif %}{% if s.on %} aria-current="true"{% endif %}><span class="srail-i {{ s.class }}" aria-hidden="true"></span><span class="mono k" title="{{ s.name }}">{{ s.name }}</span><span class="t">{{ s.title }}</span><span class="mono sub n">{{ s.count }}{% if s.opens %}{{ crate::web::icons::icon("out")|safe }}{% endif %}</span></a>{% endfor %}</nav>
       </details>
       {% endif %}
       <div class="plan-board stack">
-        {% if let Some(st) = b.step %}
-        <div class="step-line card"><span class="srail-i {{ st.class }}" aria-hidden="true"></span><span class="chip mono">{{ st.name }}</span><strong class="sl-t">{{ st.title }}</strong><span class="chip{% if st.class == "now" %} {{ crate::web::tone::tone("doing") }}{% else if st.class == "done" %} {{ crate::web::tone::tone("done") }}{% endif %}">{% if st.class == "now" %}under way{% else if st.class == "done" %}done{% else %}next{% endif %}</span><span class="sub sl-sub">{{ st.sub }}</span><a class="btn sm secondary step-open" href="{{ st.url }}">{% if st.class == "done" %}Summary{% else %}Open step{% endif %}{{ crate::web::icons::icon("out")|safe }}</a></div>
-        {% endif %}
         {% if b.empty %}<div class="card empty-state"><span class="itile lg">{{ crate::web::icons::icon("task")|safe }}</span><h3 class="t">Nothing on the board yet</h3><p>It has no steps and no tasks. When the agent starts it, its steps show here as a rail and its tasks on the board.</p></div>{% else %}
         <div class="bchips fchips" role="tablist" aria-label="Columns">{% for col in b.columns %}<button type="button" role="tab" data-col="{{ loop.index0 }}" class="fchip{% if loop.index0 == b.first_col %} on{% endif %}"{% if loop.index0 == b.first_col %} aria-selected="true"{% endif %}>{{ col.title }} <span class="n">{{ col.count }}</span></button>{% endfor %}</div>
         <div class="board fixed grows" data-show="{{ b.first_col }}">
@@ -136,7 +133,7 @@
           <div class="col{% if loop.index0 == b.first_col %} on{% endif %}"><div class="col-h"><span class="label">{{ col.title }}</span><span class="mono sub">{{ col.count }}</span></div>
             <div class="col-b">
             {% for t in col.tasks %}
-            <a class="task" href="{{ t.url }}"><span class="sub mono">{% if !t.step.is_empty() %}{{ t.step }} · {% endif %}{{ t.short }}</span><span class="task-t">{{ t.title }}</span>{% for (u, q) in t.blocked_by %}<span class="warn-text sub">blocked by {{ q }}</span>{% endfor %}{% if !t.sub.is_empty() %}<span class="sub">{{ t.sub }}</span>{% endif %}</a>
+            <a class="task" href="{{ t.url }}"><span class="sub mono">{% if !t.step.is_empty() %}{{ t.step }} · {% endif %}{{ t.short }}</span><span class="task-t">{{ t.title }}</span>{% if t.blocked %}{% for (u, q) in t.blocked_by %}<span class="chip {{ crate::web::tone::tone("blocked") }} task-blocked">{{ crate::web::icons::icon("pause")|safe }}blocked by {{ q }}</span>{% endfor %}{% if t.blocked_by.is_empty() %}<span class="chip {{ crate::web::tone::tone("blocked") }} task-blocked">{{ crate::web::icons::icon("pause")|safe }}blocked</span>{% if !t.blocked_note.is_empty() %}<span class="sub">waits for {{ t.blocked_note }}</span>{% endif %}{% endif %}{% else %}{% for (u, q) in t.blocked_by %}<span class="warn-text sub">blocked by {{ q }}</span>{% endfor %}{% endif %}{% if !t.sub.is_empty() %}<span class="sub">{{ t.sub }}</span>{% endif %}</a>
             {% endfor %}
             {% if !col.more.is_empty() %}<details class="more-done"><summary>Show all {{ col.count }} done</summary>
               {% for t in col.more %}<a class="task" href="{{ t.url }}"><span class="sub mono">{% if !t.step.is_empty() %}{{ t.step }} · {% endif %}{{ t.short }}</span><span class="task-t">{{ t.title }}</span>{% if !t.sub.is_empty() %}<span class="sub">{{ t.sub }}</span>{% endif %}</a>{% endfor %}</details>{% endif %}
@@ -145,6 +142,7 @@
           </div>
           {% endfor %}
         </div>
+        {% if !b.parked.is_empty() %}<details class="fold card list board-parked" open data-fold-phone><summary class="grphead"><span>Parked · {{ b.parked.len() }}</span><span class="peek">{% for t in b.parked %}{% if loop.index <= 3 %}{% if !loop.first %} · {% endif %}{{ t.title }}{% endif %}{% endfor %}{% if b.parked.len() > 3 %} …{% endif %}</span></summary><div class="rows flush">{% for t in b.parked %}<a class="item-row dense" href="{{ t.url }}"><span class="mono sub id-col">{% if !t.step.is_empty() %}{{ t.step }} · {% endif %}{{ t.short }}</span><span class="ttl"><strong>{{ t.title }}</strong></span>{% if !t.sub.is_empty() %}<span class="sub">{{ t.sub }}</span>{% endif %}</a>{% endfor %}</div></details>{% endif %}
         {% endif %}
       </div>
     </div>

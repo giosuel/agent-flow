@@ -690,8 +690,20 @@ const foldRail = (root) => {
     }
     fadeList(box);
   }
+  // The step list too (D-308): its own scroll box, the picked step in view.
+  for (const box of root.querySelectorAll("[data-rail-scroll]")) {
+    if (!box.dataset.fade) {
+      box.dataset.fade = "1";
+      box.addEventListener("scroll", () => fadeList(box), { passive: true });
+    }
+    const on = box.querySelector(".srail-row.on");
+    if (on && box.scrollHeight > box.clientHeight && on.offsetTop + on.offsetHeight > box.clientHeight) {
+      box.scrollTop = Math.max(0, on.offsetTop - box.clientHeight / 3);
+    }
+    fadeList(box);
+  }
   if (!window.matchMedia("(max-width: 700px)").matches) return;
-  for (const d of root.querySelectorAll("details[data-srail]")) d.open = false;
+  for (const d of root.querySelectorAll("details[data-srail], details[data-fold-phone]")) d.open = false;
   for (const d of root.querySelectorAll("details[data-ml-done]")) {
     if (!d.querySelector(".picked")) d.open = false;
   }
