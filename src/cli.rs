@@ -218,6 +218,16 @@ impl Client {
         Ok(())
     }
 
+    /// Streams a response body into a writer (stdout).
+    pub fn download_to(&self, path: &str, to: &mut dyn std::io::Write) -> anyhow::Result<()> {
+        let mut res = self.request(reqwest::Method::GET, path).send()?;
+        if !res.status().is_success() {
+            bail!("{}: download failed", res.status());
+        }
+        res.copy_to(to)?;
+        Ok(())
+    }
+
     pub fn get(&self, path: &str) -> anyhow::Result<serde_json::Value> {
         let res = self.request(reqwest::Method::GET, path).send()?;
         let status = res.status();
@@ -795,7 +805,18 @@ pub struct NoteArgs {
     #[command(flatten)]
     pub client: ClientArgs,
     /// The file: any kind, up to 25 MB (a morning report, a plan, a benchmark, a log).
-    pub file: PathBuf,
+    #[arg(required_unless_present = "get")]
+    pub file: Option<PathBuf>,
+    /// Read a note's file back instead (a handover, a report, a design): `flow note --get N-100`
+    /// prints it, `--out <file>` saves it. "imaginarium/N-100" for another project's.
+    #[arg(long, value_name = "NOTE", conflicts_with_all = ["file", "name", "category", "description", "record", "resurface", "replaces"])]
+    pub get: Option<String>,
+    /// With --get: where to save it (default: print it).
+    #[arg(long, requires = "get")]
+    pub out: Option<PathBuf>,
+    /// With --get: an older version of its file, e.g. 1 (the ones --replaces kept).
+    #[arg(long, requires = "get")]
+    pub version: Option<i64>,
     /// What it is, in a few words, e.g. "Morning report, 12 Nov".
     #[arg(long, default_value = "")]
     pub name: String,
@@ -819,8 +840,12 @@ pub struct NoteArgs {
 /// Uploads a file as a note of the project.
 pub fn note(config_path: &Path, a: NoteArgs) -> anyhow::Result<()> {
     let client = Client::new(config_path, &a.client)?.with_timeout(std::time::Duration::from_secs(300));
-    let file = std::fs::File::open(&a.file).with_context(|| format!("can't open {}", a.file.display()))?;
-    let filename = a.file.file_name().and_then(|n| n.to_str()).unwrap_or("note").to_owned();
+    if let Some(id) = &a.get {
+        return note_get(&client, id, a.out.as_deref(), a.version);
+    }
+    let path = a.file.clone().context("give the file to hand in")?;
+    let file = std::fs::File::open(&path).with_context(|| format!("can't open {}", path.display()))?;
+    let filename = path.file_name().and_then(|n| n.to_str()).unwrap_or("note").to_owned();
     let mut q = vec![
         ("name", a.name.clone()),
         ("category", a.category.clone()),
@@ -835,6 +860,41 @@ pub fn note(config_path: &Path, a: NoteArgs) -> anyhow::Result<()> {
     let query = q.iter().map(|(k, v)| format!("{k}={}", url_encode(v))).collect::<Vec<_>>().join("&");
     let res = client.post_file(&format!("/api/notes?{query}"), file)?;
     println!("Uploaded as {}: {}", res["id"].as_str().unwrap_or(""), res["url"].as_str().unwrap_or(""));
+    Ok(())
+}
+
+/// `flow note --get`: a note's file (a text note's text), printed or saved.
+fn note_get(client: &Client, id: &str, out: Option<&Path>, version: Option<i64>) -> anyhow::Result<()> {
+    let (slug, number) = match id.trim().split_once('/') {
+        Some((p, n)) => (p.to_owned(), n.to_owned()),
+        None => {
+            let me = client.get("/api/whoami")?;
+            let p = me["project"].as_str().context("say whose note it is, e.g. imaginarium/N-100")?.to_owned();
+            (p, id.trim().to_owned())
+        }
+    };
+    let number = number.trim_start_matches(['N', 'n', '-']);
+    if number.is_empty() || !number.chars().all(|c| c.is_ascii_digit()) {
+        bail!("a note is named like N-100 (or imaginarium/N-100)");
+    }
+    let mut path = format!("/p/{}/N-{number}/file", url_encode(&slug));
+    if let Some(v) = version {
+        path.push_str(&format!("?v={v}"));
+    }
+    match out {
+        Some(to) => {
+            client
+                .download(&path, to)
+                .with_context(|| format!("{slug}/N-{number}: no such note, or no such version"))?;
+            eprintln!("Saved {slug}/N-{number} as {}", to.display());
+        }
+        None => {
+            let mut stdout = std::io::stdout().lock();
+            client
+                .download_to(&path, &mut stdout)
+                .with_context(|| format!("{slug}/N-{number}: no such note, or no such version"))?;
+        }
+    }
     Ok(())
 }
 

@@ -71,6 +71,30 @@ pub fn version_file(
     Some((path(data_dir, slug, number, &ext, version), ext, name))
 }
 
+/// A file note's file as text, for agents (get_record): the current one (`version` 0) or a kept
+/// older one. None when it isn't text (not UTF-8, or with NUL bytes), whatever its extension.
+pub fn file_text(
+    data_dir: &Path,
+    slug: &str,
+    r: &crate::records::Record,
+    version: i64,
+) -> anyhow::Result<Option<String>> {
+    let ext = r.str("ext");
+    if ext.is_empty() {
+        return Ok(Some(r.body.clone()));
+    }
+    let file = if version == 0 {
+        path(data_dir, slug, r.number, ext, 0)
+    } else {
+        match version_file(data_dir, slug, r.number, &r.data, version) {
+            Some((p, ..)) => p,
+            None => anyhow::bail!("{} has no version {version}", r.short_id()),
+        }
+    };
+    let bytes = std::fs::read(&file).map_err(|e| anyhow::anyhow!("{}'s file can't be read: {e}", r.short_id()))?;
+    Ok(String::from_utf8(bytes).ok().filter(|t| !t.contains('\0')))
+}
+
 /// When a note comes back to the agent: a date ("2026-11-25") or a condition ("when Loro
 /// updates"), as written. Returns (date in ms if it's one, the text).
 pub fn resurface(raw: &str) -> anyhow::Result<(Option<i64>, String)> {

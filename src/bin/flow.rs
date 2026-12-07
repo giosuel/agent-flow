@@ -103,6 +103,7 @@ enum Command {
     Time(cli::TimeArgs),
     /// Hand in a file as a note (agents): a morning report, a plan, an estimate, a benchmark, a
     /// log. `flow note report.md --name "Morning report, 12 Nov" --category "morning report"`.
+    /// `flow note --get N-12` prints a note's file back (`--out <file>` saves it).
     Note(cli::NoteArgs),
     /// Fetch and start a test build (the owner's machines). Without a product, lists the
     /// products; `run <product> list` lists its builds.

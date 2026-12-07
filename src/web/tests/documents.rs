@@ -367,6 +367,28 @@ async fn notes_are_files_or_text_and_come_back() {
     assert!(!call("update_note", json!({"id": "N-3", "state": "resolved"})).await.0, "a reason");
     assert!(call("update_note", json!({"id": "N-3", "state": "resolved", "note": "Loro 1.3 dropped im"})).await.0);
     assert!(!call("update_note", json!({"id": "N-1", "text": "x"})).await.0, "files get a new version instead");
+    // Agents read a file note back (Imaginarium's agent, 2026-12-07): its text with get_record, a
+    // part at a time, the kept version too; a file that isn't text says how to download it.
+    let (ok, r) = call("get_record", json!({"id": "N-1"})).await;
+    assert!(ok, "{r}");
+    assert_eq!(r["file"]["text"], "# Done\n\n- T-4\n- T-5\n", "{r}");
+    assert_eq!(r["file"]["lines"], 4);
+    let (_, r) = call("get_record", json!({"id": "N-1", "offset": 3, "limit": 1})).await;
+    assert_eq!((r["file"]["text"].as_str(), r["file"]["next_offset"].as_i64()), (Some("- T-4\n"), Some(4)), "{r}");
+    let (_, r) = call("get_record", json!({"id": "N-1", "version": 1})).await;
+    assert_eq!(r["file"]["text"], "# Done\n\n- T-4\n", "{r}");
+    assert!(!call("get_record", json!({"id": "N-1", "version": 7})).await.0, "no such version");
+    let res = up("name=Pic&category=x&filename=pic.png", b"\x89PNG\0\0").await;
+    let pic = res.json::<Value>().await.unwrap()["id"].as_str().unwrap().to_owned();
+    let (_, r) = call("get_record", json!({"id": pic})).await;
+    assert!(
+        r["file"]["text"].is_null()
+            && r["file"]["download"].as_str().unwrap().starts_with("flow note --get vinculum/N-"),
+        "{r}"
+    );
+    // flow note --get reads it with the project's token, as the route allows.
+    let f = s.http.get(s.url("/p/vinculum/N-1/file")).bearer_auth(&token).send().await.unwrap();
+    assert_eq!(f.text().await.unwrap(), "# Done\n\n- T-4\n- T-5");
 
     let cookie = s.owner_cookie().await;
     // Its History (the owner, 2026-11-18): one short line per change, the file it replaced linked,
@@ -457,7 +479,7 @@ async fn notes_are_files_or_text_and_come_back() {
     assert!(
         up("name=Dev%20log&category=test%20log&filename=dev.log", b"a INFO x\nb WARN y\n").await.status().is_success()
     );
-    let log = owner_page(&s, &cookie, "/p/vinculum/N-6").await;
+    let log = owner_page(&s, &cookie, "/p/vinculum/N-7").await; // after the picture, N-6
     assert!(
         log.contains(r#"<span class="cv-n">2</span><span class="cv-t">b <span class="lv-warn">WARN</span> y</span>"#),
         "{log}"
