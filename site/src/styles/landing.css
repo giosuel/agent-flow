@@ -20,11 +20,23 @@ img { max-width: 100%; }
 
 /* ------------------------------------------------------------ The ground */
 .bg { position: fixed; inset: 0; z-index: -1; pointer-events: none; }
+.bg::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background-image:
+    linear-gradient(to right, rgba(255, 255, 255, 0.035) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(255, 255, 255, 0.035) 1px, transparent 1px);
+  background-size: 40px 40px;
+  mask-image: radial-gradient(ellipse 90% 70% at 50% 0%, #000 30%, transparent 85%);
+}
 .bg::after {
   content: '';
   position: absolute;
   inset: 0;
-  background: radial-gradient(1100px 420px at 50% -12%, rgba(167, 139, 250, 0.09), transparent 70%);
+  background:
+    radial-gradient(900px 520px at 78% -8%, rgba(167, 139, 250, 0.20), transparent 70%),
+    radial-gradient(700px 480px at 8% 12%, rgba(76, 61, 138, 0.22), transparent 70%);
 }
 
 /* ------------------------------------------------------------ Nav */
@@ -77,20 +89,59 @@ section { position: relative; }
 
 /* ------------------------------------------------------------ Hero */
 .hero { padding: clamp(36px, 6vw, 88px) 0 clamp(40px, 5vw, 72px); }
-.hero h1 {
-  max-width: 16ch;
-  text-wrap: balance;
-  font-size: clamp(40px, 5.4vw, 84px);
-  line-height: 1.02;
-  letter-spacing: -0.04em;
-  font-weight: 600;
-  color: var(--ink);
+.hero-in { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr); gap: clamp(24px, 4vw, 72px); align-items: center; }
+.pill {
+  display: inline-flex; align-items: center; gap: 10px; max-width: 100%;
+  padding: 6px 14px 6px 6px; border-radius: var(--r-pill);
+  border: 1px solid var(--accent-line); background: rgba(28, 21, 48, 0.6);
+  color: var(--accent-chip-ink); font-size: var(--fs-sub); text-decoration: none;
 }
-.hero .lead { margin-top: 26px; max-width: 64ch; font-size: clamp(17px, 1.45vw, 21px); line-height: 1.55; color: var(--ink2); }
+.pill:hover { color: var(--ink); border-color: var(--accent); }
+.pill .tag { background: var(--accent); color: var(--on-accent); font-weight: 600; }
+.pill .i { width: 14px; height: 14px; }
+.hero h1 {
+  margin-top: 28px;
+  text-wrap: balance;
+  font-size: clamp(44px, 6.6vw, 104px);
+  line-height: 0.98;
+  letter-spacing: -0.045em;
+  font-weight: 600;
+  background: linear-gradient(180deg, #fff 30%, #C9BFEA 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+.hero h1 em { font-style: normal; background: linear-gradient(90deg, var(--accent-ink), var(--accent) 60%, #8B6CF6); -webkit-background-clip: text; background-clip: text; color: transparent; }
+.hero .lead { margin-top: 26px; max-width: 58ch; font-size: clamp(17px, 1.45vw, 21px); line-height: 1.55; color: var(--ink2); }
+.hero .lead strong { color: var(--ink); font-weight: 500; }
 .cta { display: flex; flex-wrap: wrap; gap: var(--sp-3); margin-top: 34px; }
 .cta .btn { min-height: 48px; padding: 0 22px; font-size: 16px; }
-.hero-note { margin-top: 16px; font-size: var(--fs-sub); color: var(--muted); }
-.specs { margin-top: 28px; font-size: var(--fs-sub); color: var(--muted); }
+.cta .btn:not(.secondary) { box-shadow: 0 10px 40px -12px rgba(167, 139, 250, 0.8); }
+.specs { display: flex; flex-wrap: wrap; gap: 8px 22px; margin: 34px 0 0; padding: 0; list-style: none; font: 500 12px/1.4 var(--mono); letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
+.specs li { display: inline-flex; align-items: center; gap: 8px; }
+.specs li::before { content: ''; width: 5px; height: 5px; background: var(--accent); border-radius: 1px; box-shadow: 0 0 8px var(--accent); }
+
+/* The emblem: the logo in a dial, with the three parties around it */
+.emblem { position: relative; width: min(560px, 100%); margin-inline: auto; aspect-ratio: 1; }
+.emblem svg { width: 100%; height: 100%; overflow: visible; }
+.emblem .ring-a { transform-origin: 280px 280px; animation: spin 140s linear infinite; }
+.emblem .ring-b { transform-origin: 280px 280px; animation: spin 90s linear infinite reverse; }
+.emblem .spoke { stroke: var(--line); stroke-width: 1.2; }
+.emblem .pulse { stroke: var(--accent-ink); stroke-width: 2.4; stroke-linecap: round; stroke-dasharray: 10 400; filter: drop-shadow(0 0 4px var(--accent)); animation: dash 3.2s linear infinite; }
+.emblem .pulse.out { animation-direction: reverse; stroke: var(--ok-ink); filter: drop-shadow(0 0 4px var(--ok)); }
+.emblem .pulse.d1 { animation-delay: -1.1s; }
+.emblem .pulse.d2 { animation-delay: -2.2s; }
+.emblem .node rect { fill: var(--panel); stroke: var(--border); }
+.emblem .node .t { font: 600 13px var(--mono); letter-spacing: 0.12em; fill: var(--ink); }
+.emblem .node .s { font: 400 11px var(--mono); fill: var(--muted); }
+.emblem .node .led { fill: var(--ok); }
+.emblem .core-glow { animation: breathe 5s ease-in-out infinite; transform-origin: 280px 280px; }
+@keyframes dash { from { stroke-dashoffset: 410; } to { stroke-dashoffset: 0; } }
+@keyframes breathe { 50% { opacity: 0.55; transform: scale(0.94); } }
+@media (max-width: 1100px) {
+  .hero-in { grid-template-columns: minmax(0, 1fr); }
+  .emblem { display: none; }
+}
 
 /* ------------------------------------------------------------ The line: the console */
 .line-sec { padding-top: 8px; }
@@ -500,6 +551,7 @@ section { position: relative; }
 .rv.seen { opacity: 1; transform: none; }
 .no-js .rv { opacity: 1; transform: none; }
 
+@keyframes spin { to { transform: rotate(360deg); } }
 
 /* ------------------------------------------------------------ Reduced motion: everything holds still */
 @media (prefers-reduced-motion: reduce) {
