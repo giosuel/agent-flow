@@ -1,0 +1,10 @@
+# Our own instance's backup (scripts/backup.py); not in AgentFlow's packages. Installed by
+# scripts/install.sh as a systemd user unit with agentflow-backup.timer.
+[Unit]
+Description=Back up AgentFlow's database and files
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/agentflow-backup
+Nice=10
+IOSchedulingClass=idle
