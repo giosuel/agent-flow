@@ -192,7 +192,9 @@ description. Upload with `flow screenshot`.
 ## Records
 
 ### `get_record`
-One record in full: fields, the owner's words or answer, links, and its history.
+One record in full: fields, the owner's words or answer, links, and its history. A note handed in
+as a file comes with its text under `file`, 2,000 lines at a time (`offset` for the next part,
+`version` for an older one); a file that isn't text says how to download it.
 
 ### `find_records`
 Find records by project (or `"all"`), kind, state, milestone, tag, words, or changed since a date.

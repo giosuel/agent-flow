@@ -44,6 +44,7 @@ the same with every option.
 | `flow wait [--record Q-12] [--minutes 480]` | Block until something happens in the project, print it and exit (2 on timeout). Run it in the background. |
 | `flow screenshot <file> --name N --category C` | Upload a screenshot: PNG, JPEG or WebP up to 10 MB. `--description`, `--record T-12`, `--design-url`, `--state`. |
 | `flow note <file> --name N --category C` | Hand in a file as a note, up to 25 MB. `--record`, `--resurface`, `--replaces N-6`. |
+| `flow note --get N-12` | Print a note's file (a text note's text); `--out <file>` saves it, `--version 1` an older one, `imaginarium/N-12` another project's. |
 | `flow time [--on T-12] -- <command>` | Run a command and log its wall time, CPU and peak memory on a task, step or PR. Exits with the command's code. |
 | `flow remote --name "…" [--fetch path] -- <command>` | Run a build or test on a build server and stream its output. See [Build servers](/docs/build-servers/). |
 | `flow contribute pr\|issue\|comment\|commits` | Draft a contribution for someone else's repository. See [Contributions](/docs/concepts/contributions/). |

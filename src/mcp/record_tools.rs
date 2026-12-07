@@ -394,6 +394,38 @@ pub struct Link {
 pub struct GetRecord {
     /// e.g. "D-22" or "vinculum/D-22"
     pub id: String,
+    /// For a note handed in as a file: the first line of its text to return, counting from 1.
+    pub offset: Option<usize>,
+    /// For a note's file: how many lines (up to 2,000, the default).
+    pub limit: Option<usize>,
+    /// For a note's file: an older version (as `flow note --replaces` kept them), e.g. 1.
+    pub version: Option<i64>,
+}
+
+/// Lines of a note's file get_record returns at once, and the most text (bytes) in them.
+const FILE_LINES: usize = 2000;
+const FILE_BYTES: usize = 200 * 1024;
+
+/// Part of a note's file: lines from `offset` (counting from 1), at most `limit` of them and
+/// FILE_BYTES in all, with where the next part starts when there's more.
+fn file_part(text: &str, offset: usize, limit: usize) -> Value {
+    let lines: Vec<&str> = text.lines().collect();
+    let from = offset.max(1).min(lines.len().max(1));
+    let mut out = String::new();
+    let mut end = from - 1;
+    for l in lines.iter().skip(from - 1).take(limit.clamp(1, FILE_LINES)) {
+        if !out.is_empty() && out.len() + l.len() + 1 > FILE_BYTES {
+            break;
+        }
+        out.push_str(l);
+        out.push('\n');
+        end += 1;
+    }
+    let mut v = json!({"text": out, "lines": lines.len(), "from": from, "to": end});
+    if end < lines.len() {
+        v["next_offset"] = (end + 1).into();
+    }
+    v
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -1890,7 +1922,11 @@ impl FlowMcp {
         self.finish(&actor, "link", Action::Write, outcome).await
     }
 
-    #[tool(description = "One record in full: fields, the owner's words or answer, links, and its history.")]
+    #[tool(
+        description = "One record in full: fields, the owner's words or answer, links, and its history. A note handed \
+        in as a file comes with its text under `file` (2,000 lines at a time: `offset` for the next part, `version` for \
+        an older one); a file that isn't text says how to download it (`flow note --get N-12 --out <file>`)."
+    )]
     async fn get_record(
         &self,
         Extension(parts): Extension<Parts>,
@@ -1898,6 +1934,7 @@ impl FlowMcp {
     ) -> Result<CallToolResult, ErrorData> {
         let actor = actor_of(&parts);
         let a = actor.clone();
+        let dd = self.state.config.data_dir();
         let outcome = self
             .state
             .db
@@ -1922,6 +1959,19 @@ impl FlowMcp {
                 reply["updated_at"] = fmt_utc(r.updated_at).into();
                 reply["links"] = links.into();
                 reply["history"] = history.into();
+                // A note handed in as a file: its text, a part at a time (handovers, reports and
+                // plans are written to be read back; Imaginarium's agent, 2026-12-07).
+                if r.kind == Kind::Note && !r.str("ext").is_empty() {
+                    let v = p.version.unwrap_or(0).max(0);
+                    reply["file"] = match crate::notes::file_text(&dd, &r.project, &r, v)? {
+                        Some(text) => file_part(&text, p.offset.unwrap_or(1), p.limit.unwrap_or(FILE_LINES)),
+                        None => json!({"text": null, "why": "it isn't a text file",
+                            "download": format!("flow note --get {}/N-{} --out <file>", r.project, r.number)}),
+                    };
+                    if v > 0 {
+                        reply["file"]["version"] = v.into();
+                    }
+                }
                 Ok(Outcome::new(reply).summary(format!("get_record {}", r.ref_id)).project(r.project.clone()).target(r.ref_id))
             })
             .await;
