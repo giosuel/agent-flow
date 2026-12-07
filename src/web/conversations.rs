@@ -342,12 +342,12 @@ async fn page(
     let sql_terms = q_terms.clone();
     let (pairs, subs, hits, names) = state
         .db
-        .call(move |c| {
+        .run(async move |c| {
             let names: HashMap<i64, (String, String)> =
-                crate::projects::sync::list(c)?.into_iter().map(|p| (p.id, (p.name, p.slug))).collect();
-            let pairs = sessionlog::sync::session_threads(c, 1000)?;
-            let subs = sessionlog::sync::subagent_threads(c, None, 5000)?;
-            let hits = if sql_terms.is_empty() { None } else { Some(sessionlog::sync::search(c, &sql_terms)?) };
+                crate::projects::list(c).await?.into_iter().map(|p| (p.id, (p.name, p.slug))).collect();
+            let pairs = sessionlog::session_threads(c, 1000).await?;
+            let subs = sessionlog::subagent_threads(c, None, 5000).await?;
+            let hits = if sql_terms.is_empty() { None } else { Some(sessionlog::search(c, &sql_terms).await?) };
             Ok((pairs, subs, hits, names))
         })
         .await?;
@@ -471,7 +471,7 @@ async fn page(
         }
         if let Some(t) = sel_key.and_then(|k| shown.iter().find(|t| t.key == k).copied()) {
             let key = t.key.clone();
-            let msgs = state.db.call(move |c| sessionlog::sync::messages(c, &key)).await?;
+            let msgs = state.db.run(async move |c| sessionlog::messages(c, &key).await).await?;
             let convs = split(msgs);
             // Links from here name the pair, also when it was shown as the newest.
             let hs = h.with(|x| x.t = t.key.clone());
@@ -538,8 +538,12 @@ async fn page(
             let keys: Vec<String> = runs.iter().rev().map(|t| t.key.clone()).collect();
             let convs = state
                 .db
-                .call(move |c| {
-                    keys.iter().map(|k| sessionlog::sync::messages(c, k)).collect::<anyhow::Result<Vec<_>>>()
+                .run(async move |c| {
+                    let mut convs = Vec::new();
+                    for k in &keys {
+                        convs.push(sessionlog::messages(c, k).await?);
+                    }
+                    anyhow::Ok(convs)
                 })
                 .await?;
             let first = runs[0];
@@ -942,7 +946,7 @@ fn selected_view(
 async fn link_messages(state: &AppState, sel: &mut Selected) -> AppResult<()> {
     let texts: Vec<&str> = sel.messages.iter().map(|m| m.body.as_str()).collect();
     let ids = markdown::Ids::of(Some(sel.slug.as_str()).filter(|s| !s.is_empty()), &texts);
-    let mentions = state.db.call(move |c| ids.load(c)).await?;
+    let mentions = state.db.run(async move |c| ids.load(c).await).await?;
     for m in &mut sel.messages {
         m.body_html = mentions.html(&m.body);
     }

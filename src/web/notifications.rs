@@ -67,7 +67,7 @@ struct Panel {
 async fn panel(State(state): State<AppState>, Extension(actor): Extension<Actor>) -> AppResult<Response> {
     actor.require_owner()?;
     let person = actor.person().unwrap_or(0);
-    let items = state.db.call(move |c| crate::notifications::sync::list(c, person, 100)).await?;
+    let items = state.db.run(async move |c| crate::notifications::list(c, person, 100).await).await?;
     let upto = items.iter().map(|i| i.at).max().unwrap_or(0);
     let (fresh, earlier) = rows(items).into_iter().partition(|r| r.unread);
     render(Panel { fresh, earlier, upto })
@@ -94,6 +94,6 @@ async fn read(
     actor.require_owner()?;
     let me = actor.person().unwrap_or(0);
     let until = q.upto.unwrap_or(i64::MAX);
-    let n = state.db.call(move |c| crate::notifications::sync::mark_read(c, me, until)).await?;
+    let n = state.db.run(async move |c| crate::notifications::mark_read(c, me, until).await).await?;
     Ok(Json(serde_json::json!({"read": n})).into_response())
 }

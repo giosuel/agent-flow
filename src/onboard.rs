@@ -9,7 +9,6 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
-use rusqlite::Connection;
 
 use crate::auth::{self, TokenKind};
 use crate::projects::{self, NewMilestone, ProjectPatch};
@@ -91,8 +90,9 @@ pub struct Taken {
 }
 
 impl Taken {
-    pub fn load(conn: &Connection, config: &crate::config::Config) -> anyhow::Result<Self> {
-        let mut dirs: Vec<(PathBuf, String)> = projects::sync::list(conn)?
+    pub async fn load(conn: &mut Conn, config: &crate::config::Config) -> anyhow::Result<Self> {
+        let mut dirs: Vec<(PathBuf, String)> = projects::list(conn)
+            .await?
             .into_iter()
             .filter(|p| !p.checkout.trim().is_empty())
             .map(|p| (expand_home(p.checkout.trim()), format!("{}'s checkout", p.name)))

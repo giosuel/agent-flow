@@ -710,13 +710,13 @@ async fn a_used_username_isnt_given_to_someone_else() {
         let e = set_profile(c, x, "mira", "x@x.org", "fox").expect_err("a removed person's name");
         assert!(format!("{e:#}").contains("was someone's name here before"), "{e:#}");
         assert!(crate::projects::sync::create(c, "mira", "Mira", "t").is_err(), "a project named like her");
-        // Old names still read as hers.
-        let names = crate::people::Names::load(c, Some(admin))?;
-        assert!(names.is_person("mira") && names.is_person("mira-k"));
         Ok(())
     })
     .await
     .unwrap();
+    // Old names still read as hers.
+    let names = s.db.run(async move |c| crate::people::Names::load(c, Some(admin)).await).await.unwrap();
+    assert!(names.is_person("mira") && names.is_person("mira-k"));
 }
 
 /// A token can't be named like a person: its writes would read as theirs (the second review).

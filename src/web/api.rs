@@ -48,16 +48,13 @@ async fn timing(
     let a = actor.clone();
     let res = state
         .db
-        .call(move |c| {
-            let project = crate::mcp::target_project(c, &a, None, true)?;
-            let on = crate::times::sync::resolve_on(
-                c,
-                project.id,
-                &project.slug,
-                Some(b.on.as_str()).filter(|o| !o.is_empty()),
-            )?;
+        .run(async move |c| {
+            let project = crate::mcp::target_project(c, &a, None, true).await?;
+            let on =
+                crate::times::resolve_on(c, project.id, &project.slug, Some(b.on.as_str()).filter(|o| !o.is_empty()))
+                    .await?;
             let place = if b.place.trim().is_empty() { "here" } else { b.place.as_str() };
-            crate::times::sync::add(
+            crate::times::add(
                 c,
                 project.id,
                 &on,
@@ -73,6 +70,7 @@ async fn timing(
                 },
                 &a.name(),
             )
+            .await
         })
         .await;
     match res {
@@ -108,9 +106,9 @@ async fn news(
     };
     let result = state
         .db
-        .call(move |c| match q.again {
-            Some(min) if min > 0 => waiting::sync::news_again(c, project_id, &slug, min * 60_000),
-            _ => waiting::sync::read_news(c, project_id, &slug),
+        .run(async move |c| match q.again {
+            Some(min) if min > 0 => waiting::news_again(c, project_id, &slug, min * 60_000).await,
+            _ => waiting::read_news(c, project_id, &slug).await,
         })
         .await;
     match result {
@@ -152,10 +150,10 @@ async fn hello(
     let source = b.source.trim().to_owned();
     let res = state
         .db
-        .call(move |c| {
-            let project = crate::mcp::target_project(c, &a, None, true)?;
+        .run(async move |c| {
+            let project = crate::mcp::target_project(c, &a, None, true).await?;
             if b.part == "doc" {
-                let d = crate::projectdoc::sync::get(c, project.id)?;
+                let d = crate::projectdoc::get(c, project.id).await?;
                 let edited = if d.rev > 0 {
                     format!("{} by {} ({})", crate::util::fmt_utc(d.updated_at), d.author, d.what)
                 } else {
@@ -171,8 +169,8 @@ async fn hello(
                 effort: keep(b.effort, &project.agent.effort),
                 brief: false,
             };
-            let mut reply = crate::mcp::hello_reply(c, &project, &p, &token_dir)?;
-            let news = waiting::sync::read_news(c, project.id, &project.slug)?;
+            let mut reply = crate::mcp::hello_reply(c, &project, &p, &token_dir).await?;
+            let news = waiting::read_news(c, project.id, &project.slug).await?;
             reply["news"] = news.iter().map(waiting::news_json).collect::<Vec<_>>().into();
             Ok((reply, Some(p.session), project.slug))
         })
@@ -250,7 +248,7 @@ async fn wait(
     let record_ref = match q.record.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
         Some(r) => {
             let (r, s) = (r.to_owned(), slug.clone());
-            match state.db.call(move |c| records::sync::find_str(c, &r, Some(&s))).await {
+            match state.db.run(async move |c| records::find_str(c, &r, Some(&s)).await).await {
                 Ok(rec) => Some(rec.ref_id),
                 Err(e) => return (StatusCode::NOT_FOUND, Json(json!({"error": format!("{e:#}")}))).into_response(),
             }
@@ -262,15 +260,15 @@ async fn wait(
         let (s, r) = (slug.clone(), record_ref.clone());
         let found = state
             .db
-            .call(move |c| {
-                let mut events = waiting::sync::unread(c, project_id, &s)?;
+            .run(async move |c| {
+                let mut events = waiting::unread(c, project_id, &s).await?;
                 if let Some(r) = &r
                     && !events.iter().any(|e| e.record.as_deref() == Some(r))
                 {
                     events.clear();
                 }
                 if let Some(last) = events.last() {
-                    waiting::sync::set_cursor(c, project_id, last.seq)?;
+                    waiting::set_cursor(c, project_id, last.seq).await?;
                 }
                 Ok(events)
             })

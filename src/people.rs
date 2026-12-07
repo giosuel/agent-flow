@@ -4,7 +4,6 @@
 //! and records stay shared, and what each person does is recorded with their username.
 
 use anyhow::{Context, bail};
-use rusqlite::Connection;
 use serde::Serialize;
 use webauthn_rs::prelude::Uuid;
 
@@ -260,16 +259,17 @@ pub struct Names {
 }
 
 impl Names {
-    pub fn load(conn: &Connection, me: Option<i64>) -> anyhow::Result<Names> {
-        let everyone = sync::list(conn)?;
+    pub async fn load(conn: &mut Conn, me: Option<i64>) -> anyhow::Result<Names> {
+        let everyone = list(conn).await?;
         let admin = everyone.iter().find(|p| p.admin).map(|p| p.name()).unwrap_or_else(|| "the admin".into());
-        let mut people: std::collections::HashMap<String, (i64, String)> = conn
-            .prepare(
-                "SELECT n.name, p.id, p.icon FROM people_names n JOIN people p ON p.id = n.person_id
-                 UNION SELECT username, id, icon FROM people WHERE username IS NOT NULL",
-            )?
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, (r.get(1)?, r.get(2)?))))?
-            .collect::<Result<_, _>>()?;
+        let mut people: std::collections::HashMap<String, (i64, String)> = std::collections::HashMap::new();
+        for r in q!("SELECT n.name, p.id, p.icon FROM people_names n JOIN people p ON p.id = n.person_id
+             UNION SELECT username, id, icon FROM people WHERE username IS NOT NULL")
+        .rows(conn)
+        .await?
+        {
+            people.insert(r.get::<String>(0)?, (r.get(1)?, r.get(2)?));
+        }
         // The stand-ins of people who haven't picked a name yet.
         for p in everyone {
             people.entry(p.name()).or_insert((p.id, p.icon));
@@ -470,12 +470,13 @@ mod tests {
             let (_, poll) =
                 crate::approvals::sync::create(c, "connect", &serde_json::json!({}), "m", "viber@mothman", None)?;
             // Results the terminal hasn't fetched yet: a token goes, a project added stays done.
-            let unfetched = |c: &Connection, action: &str, args: serde_json::Value| -> anyhow::Result<String> {
-                let (code, poll) = crate::approvals::sync::create(c, action, &args, "m", "viber@old", None)?;
-                let ap = crate::approvals::sync::decide(c, &code, true, Some(a))?;
-                crate::approvals::sync::finish(c, ap.id, &Ok(serde_json::json!({"made": "x"})))?;
-                Ok(poll)
-            };
+            let unfetched =
+                |c: &rusqlite::Connection, action: &str, args: serde_json::Value| -> anyhow::Result<String> {
+                    let (code, poll) = crate::approvals::sync::create(c, action, &args, "m", "viber@old", None)?;
+                    let ap = crate::approvals::sync::decide(c, &code, true, Some(a))?;
+                    crate::approvals::sync::finish(c, ap.id, &Ok(serde_json::json!({"made": "x"})))?;
+                    Ok(poll)
+                };
             let token = unfetched(c, "token_create", serde_json::json!({"kind": "admin", "name": "helper"}))?;
             let added = unfetched(c, "project_add", serde_json::json!({"slug": "newp", "name": "New"}))?;
             reset_admin(c, a)?;

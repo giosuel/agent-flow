@@ -8,7 +8,6 @@ use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Form, Router};
-use rusqlite::{Connection, OptionalExtension};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -18,7 +17,9 @@ use crate::activity::{self, Action, Entry, Via};
 use crate::auth::Actor;
 use crate::markdown;
 use crate::projects::{self, Milestone, Project};
+use crate::q;
 use crate::records::{self, Kind, Record};
+use crate::sql::Conn;
 use crate::tz::Tz;
 use crate::util::{ago, now_ms};
 
@@ -88,18 +89,18 @@ async fn save_settings(
     let server = f.build_server.trim().to_owned();
     let result = state
         .db
-        .call(move |c| {
+        .run(async move |c| {
             // All or nothing (NEW-3, 03-6): a check that refuses leaves every field as it was.
-            let tx = c.transaction()?;
-            let p = projects::sync::require(&tx, &s)?;
-            let new_server = crate::remote::sync::project_server(&tx, p.id)?.unwrap_or_default() != server;
+            let mut tx = crate::sql::tx(c).await?;
+            let p = projects::require(&mut tx, &s).await?;
+            let new_server = crate::remote::project_server(&mut tx, p.id).await?.unwrap_or_default() != server;
             if new_server
                 && !server.is_empty()
-                && !crate::remote::sync::load_servers(&tx)?.iter().any(|b| b.name == server)
+                && !crate::remote::load_servers(&mut tx).await?.iter().any(|b| b.name == server)
             {
                 return Ok(Err("server"));
             }
-            let mut changed = match projects::sync::update(&tx, p.id, &patch, &who) {
+            let mut changed = match projects::update(&mut tx, p.id, &patch, &who).await {
                 Ok(changed) => changed,
                 Err(e) if format!("{e:#}").contains("build") || format!("{e:#}").contains("product") => {
                     return Ok(Err("product"));
@@ -107,10 +108,10 @@ async fn save_settings(
                 Err(e) => return Err(e),
             };
             if new_server {
-                crate::remote::sync::set_project_server(&tx, p.id, &server)?;
+                crate::remote::set_project_server(&mut tx, p.id, &server).await?;
                 changed.push("build server");
             }
-            tx.commit()?;
+            tx.commit().await?;
             Ok(Ok(changed))
         })
         .await;
@@ -143,9 +144,9 @@ async fn settings_refused(
     let s = slug.to_owned();
     let (p, servers) = state
         .db
-        .call(move |c| {
-            let p = projects::sync::require(c, &s)?;
-            let servers = crate::remote::sync::load_servers(c)?.into_iter().map(|b| b.name).collect::<Vec<_>>();
+        .run(async move |c| {
+            let p = projects::require(c, &s).await?;
+            let servers = crate::remote::load_servers(c).await?.into_iter().map(|b| b.name).collect::<Vec<_>>();
             Ok((p, servers))
         })
         .await?;
@@ -199,9 +200,9 @@ async fn set_status(
     let (s, st, who) = (slug.clone(), f.status.clone(), actor.name());
     let name = state
         .db
-        .call(move |c| {
-            let p = projects::sync::require(c, &s)?;
-            projects::sync::update(c, p.id, &projects::ProjectPatch { status: Some(st), ..Default::default() }, &who)?;
+        .run(async move |c| {
+            let p = projects::require(c, &s).await?;
+            projects::update(c, p.id, &projects::ProjectPatch { status: Some(st), ..Default::default() }, &who).await?;
             Ok(p.name)
         })
         .await?;
@@ -243,9 +244,9 @@ async fn settings_page(
     actor.require_owner()?;
     let (p, edit) = state
         .db
-        .call(move |c| {
-            let p = projects::sync::require(c, &slug)?;
-            let edit = edit_view(c, &p)?;
+        .run(async move |c| {
+            let p = projects::require(c, &slug).await?;
+            let edit = edit_view(c, &p).await?;
             Ok((p, edit))
         })
         .await?;
@@ -262,10 +263,10 @@ async fn settings_page(
     })
 }
 
-fn edit_view(c: &Connection, p: &Project) -> anyhow::Result<EditView> {
+async fn edit_view(c: &mut Conn, p: &Project) -> anyhow::Result<EditView> {
     Ok(EditView {
-        build_server: crate::remote::sync::project_server(c, p.id)?.unwrap_or_default(),
-        servers: crate::remote::sync::load_servers(c)?.into_iter().map(|b| b.name).collect(),
+        build_server: crate::remote::project_server(c, p.id).await?.unwrap_or_default(),
+        servers: crate::remote::load_servers(c).await?.into_iter().map(|b| b.name).collect(),
         name: p.name.clone(),
         description: p.description.clone(),
         repo: p.repo.clone(),
@@ -321,9 +322,9 @@ async fn setup_code(
     let me = actor.clone();
     let (p, code) = state
         .db
-        .call(move |c| {
-            let p = projects::sync::require(c, &s)?;
-            let code = crate::onboard::sync::new_setup_code(c, p.id, &me)?;
+        .run(async move |c| {
+            let p = projects::require(c, &s).await?;
+            let code = crate::onboard::new_setup_code(c, p.id, &me).await?;
             Ok((p, code))
         })
         .await?;
@@ -379,15 +380,20 @@ fn current_milestone(ms: &[Milestone]) -> Option<&Milestone> {
 }
 
 /// What waits on the owner per project, as the nav's count has it: open questions and builds to try.
-fn waiting_counts(c: &Connection) -> anyhow::Result<HashMap<i64, (i64, i64)>> {
-    let mut stmt = c.prepare(
-        "SELECT project_id,
+async fn waiting_counts(c: &mut Conn) -> anyhow::Result<HashMap<i64, (i64, i64)>> {
+    let rows = q!("SELECT project_id,
                 sum(kind = 'question' AND state = 'open'),
                 sum(kind = 'build' AND state = 'published' AND coalesce(json_extract(data, '$.ready_for_feedback'), 0))
-         FROM records WHERE kind IN ('question', 'build') GROUP BY project_id",
-    )?;
-    let rows = stmt.query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?;
-    Ok(rows.collect::<Result<_, _>>()?)
+         FROM records WHERE kind IN ('question', 'build') GROUP BY project_id")
+    .rows(c)
+    .await
+    .map(|v| {
+        v.into_iter().map(|r| -> anyhow::Result<_> {
+            let r = &r;
+            Ok((r.get(0)?, (r.get(1)?, r.get(2)?)))
+        })
+    })?;
+    rows.collect::<Result<_, _>>()
 }
 
 fn plural(n: i64, one: &str, many: &str) -> String {
@@ -449,11 +455,11 @@ async fn list(
         week_days.iter().take(7).map(|&t| tz.full(t).get(..10).unwrap_or("").to_owned()).collect();
     let cards: Vec<ProjectCard> = state
         .db
-        .call(move |c| {
-            let counts = waiting_counts(c)?;
+        .run(async move |c| {
+            let counts = waiting_counts(c).await?;
             let mut cards = Vec::new();
-            for p in projects::sync::list(c)? {
-                let ms = projects::sync::milestones(c, p.id)?;
+            for p in projects::list(c).await? {
+                let ms = projects::milestones(c, p.id).await?;
                 let online = p.agent.online(now);
                 let facts: Vec<String> = Vec::new();
                 // The milestones around the current one, and how far it is.
@@ -484,7 +490,7 @@ async fn list(
                         let ids: Vec<i64> = std::iter::once(m.id)
                             .chain(ms.iter().filter(|s| s.parent_id == Some(m.id)).map(|s| s.id))
                             .collect();
-                        let tasks = records::sync::query(
+                        let tasks = records::query(
                             c,
                             &records::Query {
                                 project_id: Some(p.id),
@@ -493,7 +499,8 @@ async fn list(
                                 limit: 0,
                                 ..Default::default()
                             },
-                        )?;
+                        )
+                        .await?;
                         let done = tasks.iter().filter(|t| t.state == "done").count();
                         let step = ms.iter().find(|s| s.parent_id == Some(m.id) && s.state == "active");
                         let line = match (step, tasks.len()) {
@@ -510,22 +517,24 @@ async fn list(
                 if questions > 0 {
                     waits.push((super::tone::tone("open"), plural(questions, "question", "questions")));
                 }
-                let merges = crate::prs::sync::merge_order(c, p.id)?
+                let merges = crate::prs::merge_order(c, p.id)
+                    .await?
                     .iter()
                     .filter(|o| o.after.is_none() && crate::prs::ready_in_order(o).is_ok())
                     .count() as i64;
                 if merges > 0 {
                     waits.push((super::tone::tone("ready"), format!("{merges} to merge")));
                 }
-                let to_test = crate::totest::sync::open_count(c, p.id)?;
+                let to_test = crate::totest::open_count(c, p.id).await?;
                 if to_test > 0 {
                     waits.push((super::tone::tone("to test"), format!("{to_test} to test")));
                 }
-                let last = records::sync::recent_events(c, Some(p.id), 1)?
+                let last = records::recent_events(c, Some(p.id), 1)
+                    .await?
                     .first()
                     .map(|e| format!("{} · {}", e.summary, crate::util::ago(e.at, now)))
                     .unwrap_or_default();
-                let week = crate::usage::sync::project_days(c, p.id, &week_days)?;
+                let week = crate::usage::project_days(c, p.id, &week_days).await?;
                 let max = week.iter().copied().max().unwrap_or(0).max(1);
                 let tokens = week
                     .iter()
@@ -734,12 +743,8 @@ pub struct ExtRow {
 /// The overview's "External PRs / issues": drafts first, then those still open, then the rest
 /// (merged, closed, dropped) folded away. The owner, 2026-11-11: "below project agent and above
 /// open questions".
-fn external_rows(c: &Connection, all: &[Record], now: i64) -> anyhow::Result<(Vec<ExtRow>, Vec<ExtRow>)> {
+async fn external_rows(c: &mut Conn, all: &[Record], now: i64) -> anyhow::Result<(Vec<ExtRow>, Vec<ExtRow>)> {
     let week_ago = now - 7 * 24 * 3600 * 1000;
-    let mut news = c.prepare(
-        "SELECT summary FROM events WHERE record_id = ?1 AND kind = 'contribution.updated' AND at > ?2
-         ORDER BY seq DESC LIMIT 1",
-    )?;
     let mut open: Vec<(u8, i64, ExtRow)> = Vec::new();
     let mut done = Vec::new();
     for r in all.iter().filter(|r| r.kind == Kind::Contribution) {
@@ -771,8 +776,14 @@ fn external_rows(c: &Connection, all: &[Record], now: i64) -> anyhow::Result<(Ve
         let row = |chip| ExtRow { icon, title: short(r), sub: own_title.clone(), url: r.url(), chip, review: false };
         match r.state.as_str() {
             "sent" => {
-                let latest: Option<String> =
-                    news.query_row(rusqlite::params![r.id, week_ago], |row| row.get(0)).optional()?;
+                let latest: Option<String> = q!(
+                    "SELECT summary FROM events WHERE record_id = ?1 AND kind = 'contribution.updated' AND at > ?2
+                         ORDER BY seq DESC LIMIT 1",
+                    r.id,
+                    week_ago
+                )
+                .opt_one(c)
+                .await?;
                 // "repo#4: Title: 1 new review (url)" → "1 new review"
                 let chip = latest
                     .as_deref()
@@ -1104,14 +1115,14 @@ async fn project(
     let tz_b = tz.clone();
     let page = state
         .db
-        .call(move |c| {
-            let Some(p) = projects::sync::get(c, &slug)? else { return Ok(None) };
-            let ms = projects::sync::milestones(c, p.id)?;
+        .run(async move |c| {
+            let Some(p) = projects::get(c, &slug).await? else { return Ok(None) };
+            let ms = projects::milestones(c, p.id).await?;
             let all =
-                records::sync::query(c, &records::Query { project_id: Some(p.id), limit: 0, ..Default::default() })?;
+                records::query(c, &records::Query { project_id: Some(p.id), limit: 0, ..Default::default() }).await?;
             let checkout = (p.checkout.trim().to_owned(), p.machine.trim().to_owned());
             Ok(Some((
-                build_project_page(c, p, ms, all, &t, (chosen.as_deref(), chosen_step.as_deref()), now, &tz)?,
+                build_project_page(c, p, ms, all, &t, (chosen.as_deref(), chosen_step.as_deref()), now, &tz).await?,
                 checkout,
             )))
         })
@@ -1155,9 +1166,9 @@ async fn project(
         page.notes = Some(
             state
                 .db
-                .call(move |c| {
-                    let p = projects::sync::require(c, &slug)?;
-                    super::notes::view(c, &slug, p.id, &filter, now)
+                .run(async move |c| {
+                    let p = projects::require(c, &slug).await?;
+                    super::notes::view(c, &slug, p.id, &filter, now).await
                 })
                 .await?,
         );
@@ -1173,9 +1184,9 @@ async fn project(
         page.bview = Some(
             state
                 .db
-                .call(move |c| {
-                    let p = projects::sync::require(c, &slug)?;
-                    super::buildstab::view(c, &slug, p.id, &filter, is_owner, windows_first, now, &tz3)
+                .run(async move |c| {
+                    let p = projects::require(c, &slug).await?;
+                    super::buildstab::view(c, &slug, p.id, &filter, is_owner, windows_first, now, &tz3).await
                 })
                 .await?,
         );
@@ -1194,9 +1205,9 @@ async fn project(
         page.dview = Some(
             state
                 .db
-                .call(move |c| {
-                    let p = projects::sync::require(c, &slug)?;
-                    super::decisions::view(c, &slug, p.id, &filter, now, &tz2, me)
+                .run(async move |c| {
+                    let p = projects::require(c, &slug).await?;
+                    super::decisions::view(c, &slug, p.id, &filter, now, &tz2, me).await
                 })
                 .await?,
         );
@@ -1222,8 +1233,8 @@ async fn project(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_project_page(
-    c: &Connection,
+async fn build_project_page(
+    c: &mut Conn,
     p: Project,
     ms: Vec<Milestone>,
     all: Vec<Record>,
@@ -1233,7 +1244,7 @@ fn build_project_page(
     tz: &Tz,
 ) -> anyhow::Result<ProjectPage> {
     let week_days = tz.days(now, 7);
-    let week = crate::usage::sync::project_days(c, p.id, &week_days)?;
+    let week = crate::usage::project_days(c, p.id, &week_days).await?;
     let online = p.agent.online(now);
     let headline = {
         let mut parts = Vec::new();
@@ -1281,14 +1292,9 @@ fn build_project_page(
     // Open questions that block a task, for "blocked by Q-31" on its card.
     let mut blockers: HashMap<i64, Vec<(String, String)>> = HashMap::new();
     {
-        let mut stmt = c.prepare(
-            "SELECT l.to_id, r.kind, r.number, p.slug FROM links l JOIN records r ON r.id = l.from_id JOIN projects p ON p.id = r.project_id
+        let rows = q!("SELECT l.to_id, r.kind, r.number, p.slug FROM links l JOIN records r ON r.id = l.from_id JOIN projects p ON p.id = r.project_id
              JOIN records t ON t.id = l.to_id
-             WHERE l.relation = 'blocks' AND r.state IN ('open', 'todo', 'doing', 'blocked') AND t.project_id = ?1",
-        )?;
-        let rows = stmt.query_map([p.id], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, String>(3)?))
-        })?;
+             WHERE l.relation = 'blocks' AND r.state IN ('open', 'todo', 'doing', 'blocked') AND t.project_id = ?1", p.id).rows(c).await.map(|v| v.into_iter().map(|r| -> anyhow::Result<_> { let r = &r; Ok((r.get::<i64>(0)?, r.get::<String>(1)?, r.get::<i64>(2)?, r.get::<String>(3)?)) }))?;
         for row in rows {
             let (to, kind, n, slug) = row?;
             if let Ok(k) = Kind::parse(&kind) {
@@ -1333,7 +1339,7 @@ fn build_project_page(
     let plan = tab == "plan";
     let ms_href = |name: &str| plan_href(&p.slug, name, None);
     let top: Vec<&Milestone> = ms.iter().filter(|m| m.parent_id.is_none() && m.archived_at.is_none()).collect();
-    let item = |m: &Milestone| -> anyhow::Result<MsItem> {
+    let item = async |c: &mut Conn, m: &Milestone| -> anyhow::Result<MsItem> {
         let ids = projects::with_steps(&ms, m.id);
         let mine: Vec<&Record> =
             tasks.iter().copied().filter(|t| t.milestone_id.is_some_and(|x| ids.contains(&x))).collect();
@@ -1395,7 +1401,7 @@ fn build_project_page(
             if est > 0 {
                 sub.push(format!("estimated {}", crate::times::fmt_min(est)));
             }
-            let spent = crate::times::sync::times_of(c, &p.slug, &counted, now)?.total_ms;
+            let spent = crate::times::times_of(c, &p.slug, &counted, now).await?.total_ms;
             if spent > 0 {
                 sub.push(format!("{} of agent time", crate::times::fmt_ms(spent)));
             }
@@ -1428,13 +1434,13 @@ fn build_project_page(
     let mut ms_done: Vec<MsItem> = Vec::new();
     let mut ms_list: Vec<MsItem> = Vec::new();
     for m in top.iter().filter(|m| m.state == "closed") {
-        ms_done.push(item(m)?);
+        ms_done.push(item(c, m).await?);
     }
     for m in top.iter().filter(|m| m.state == "active") {
-        ms_list.push(item(m)?);
+        ms_list.push(item(c, m).await?);
     }
     for m in top.iter().filter(|m| !matches!(m.state.as_str(), "active" | "closed")) {
-        ms_list.push(item(m)?);
+        ms_list.push(item(c, m).await?);
     }
     let ms_counts = {
         let active = top.iter().filter(|m| m.state == "active").count();
@@ -1455,7 +1461,7 @@ fn build_project_page(
     let loose_count =
         tasks.iter().filter(|t| t.milestone_id.is_none() && !matches!(t.state.as_str(), "archived")).count();
     // "31 tasks · 25 done · estimated 279 h · 17 h of agent time" for a list of tasks.
-    let totals = |list: &[&Record]| -> anyhow::Result<String> {
+    let totals = async |c: &mut Conn, list: &[&Record]| -> anyhow::Result<String> {
         let n = |st: &str| list.iter().filter(|t| t.state == st).count();
         let mut parts = vec![plural(list.len() as i64, "task", "tasks")];
         if n("done") > 0 {
@@ -1467,13 +1473,13 @@ fn build_project_page(
         if est > 0 {
             parts.push(format!("estimated {}", crate::times::fmt_min(est)));
         }
-        let spent = crate::times::sync::times_of(c, &p.slug, &counted, now)?.total_ms;
+        let spent = crate::times::times_of(c, &p.slug, &counted, now).await?.total_ms;
         if spent > 0 {
             parts.push(format!("{} of agent time", crate::times::fmt_ms(spent)));
         }
         Ok(parts.join(" · "))
     };
-    let build_board = |cur: Option<&Milestone>| -> anyhow::Result<Board> {
+    let build_board = async |c: &mut Conn, cur: Option<&Milestone>| -> anyhow::Result<Board> {
         let steps: Vec<&Milestone> = match cur {
             Some(cur) => ms.iter().filter(|s| s.parent_id == Some(cur.id) && s.archived_at.is_none()).collect(),
             None => Vec::new(),
@@ -1602,7 +1608,7 @@ fn build_project_page(
                 Some(cur) => format!("{} · {}", cur.name, cur.title),
                 None => "Without a milestone".into(),
             },
-            summary: totals(&all_mine)?,
+            summary: totals(c, &all_mine).await?,
             note: if cur.is_none() {
                 "Tasks the agent parked without putting them in a milestone.".into()
             } else {
@@ -1629,8 +1635,8 @@ fn build_project_page(
     };
     let board = match (plan, loose_chosen, current.as_ref()) {
         (false, ..) => None,
-        (true, true, _) => Some(build_board(None)?),
-        (true, false, Some(cur)) => Some(build_board(Some(cur))?),
+        (true, true, _) => Some(build_board(c, None).await?),
+        (true, false, Some(cur)) => Some(build_board(c, Some(cur)).await?),
         (true, false, None) => None,
     };
 
@@ -1689,7 +1695,7 @@ fn build_project_page(
                 url: q.url(),
                 scope: q.milestone.clone().unwrap_or_else(|| "project".into()),
                 asked: format!("asked {}", ago(q.created_at, now)),
-                blocks: crate::waiting::sync::blocks(c, q)?,
+                blocks: crate::waiting::blocks(c, q).await?,
                 title: q.title.clone(),
                 options,
                 more,
@@ -1715,17 +1721,17 @@ fn build_project_page(
     } else {
         Vec::new()
     };
-    let (external, external_done) = external_rows(c, &all, now)?;
+    let (external, external_done) = external_rows(c, &all, now).await?;
     Ok(ProjectPage {
         path: Vec::new(),
-        to_test_open: crate::totest::sync::open_count(c, p.id)?,
-        doc_line: super::projectdoc::short_line(&crate::projectdoc::sync::get(c, p.id)?, now_ms()),
+        to_test_open: crate::totest::open_count(c, p.id).await?,
+        doc_line: super::projectdoc::short_line(&crate::projectdoc::get(c, p.id).await?, now_ms()),
         notes: None,
         dview: None,
         bview: None,
         external,
         external_done,
-        session_url: crate::usage::sync::session_link(c, p.id)?.map(|(u, _)| u),
+        session_url: crate::usage::session_link(c, p.id).await?.map(|(u, _)| u),
         nav: Nav::new(""),
         connect: None,
         slug: p.slug.clone(),
@@ -1742,7 +1748,7 @@ fn build_project_page(
         ms_counts,
         qcards,
         server: if tab == "overview" {
-            crate::remote::sync::project_server(c, p.id)?.unwrap_or_default()
+            crate::remote::project_server(c, p.id).await?.unwrap_or_default()
         } else {
             String::new()
         },
@@ -1794,11 +1800,9 @@ fn build_project_page(
         // The overview counts them for its tab; the Pull requests tab lists them (the owner,
         // 2026-11-18: "lets remove the merge panel from the project dashboard").
         prs_total: if matches!(tab, "overview" | "plan") {
-            c.query_row(
-                "SELECT count(*) FROM records WHERE project_id = ?1 AND kind = 'pr' AND state = 'open'",
-                [p.id],
-                |r| r.get::<_, i64>(0),
-            )? as usize
+            q!("SELECT count(*) FROM records WHERE project_id = ?1 AND kind = 'pr' AND state = 'open'", p.id)
+                .one::<i64>(c)
+                .await? as usize
         } else {
             0
         },
@@ -1806,15 +1810,15 @@ fn build_project_page(
         prs_ready: 0,
         prs_unfollowed: Vec::new(),
         tabs: TABS,
-        prs: if tab == "prs" { super::buttons::pr_lines(c, p.id)? } else { Vec::new() },
+        prs: if tab == "prs" { super::buttons::pr_lines(c, p.id).await? } else { Vec::new() },
         // Releases appear on the overview and the Pull requests tab only.
         releases: if matches!(tab, "overview" | "prs") {
-            super::buttons::release_rows(c, p.id, now)?
+            super::buttons::release_rows(c, p.id, now).await?
         } else {
             Vec::new()
         },
-        tags: if tab == "prs" { super::buttons::tag_lines(c, p.id, &p.repo, tz)?.0 } else { Vec::new() },
-        tags_total: if tab == "prs" { crate::prs::sync::repo_tags(c, p.id, 0)?.1 } else { 0 },
+        tags: if tab == "prs" { super::buttons::tag_lines(c, p.id, &p.repo, tz).await?.0 } else { Vec::new() },
+        tags_total: if tab == "prs" { crate::prs::repo_tags(c, p.id, 0).await?.1 } else { 0 },
         notice: None,
         notice_bad: false,
         next: String::new(),
@@ -1969,10 +1973,18 @@ fn byline(r: &Record, project: &Project, names: &crate::people::Names) -> (bool,
     }
 }
 
+/// The milestone `id` names, if it names one.
+async fn milestone(c: &mut Conn, id: Option<i64>) -> anyhow::Result<Option<Milestone>> {
+    Ok(match id {
+        Some(id) => Some(projects::get_milestone(c, id).await?),
+        None => None,
+    })
+}
+
 /// A milestone's or step's place in Plan: (name, title, address).
-fn plan_place(c: &Connection, slug: &str, id: i64) -> anyhow::Result<(String, String, String)> {
-    let m = projects::sync::get_milestone(c, id)?;
-    let href = match m.parent_id.map(|p| projects::sync::get_milestone(c, p)).transpose()? {
+async fn plan_place(c: &mut Conn, slug: &str, id: i64) -> anyhow::Result<(String, String, String)> {
+    let m = projects::get_milestone(c, id).await?;
+    let href = match milestone(c, m.parent_id).await? {
         Some(parent) => plan_href(slug, &parent.name, Some(&m.name)),
         None => plan_href(slug, &m.name, None),
     };
@@ -2068,7 +2080,7 @@ fn record_tab(kind: Kind) -> Option<&'static str> {
 
 /// A record's path (D-222): Projects / the project / where it lives (a task: Plan, its milestone and
 /// step; others: their tab) / the record.
-fn record_path(c: &Connection, r: &Record, project: &Project) -> anyhow::Result<Vec<super::pages::PathPart>> {
+async fn record_path(c: &mut Conn, r: &Record, project: &Project) -> anyhow::Result<Vec<super::pages::PathPart>> {
     use super::pages::PathPart;
     let slug = &project.slug;
     let mut path =
@@ -2080,8 +2092,8 @@ fn record_path(c: &Connection, r: &Record, project: &Project) -> anyhow::Result<
     }
     // A task: Plan, opened with its milestone and step picked.
     if r.kind == Kind::Task {
-        let href = match r.milestone_id.map(|id| projects::sync::get_milestone(c, id)).transpose()? {
-            Some(m) => match m.parent_id.map(|id| projects::sync::get_milestone(c, id)).transpose()? {
+        let href = match milestone(c, r.milestone_id).await? {
+            Some(m) => match milestone(c, m.parent_id).await? {
                 Some(parent) => plan_href(slug, &parent.name, Some(&m.name)),
                 // Under "Not in a step" when the milestone has steps; without, its board has them all.
                 None => plan_href(slug, &m.name, Some(LOOSE)),
@@ -2108,27 +2120,27 @@ async fn load_record_page(
     let tz2 = tz.clone();
     let page = state
         .db
-        .call(move |c| {
+        .run(async move |c| {
             // A malformed id is a page that doesn't exist; a database failure is an error.
             let Ok(rref) = records::RecordRef::parse(&format!("{slug}/{id}")) else { return Ok(None) };
-            let Some(r) = records::sync::try_find(c, &rref, None)? else { return Ok(None) };
-            let project = projects::sync::get_by_id(c, r.project_id)?;
-            let links = records::sync::links_of(c, &r)?;
-            let history = records::sync::revisions(c, r.id)?;
-            let buttons = super::buttons::views(c, r.id, now)?;
+            let Some(r) = records::try_find(c, &rref, None).await? else { return Ok(None) };
+            let project = projects::get_by_id(c, r.project_id).await?;
+            let links = records::links_of(c, &r).await?;
+            let history = records::revisions(c, r.id).await?;
+            let buttons = super::buttons::views(c, r.id, now).await?;
             // A task's time (its share of its step's) and the timings on it or on a PR.
             let tz = &tz2;
             let time = if r.kind == Kind::Task {
                 let siblings = match r.milestone_id {
-                    Some(m) => crate::steps::sync::tasks_of(c, m)?,
+                    Some(m) => crate::steps::tasks_of(c, m).await?,
                     None => vec![r.clone()],
                 };
                 let counted: Vec<&Record> = siblings.iter().filter(|t| t.state != "skipped").collect();
-                let times = crate::times::sync::times_of(c, &project.slug, &counted, now)?;
+                let times = crate::times::times_of(c, &project.slug, &counted, now).await?;
                 let share = times.share_ms.get(&r.id).copied().unwrap_or(0);
                 let raw = times.raw_ms.get(&r.id).copied().unwrap_or(0);
                 let est = crate::times::estimate_min(&r);
-                let spans = crate::times::sync::doing_spans(c, &r, now)?;
+                let spans = crate::times::doing_spans(c, &r, now).await?;
                 Some(TimeView {
                     spent: crate::times::fmt_ms(share),
                     est: if est > 0 { crate::times::fmt_min(est) } else { String::new() },
@@ -2156,43 +2168,49 @@ async fn load_record_page(
                 None
             };
             let timings = if matches!(r.kind, Kind::Task | Kind::Pr) {
-                crate::times::rows(&crate::times::sync::of_record(c, r.id)?, tz)
+                crate::times::rows(&crate::times::of_record(c, r.id).await?, tz)
             } else {
                 Vec::new()
             };
-            let session_url = crate::usage::sync::session_link(c, project.id)?.map(|(u, _)| u);
-            let draft = super::outgoing::draft_view(c, &r, now)?;
+            let session_url = crate::usage::session_link(c, project.id).await?.map(|(u, _)| u);
+            let draft = super::outgoing::draft_view(c, &r, now).await?;
             // Everything still to test, on a release that isn't tagged yet and on every build.
             let to_test = match (r.kind, r.state.as_str()) {
-                (Kind::Release, "planned" | "waiting") => Some(super::totest::view(
-                    c,
-                    r.project_id,
-                    &project.slug,
-                    super::totest::Place::Release(&r),
-                    r.url(),
-                    is_owner,
-                    now,
-                )?),
-                (Kind::Build, "published" | "tried") => Some(super::totest::view(
-                    c,
-                    r.project_id,
-                    &project.slug,
-                    super::totest::Place::Build,
-                    r.url(),
-                    is_owner,
-                    now,
-                )?),
+                (Kind::Release, "planned" | "waiting") => Some(
+                    super::totest::view(
+                        c,
+                        r.project_id,
+                        &project.slug,
+                        super::totest::Place::Release(&r),
+                        r.url(),
+                        is_owner,
+                        now,
+                    )
+                    .await?,
+                ),
+                (Kind::Build, "published" | "tried") => Some(
+                    super::totest::view(
+                        c,
+                        r.project_id,
+                        &project.slug,
+                        super::totest::Place::Build,
+                        r.url(),
+                        is_owner,
+                        now,
+                    )
+                    .await?,
+                ),
                 _ => None,
             };
             let draft_notice = match &draft_code {
-                Some(code) if r.kind == Kind::Contribution => super::outgoing::notice(c, &r, code)?,
+                Some(code) if r.kind == Kind::Contribution => super::outgoing::notice(c, &r, code).await?,
                 _ => None,
             };
             // A question's or decision's scope; the owner may move an open question's before answering.
             let scope = if matches!(r.kind, Kind::Question | Kind::Decision) {
                 match r.milestone_id {
                     Some(id) => {
-                        let m = projects::sync::get_milestone(c, id)?;
+                        let m = projects::get_milestone(c, id).await?;
                         format!("{} · {}", m.name, m.title)
                     }
                     None => "Project-wide".to_owned(),
@@ -2200,9 +2218,9 @@ async fn load_record_page(
             } else {
                 String::new()
             };
-            let path = record_path(c, &r, &project)?;
+            let path = record_path(c, &r, &project).await?;
             let note_place = match (r.kind, r.milestone_id) {
-                (Kind::Note, Some(id)) => Some(plan_place(c, &project.slug, id)?),
+                (Kind::Note, Some(id)) => Some(plan_place(c, &project.slug, id).await?),
                 _ => None,
             };
             Ok(Some((
@@ -2244,7 +2262,8 @@ async fn load_record_page(
             },
         ],
     );
-    let (names, mentions) = state.db.call(move |c| Ok((crate::people::Names::load(c, me)?, ids.load(c)?))).await?;
+    let (names, mentions) =
+        state.db.run(async move |c| Ok((crate::people::Names::load(c, me).await?, ids.load(c).await?))).await?;
     let note = (r.kind == Kind::Note).then(|| {
         let mut n = super::notes::page(&r, note_text, &mentions);
         n.by = byline(&r, &project, &names);
@@ -2669,21 +2688,22 @@ async fn answer(
     let (s, i, by) = (slug.clone(), id.clone(), actor.name());
     let result = state
         .db
-        .call(move |c| {
-            let tx = c.transaction()?;
-            let q = records::sync::find_str(&tx, &format!("{s}/{i}"), None)?;
+        .run(async move |c| {
+            let mut tx = crate::sql::tx(c).await?;
+            let q = records::find_str(&mut tx, &format!("{s}/{i}"), None).await?;
             // The answer becomes a decision in the question's scope (the owner, 2026-11-12), with
             // the name of whoever answered (D-272).
-            let (q, _) = records::sync::answer_and_decide(
-                &tx,
+            let (q, _) = records::answer_and_decide(
+                &mut tx,
                 &q,
                 option,
                 &words,
                 &by,
                 None,
                 &format!("{by}, answering {} in AgentFlow", q.short_id()),
-            )?;
-            tx.commit()?;
+            )
+            .await?;
+            tx.commit().await?;
             Ok(q)
         })
         .await;

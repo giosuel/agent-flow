@@ -14,7 +14,6 @@ use aes_gcm::aead::{Aead, KeyInit};
 use anyhow::{Context, bail};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use rusqlite::{Connection, params};
 use serde::Serialize;
 use webauthn_rs::prelude::{
     CreationChallengeResponse, Passkey, PasskeyAuthentication, PasskeyRegistration, PublicKeyCredential,
@@ -157,17 +156,17 @@ impl Passkeys {
     /// Starts enrolling a passkey for a person, or for someone new (`person` None: a fresh user
     /// handle, the row comes when it's finished). `client` keeps one caller from finishing
     /// another's: the person ("person-3"), or the link.
-    pub fn start_registration(
+    pub async fn start_registration(
         &self,
-        conn: &Connection,
+        conn: &mut Conn,
         person: Option<i64>,
         label: &str,
         client: &str,
     ) -> anyhow::Result<(String, CreationChallengeResponse)> {
         let (user, existing) = match person {
             Some(p) => (
-                crate::people::sync::webauthn_id(conn, p)?,
-                sync::load(conn, Some(p))?.into_iter().map(|(_, k)| k.cred_id().clone()).collect::<Vec<_>>(),
+                crate::people::webauthn_id(conn, p).await?,
+                load(conn, Some(p)).await?.into_iter().map(|(_, k)| k.cred_id().clone()).collect::<Vec<_>>(),
             ),
             None => (Uuid::new_v4(), Vec::new()),
         };
@@ -192,12 +191,12 @@ impl Passkeys {
     }
 
     /// Starts a sign-in. None when no passkey is enrolled yet.
-    pub fn start_login(&self, conn: &Connection) -> anyhow::Result<Option<(String, RequestChallengeResponse)>> {
+    pub async fn start_login(&self, conn: &mut Conn) -> anyhow::Result<Option<(String, RequestChallengeResponse)>> {
         // Only passkeys of people who are here (the security review): not removed, not orphaned.
         let mut keys: Vec<Passkey> = Vec::new();
-        for (row, key) in sync::load(conn, None)? {
+        for (row, key) in load(conn, None).await? {
             if let Some(p) = row.person
-                && crate::people::sync::get(conn, p)?.is_some()
+                && crate::people::get(conn, p).await?.is_some()
             {
                 keys.push(key);
             }
@@ -211,9 +210,9 @@ impl Passkeys {
 
     /// Checks a sign-in and updates the passkey's counter. Returns the passkey's name and its
     /// person.
-    pub fn finish_login(
+    pub async fn finish_login(
         &self,
-        conn: &Connection,
+        conn: &mut Conn,
         id: &str,
         credential: &PublicKeyCredential,
     ) -> anyhow::Result<(String, i64)> {
@@ -222,19 +221,24 @@ impl Passkeys {
         if !self.spend(id, expires) {
             bail!("this sign-in expired; try again");
         }
-        let (row, mut passkey) = sync::load(conn, None)?
+        let (row, mut passkey) = load(conn, None)
+            .await?
             .into_iter()
             .find(|(_, p)| p.cred_id() == result.cred_id())
             .context("that passkey was removed")?;
         let person = row.person.context("that passkey belongs to no one")?;
-        if crate::people::sync::get(conn, person)?.is_none() {
+        if crate::people::get(conn, person).await?.is_none() {
             bail!("that passkey's person was removed");
         }
         passkey.update_credential(&result);
-        conn.execute(
+        q!(
             "UPDATE passkeys SET passkey = ?1, last_used_at = ?2 WHERE id = ?3",
-            params![serde_json::to_string(&passkey)?, now_ms(), row.id],
-        )?;
+            serde_json::to_string(&passkey)?,
+            now_ms(),
+            row.id
+        )
+        .exec(conn)
+        .await?;
         Ok((row.name, person))
     }
 }
@@ -333,30 +337,31 @@ mod tests {
         assert!(!Passkeys::new(&config("http://flow.giosuel.io")).available());
     }
 
-    #[test]
-    fn registration_starts_and_ceremonies_expire() {
+    #[tokio::test]
+    async fn registration_starts_and_ceremonies_expire() {
         let db = crate::db::Db::open_memory();
         let p = Passkeys::new(&config("https://flow.giosuel.io"));
-        db.call_blocking(|c| {
-            assert!(p.start_login(c)?.is_none(), "no passkeys yet");
-            let me = crate::people::sync::create(c, true, None, Uuid::new_v4())?;
-            let (id, challenge) = p.start_registration(c, Some(me), "giosuel", "person-1")?;
+        db.run(async |c| {
+            assert!(p.start_login(c).await?.is_none(), "no passkeys yet");
+            let me = crate::people::create(c, true, None, Uuid::new_v4()).await?;
+            let (id, challenge) = p.start_registration(c, Some(me), "giosuel", "person-1").await?;
             let json = serde_json::to_value(&challenge)?;
             assert_eq!(json["publicKey"]["rp"]["id"], "flow.giosuel.io");
             // The person's own user handle, every time.
-            let handle = crate::people::sync::webauthn_id(c, me)?;
-            assert_eq!(crate::people::sync::webauthn_id(c, me)?, handle);
+            let handle = crate::people::webauthn_id(c, me).await?;
+            assert_eq!(crate::people::webauthn_id(c, me).await?, handle);
             assert_eq!(p.enrolments.lock().unwrap()[&id].user, handle);
             // Starting again replaces that client's earlier enrolment; another client's stays
             // (the second review: one caller could push out everyone's).
-            let (other, _) = p.start_registration(c, Some(me), "giosuel", "link-abc")?;
-            let (again, _) = p.start_registration(c, Some(me), "giosuel", "person-1")?;
+            let (other, _) = p.start_registration(c, Some(me), "giosuel", "link-abc").await?;
+            let (again, _) = p.start_registration(c, Some(me), "giosuel", "person-1").await?;
             let left: Vec<String> = p.enrolments.lock().unwrap().keys().cloned().collect();
             assert!(left.contains(&other) && left.contains(&again) && !left.contains(&id), "{left:?}");
             p.enrolments.lock().unwrap().get_mut(&again).unwrap().expires = 0;
             assert!(Passkeys::take(&p.enrolments, &again).is_none());
             Ok(())
         })
+        .await
         .unwrap();
     }
 

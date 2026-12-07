@@ -14,6 +14,7 @@ use super::icons::icon;
 use super::pages::{Nav, nav, render};
 use super::{AppResult, AppState};
 use crate::auth::Actor;
+use crate::q;
 use crate::records::{self, Kind, Record};
 use crate::util::{ago, now_ms};
 use crate::{markdown, projects, waiting};
@@ -107,43 +108,39 @@ async fn dashboard(
     let me = actor.person();
     let data = state
         .db
-        .call(move |c| {
-            let w = waiting::sync::load(c)?;
-            let all_projects = projects::sync::list(c)?;
+        .run(async move |c| {
+            let w = waiting::load(c).await?;
+            let all_projects = projects::list(c).await?;
             let names: std::collections::HashMap<String, String> =
                 all_projects.iter().map(|p| (p.slug.clone(), p.name.clone())).collect();
             // People by name, "you" for yourself (D-272).
-            let people = crate::people::Names::load(c, me)?;
+            let people = crate::people::Names::load(c, me).await?;
             let name = |slug: &str| names.get(slug).cloned().unwrap_or_else(|| slug.to_owned());
 
             let featured = match w.questions.first() {
                 Some(q) => {
-                    let mentions = markdown::Mentions::load(c, Some(&q.project), &[&q.body])?;
-                    Some(featured(q, name(&q.project), waiting::sync::blocked(c, q)?, now, &mentions))
+                    let mentions = markdown::Mentions::load(c, Some(&q.project), &[&q.body]).await?;
+                    Some(featured(q, name(&q.project), waiting::blocked(c, q).await?, now, &mentions))
                 }
                 None => None,
             };
             let mut groups = Vec::new();
-            let more: Vec<Item> = w
-                .questions
-                .iter()
-                .skip(1)
-                .map(|q| {
-                    let blocks = waiting::sync::blocks(c, q).unwrap_or_default();
-                    let detail = if blocks.is_empty() {
-                        format!("asked {}", ago(q.created_at, now))
-                    } else {
-                        format!("blocks {}", blocks.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join(", "))
-                    };
-                    Item {
-                        icon: icon("question"),
-                        title: q.title.clone(),
-                        sub: format!("{} · {detail}", name(&q.project)),
-                        url: q.url(),
-                        action: "Answer",
-                    }
-                })
-                .collect();
+            let mut more: Vec<Item> = Vec::new();
+            for q in w.questions.iter().skip(1) {
+                let blocks = waiting::blocks(c, q).await.unwrap_or_default();
+                let detail = if blocks.is_empty() {
+                    format!("asked {}", ago(q.created_at, now))
+                } else {
+                    format!("blocks {}", blocks.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join(", "))
+                };
+                more.push(Item {
+                    icon: icon("question"),
+                    title: q.title.clone(),
+                    sub: format!("{} · {detail}", name(&q.project)),
+                    url: q.url(),
+                    action: "Answer",
+                });
+            }
             if !more.is_empty() {
                 groups.push(Group {
                     title: if featured.is_some() { "More questions" } else { "Questions" },
@@ -227,20 +224,24 @@ async fn dashboard(
             }
             // What the owner can test, per project (not counted: they test when they can).
             let to_test: Vec<Item> = {
-                let mut st = c.prepare(
-                    "SELECT p.slug, p.name, count(*), group_concat(DISTINCT json_extract(r.data, '$.category'))
+                let rows =
+                    q!("SELECT p.slug, p.name, count(*), group_concat(DISTINCT json_extract(r.data, '$.category'))
                      FROM records r JOIN projects p ON p.id = r.project_id
                      WHERE r.kind = 'test' AND r.state = 'open' AND p.status != 'archived'
-                     GROUP BY p.id ORDER BY min(r.created_at)",
-                )?;
-                let rows = st.query_map([], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, i64>(2)?,
-                        row.get::<_, Option<String>>(3)?,
-                    ))
-                })?;
+                     GROUP BY p.id ORDER BY min(r.created_at)")
+                    .rows(c)
+                    .await
+                    .map(|v| {
+                        v.into_iter().map(|row| -> anyhow::Result<_> {
+                            let row = &row;
+                            Ok((
+                                row.get::<String>(0)?,
+                                row.get::<String>(1)?,
+                                row.get::<i64>(2)?,
+                                row.get::<Option<String>>(3)?,
+                            ))
+                        })
+                    })?;
                 rows.filter_map(Result::ok)
                     .map(|(slug, pname, n, cats)| Item {
                         icon: icon("task"),
@@ -283,7 +284,8 @@ async fn dashboard(
             // tried build #n", and a PR found on GitHub shows under "Merge and release"; none is
             // news of its own. An archived project has no news. Left out in the query, as an
             // import brings hundreds at once (R1 04-14).
-            let activity = records::sync::recent_news(c, &["action.added", "feedback.created", "pr.created"], 60)?
+            let activity = records::recent_news(c, &["action.added", "feedback.created", "pr.created"], 60)
+                .await?
                 .into_iter()
                 // A message lands in every recipient's feed; show it once.
                 .filter(|e| seen.insert((e.summary.clone(), e.actor.clone(), e.at / 1000)))
@@ -312,12 +314,12 @@ async fn dashboard(
             let mut lines = Vec::new();
             let open_by_project = |id: i64| w.questions.iter().filter(|q| q.project_id == id).count() as i64;
             for p in all_projects.iter().filter(|p| p.status == "active") {
-                let ms = projects::sync::milestones(c, p.id)?;
+                let ms = projects::milestones(c, p.id).await?;
                 let current = ms.iter().filter(|m| m.parent_id.is_none()).find(|m| m.state == "active");
                 let percent = match current {
                     Some(m) => {
                         let ids: Vec<i64> = projects::with_steps(&ms, m.id);
-                        let tasks = records::sync::query(
+                        let tasks = records::query(
                             c,
                             &records::Query {
                                 project_id: Some(p.id),
@@ -326,7 +328,8 @@ async fn dashboard(
                                 limit: 0,
                                 ..Default::default()
                             },
-                        )?;
+                        )
+                        .await?;
                         let done = tasks.iter().filter(|t| t.state == "done").count();
                         if tasks.is_empty() { 0 } else { (done * 100 / tasks.len()) as i64 }
                     }
@@ -346,21 +349,22 @@ async fn dashboard(
             let online = all_projects.iter().filter(|p| p.status == "active" && p.agent.online(now)).count();
             // Counted as the Log it links to shows them: without the lines of build output, which
             // the Log leaves out unless asked. The job's own row carries its warnings.
-            let warnings: i64 = c.query_row(
+            let warnings: i64 = q!(
                 "SELECT count(*) FROM log WHERE severity IN ('warn', 'error') AND action != 'output' AND at > ?1",
-                [now - 86_400_000],
-                |r| r.get(0),
-            )?;
+                now - 86_400_000
+            )
+            .one(c)
+            .await?;
             let notice = match answered {
                 Some(id) => match records::RecordRef::parse(&id) {
-                    Ok(r) => records::sync::try_find(c, &r, None)?.filter(|q| q.state == "answered").map(|q| {
+                    Ok(r) => records::try_find(c, &r, None).await?.filter(|q| q.state == "answered").map(|q| {
                         format!("Sent to {}: {}. The agent gets your answer word for word.", name(&q.project), q.ref_id)
                     }),
                     Err(_) => None,
                 },
                 None => None,
             };
-            let overview = super::overview::load(c, now, &tz, online, agents)?;
+            let overview = super::overview::load(c, now, &tz, online, agents).await?;
             Ok((featured, groups, merge_count, activity, lines, agents, online, warnings, notice, overview))
         })
         .await?;

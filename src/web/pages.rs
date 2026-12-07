@@ -13,6 +13,7 @@ use super::{AppResult, AppState, ClientIp, json_error};
 use crate::activity::{self, Action, Entry, Via};
 use crate::auth::{self, Actor};
 use crate::passkey;
+use crate::q;
 use webauthn_rs::prelude::PublicKeyCredential;
 
 pub const VERSION: &str = env!("APP_VERSION");
@@ -221,17 +222,18 @@ pub async fn nav(state: &AppState, actor: &Actor, active: &str) -> Nav {
     let mut n = Nav::new(active);
     if actor.is_owner() {
         if let Some(id) = actor.person() {
-            let me = state.db.call(move |c| crate::people::sync::get(c, id)).await.ok().flatten();
+            let me = state.db.run(async move |c| crate::people::get(c, id).await).await.ok().flatten();
             n.me = me.map(|p| Me { name: p.name(), email: p.email, icon: p.icon });
         }
-        n.waiting = state.db.call(|c| crate::waiting::sync::count(c)).await.unwrap_or(0) as i64;
+        n.waiting = state.db.run(async |c| crate::waiting::count(c).await).await.unwrap_or(0) as i64;
         let me = actor.person().unwrap_or(0);
-        n.unread = state.db.call(move |c| crate::notifications::sync::unread(c, me)).await.unwrap_or(0);
+        n.unread = state.db.run(async move |c| crate::notifications::unread(c, me).await).await.unwrap_or(0);
         let now = crate::util::now_ms();
         n.projects = state
             .db
-            .call(move |c| {
-                Ok(crate::projects::sync::list(c)?
+            .run(async move |c| {
+                Ok(crate::projects::list(c)
+                    .await?
                     .into_iter()
                     .filter(|p| p.status != "archived")
                     .map(|p| NavProject { online: p.agent.online(now), slug: p.slug, name: p.name })
@@ -317,16 +319,23 @@ impl Nav {
         let s = slug.to_owned();
         let counts = state
             .db
-            .call(move |c| {
-                let Some(p) = crate::projects::sync::get(c, &s)? else { return Ok(None) };
-                let open = |kind: &str| -> anyhow::Result<i64> {
-                    Ok(c.query_row(
+            .run(async move |c| {
+                let Some(p) = crate::projects::get(c, &s).await? else { return Ok(None) };
+                async fn open(c: &mut crate::sql::Conn, project: i64, kind: &str) -> anyhow::Result<i64> {
+                    q!(
                         "SELECT count(*) FROM records WHERE project_id = ?1 AND kind = ?2 AND state = 'open'",
-                        rusqlite::params![p.id, kind],
-                        |r| r.get(0),
-                    )?)
-                };
-                Ok(Some((p.name.clone(), open("question")?, open("pr")?, open("test")?)))
+                        project,
+                        kind
+                    )
+                    .one(c)
+                    .await
+                }
+                Ok(Some((
+                    p.name.clone(),
+                    open(c, p.id, "question").await?,
+                    open(c, p.id, "pr").await?,
+                    open(c, p.id, "test").await?,
+                )))
             })
             .await
             .ok()
@@ -408,7 +417,7 @@ async fn login(State(state): State<AppState>, Extension(actor): Extension<Actor>
     if actor.is_owner() {
         return Ok(Redirect::to("/").into_response());
     }
-    let enrolled = state.db.call(|c| passkey::sync::count(c)).await? > 0;
+    let enrolled = state.db.run(async |c| passkey::count(c).await).await? > 0;
     let mut page = LoginPage::new(None, None);
     page.passkeys = enrolled && state.passkeys.available();
     page.passkey_elsewhere = enrolled && !state.passkeys.available();
@@ -423,7 +432,7 @@ async fn link_confirm(Path(secret): Path<String>) -> AppResult<Response> {
 
 async fn passkey_start(State(state): State<AppState>) -> Response {
     let pk = state.passkeys.clone();
-    match state.db.call(move |c| pk.start_login(c)).await {
+    match state.db.run(async move |c| pk.start_login(c).await).await {
         Ok(Some((id, options))) => Json(serde_json::json!({"id": id, "options": options})).into_response(),
         Ok(None) => json_error(StatusCode::BAD_REQUEST, "no passkey is enrolled yet"),
         Err(e) => json_error(StatusCode::BAD_REQUEST, format!("{e:#}")),
@@ -449,12 +458,12 @@ async fn passkey_finish(
     let ip2 = ip.clone();
     let result = state
         .db
-        .call(move |c| {
-            let (name, person) = pk.finish_login(c, &body.id, &body.credential)?;
+        .run(async move |c| {
+            let (name, person) = pk.finish_login(c, &body.id, &body.credential).await?;
             // The Log names who signed in, not only the passkey's own name (the security review).
-            let who = crate::people::sync::get(c, person)?.map(|p| p.name()).unwrap_or_default();
+            let who = crate::people::get(c, person).await?.map(|p| p.name()).unwrap_or_default();
             let what = format!("{who} signed in with passkey \"{name}\"");
-            Ok((what, auth::sync::create_session(c, person, "passkey", &limits, ua.as_deref(), Some(&ip2))?))
+            Ok((what, auth::create_session(c, person, "passkey", &limits, ua.as_deref(), Some(&ip2)).await?))
         })
         .await;
     match result {
@@ -494,20 +503,24 @@ async fn link_use(
     let ip2 = ip.clone();
     let session = state
         .db
-        .call(move |c| {
+        .run(async move |c| {
             // A sign-in link names its person; setup, invite and device links have pages of their
             // own (links.rs).
-            let tx = c.transaction()?;
-            let Some(link) = auth::sync::consume_login_link(&tx, &secret)? else { return Ok(None) };
+            let mut tx = crate::sql::tx(c).await?;
+            let Some(link) = auth::consume_login_link(&mut tx, &secret).await? else { return Ok(None) };
             // Only sign-in links here; a device, setup or invite link has its own page (refused
             // here, it stays unused).
             if link.purpose != auth::purpose::SIGNIN && link.purpose != "add-passkey" {
                 return Ok(None);
             }
-            let person = link.person.map(|p| crate::people::sync::get(&tx, p)).transpose()?.flatten();
+            let person = (match link.person {
+                Some(p) => Some(crate::people::get(&mut tx, p).await?),
+                None => None,
+            })
+            .flatten();
             let Some(person) = person else { return Ok(None) };
-            let session = auth::sync::create_session(&tx, person.id, "link", &limits, ua.as_deref(), Some(&ip2))?;
-            tx.commit()?;
+            let session = auth::create_session(&mut tx, person.id, "link", &limits, ua.as_deref(), Some(&ip2)).await?;
+            tx.commit().await?;
             Ok(Some((link.purpose, session)))
         })
         .await?;
@@ -547,7 +560,7 @@ async fn logout(
     jar: CookieJar,
 ) -> AppResult<Response> {
     if let Actor::Owner { session_id, .. } = actor {
-        state.db.call(move |c| auth::sync::end_session(c, session_id)).await?;
+        state.db.run(async move |c| auth::end_session(c, session_id).await).await?;
     }
     let jar = jar.remove(Cookie::build(state.session_cookie_name()).path("/").build());
     Ok((jar, Redirect::to("/login")).into_response())

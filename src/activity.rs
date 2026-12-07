@@ -150,7 +150,7 @@ pub async fn write_conn(conn: &mut Conn, e: &Entry) -> anyhow::Result<i64> {
 
 /// Writes an entry. A failure to log is reported but never fails the request it describes.
 pub async fn write(db: &Db, e: Entry) {
-    if let Err(err) = db.call(move |c| Ok(sync::write_conn(c, &e)?)).await {
+    if let Err(err) = db.run(async move |c| Ok(write_conn(c, &e).await?)).await {
         tracing::error!("could not write to the activity log: {err:#}");
     }
 }

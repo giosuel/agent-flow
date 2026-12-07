@@ -88,9 +88,9 @@ async fn request(
     let (action, machine, by, ip2) = (body.action.clone(), body.machine.clone(), requested_by.clone(), ip.clone());
     let created = state
         .db
-        .call(move |c| {
-            let made = approvals::sync::create(c, &action, &args, &machine, &by, Some(&ip2))?;
-            let a = approvals::sync::by_code(c, &made.0)?;
+        .run(async move |c| {
+            let made = approvals::create(c, &action, &args, &machine, &by, Some(&ip2)).await?;
+            let a = approvals::by_code(c, &made.0).await?;
             Ok((made, a))
         })
         .await;
@@ -122,7 +122,7 @@ struct PollBody {
 }
 
 async fn poll(State(state): State<AppState>, Json(body): Json<PollBody>) -> Response {
-    match state.db.call(move |c| approvals::sync::poll(c, &body.poll)).await {
+    match state.db.run(async move |c| approvals::poll(c, &body.poll).await).await {
         Ok(Some(v)) => Json(v).into_response(),
         Ok(None) => json_error(StatusCode::NOT_FOUND, "no such request"),
         Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
@@ -167,7 +167,7 @@ async fn page(
     Path(code): Path<String>,
 ) -> AppResult<Response> {
     actor.require_owner()?;
-    let a = state.db.call(move |c| approvals::sync::by_code(c, &code)).await?.ok_or(AppError::NotFound)?;
+    let a = state.db.run(async move |c| approvals::by_code(c, &code).await).await?.ok_or(AppError::NotFound)?;
     let now = crate::util::now_ms();
     render(ApprovePage {
         nav: nav(&state, &actor, "/settings").await,
@@ -215,7 +215,7 @@ async fn decide(
         };
         return Ok(axum::response::Redirect::to(&format!("/settings?s=clients&done={done}")).into_response());
     }
-    let a2 = state.db.call(move |c| approvals::sync::by_code(c, &code)).await?.ok_or(AppError::NotFound)?;
+    let a2 = state.db.run(async move |c| approvals::by_code(c, &code).await).await?.ok_or(AppError::NotFound)?;
     render(ApprovePage {
         nav: nav(&state, &actor, "/settings").await,
         what,
@@ -236,7 +236,7 @@ async fn decide_now(
 ) -> AppResult<(String, (bool, String))> {
     let c2 = code.clone();
     let me = actor.person();
-    let a = match state.db.call(move |c| approvals::sync::decide(c, &c2, approve, me)).await {
+    let a = match state.db.run(async move |c| approvals::decide(c, &c2, approve, me).await).await {
         Ok(a) => a,
         Err(e) => return Err(AppError::BadRequest(format!("{e:#}"))),
     };
@@ -251,7 +251,7 @@ async fn decide_now(
         };
         let id = a.id;
         let ok = done.is_ok();
-        state.db.call(move |c| approvals::sync::finish(c, id, &done)).await?;
+        state.db.run(async move |c| approvals::finish(c, id, &done).await).await?;
         if ok && (a.action == "builder_create" || a.action == "builder_remove") {
             crate::remote::reload(&state).await;
         }
@@ -270,16 +270,17 @@ async fn carry_out(state: &AppState, a: &Approval, by: &Actor) -> anyhow::Result
         let s = |k: &str| a.args.get(k).and_then(Value::as_str).unwrap_or("").to_owned();
         let n = |k: &str| a.args.get(k).and_then(Value::as_i64).unwrap_or(0);
         let (slug, from, to) = (s("project"), n("from"), n("to"));
-        let p = state.db.call(move |c| crate::projects::sync::require(c, &slug)).await?;
+        let p = state.db.run(async move |c| crate::projects::require(c, &slug).await).await?;
         let repo = p.repo.trim().to_owned();
         let all = crate::github::all_prs(&repo, 1000).await?;
         let wanted: Vec<_> = all.into_iter().filter(|i| (from..=to).contains(&i.number)).collect();
         let who = by.name();
-        let (added, linked) = state.db.call(move |c| crate::prs::sync::import(c, &p, &repo, &wanted, &who)).await?;
+        let (added, linked) =
+            state.db.run(async move |c| crate::prs::import(c, &p, &repo, &wanted, &who).await).await?;
         return Ok(json!({"imported": added, "linked": linked}));
     }
     let (a, by) = (a.clone(), by.clone());
-    state.db.call(move |c| approvals::sync::execute(c, &a, &by)).await
+    state.db.run(async move |c| approvals::execute(c, &a, &by).await).await
 }
 
 #[derive(Deserialize)]
@@ -300,7 +301,7 @@ async fn redeem(
         Err(e) => return json_error(StatusCode::BAD_REQUEST, format!("{e:#}")),
     };
     let m2 = machine.clone();
-    match state.db.call(move |c| crate::onboard::sync::redeem_setup_code(c, &b.code, &m2)).await {
+    match state.db.run(async move |c| crate::onboard::redeem_setup_code(c, &b.code, &m2).await).await {
         Ok((p, token)) => {
             let e = Entry::new(
                 &Actor::Anonymous,
@@ -340,7 +341,7 @@ async fn set_up(
     let Actor::Project { project_id, .. } = actor else {
         return json_error(StatusCode::FORBIDDEN, "this needs the project's token");
     };
-    match state.db.call(move |c| crate::onboard::sync::mark_set_up(c, project_id, &b.folder, &b.machine)).await {
+    match state.db.run(async move |c| crate::onboard::mark_set_up(c, project_id, &b.folder, &b.machine).await).await {
         Ok(()) => Json(json!({"ok": true})).into_response(),
         Err(e) => json_error(StatusCode::BAD_REQUEST, format!("{e:#}")),
     }
@@ -368,7 +369,7 @@ async fn tokens(State(state): State<AppState>, Extension(actor): Extension<Actor
     if !matches!(actor, Actor::Device { .. } | Actor::Owner { .. }) {
         return json_error(StatusCode::FORBIDDEN, "only your own machines list tokens");
     }
-    match state.db.call(|c| crate::auth::sync::list_tokens(c)).await {
+    match state.db.run(async |c| crate::auth::list_tokens(c).await).await {
         Ok(list) => Json(json!({"tokens": list})).into_response(),
         Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
     }
@@ -379,7 +380,7 @@ async fn projects(State(state): State<AppState>, Extension(actor): Extension<Act
     if matches!(actor, Actor::Anonymous) {
         return json_error(StatusCode::UNAUTHORIZED, "sign in or send a token");
     }
-    match state.db.call(|c| crate::projects::sync::list(c)).await {
+    match state.db.run(async |c| crate::projects::list(c).await).await {
         Ok(list) => {
             let rows: Vec<Value> = list
                 .iter()
@@ -398,7 +399,7 @@ async fn revoke_self(
     Extension(ClientIp(ip)): Extension<ClientIp>,
 ) -> Response {
     let Some(id) = actor.token_id() else { return json_error(StatusCode::BAD_REQUEST, "this needs a token") };
-    match state.db.call(move |c| crate::auth::sync::revoke_token(c, id)).await {
+    match state.db.run(async move |c| crate::auth::revoke_token(c, id).await).await {
         Ok(_) => {
             let e = Entry::new(
                 &actor,

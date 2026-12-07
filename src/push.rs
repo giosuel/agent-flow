@@ -17,7 +17,6 @@ use p256::ecdsa::signature::Signer;
 use p256::ecdsa::{Signature, SigningKey};
 use p256::{PublicKey, SecretKey};
 use rand::Rng;
-use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 
@@ -369,26 +368,36 @@ impl Pusher {
         );
         let targets = self
             .db
-            .call(move |c| {
-                if let Err(e) = crate::notifications::sync::store(c, &k, &t, &b, &u, tag.as_deref()) {
+            .run(async move |c| {
+                if let Err(e) = crate::notifications::store(c, &k, &t, &b, &u, tag.as_deref()).await {
                     tracing::warn!("keeping a notification: {e:#}");
                 }
-                let mut stmt = c.prepare(
+                let rows = q!(
                     "SELECT s.endpoint, s.p256dh, s.auth, s.person_id FROM push_subscriptions s
                      LEFT JOIN people p ON p.id = s.person_id
                      WHERE (?1 IS NULL OR s.person_id = ?1) AND p.removed_at IS NULL",
-                )?;
-                let rows = stmt.query_map([only], |r| {
-                    Ok((
-                        Target { endpoint: r.get(0)?, p256dh: r.get(1)?, auth: r.get(2)? },
-                        r.get::<_, Option<i64>>(3)?,
-                    ))
+                    only
+                )
+                .rows(c)
+                .await
+                .map(|v| {
+                    v.into_iter().map(|r| -> anyhow::Result<_> {
+                        let r = &r;
+                        Ok((
+                            Target { endpoint: r.get(0)?, p256dh: r.get(1)?, auth: r.get(2)? },
+                            r.get::<Option<i64>>(3)?,
+                        ))
+                    })
                 })?;
                 let mut targets = Vec::new();
                 for row in rows {
                     let (t, person) = row?;
                     // Each person's own switches (a test goes out whatever they say).
-                    if kind.map(|k| sync::is_enabled(c, person, k)).transpose()?.unwrap_or(true) {
+                    let wanted = match kind {
+                        Some(k) => is_enabled(c, person, k).await?,
+                        None => true,
+                    };
+                    if wanted {
                         targets.push(t);
                     }
                 }
@@ -418,20 +427,22 @@ impl Pusher {
             let gone = matches!(&result, Err(e) if e.downcast_ref::<Gone>().is_some());
             let error = result.err().map(|e| format!("{e:#}"));
             self.db
-                .call(move |c| {
+                .run(async move |c| {
                     if gone {
                         // The browser unsubscribed or the app was removed: forget the device.
-                        sync::remove_subscription(c, &endpoint)?;
+                        remove_subscription(c, &endpoint).await?;
                     } else if let Some(err) = &error {
-                        c.execute(
-                            "UPDATE push_subscriptions SET last_error = ?1 WHERE endpoint = ?2",
-                            params![err, endpoint],
-                        )?;
+                        q!("UPDATE push_subscriptions SET last_error = ?1 WHERE endpoint = ?2", err, endpoint)
+                            .exec(c)
+                            .await?;
                     } else {
-                        c.execute(
+                        q!(
                             "UPDATE push_subscriptions SET last_ok_at = ?1, last_error = NULL WHERE endpoint = ?2",
-                            params![now_ms(), endpoint],
-                        )?;
+                            now_ms(),
+                            endpoint
+                        )
+                        .exec(c)
+                        .await?;
                     }
                     Ok(())
                 })
@@ -690,7 +701,7 @@ mod tests {
             for id in ["phone", "gone"] {
                 c.execute(
                     "INSERT INTO push_subscriptions (endpoint, p256dh, auth, device, created_at, person_id) VALUES (?1, ?2, ?3, 'd', 0, 1)",
-                    params![format!("http://{addr}/push/{id}"), p256dh, auth_b64],
+                    rusqlite::params![format!("http://{addr}/push/{id}"), p256dh, auth_b64],
                 )?;
             }
             Ok(())

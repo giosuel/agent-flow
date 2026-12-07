@@ -11,7 +11,6 @@
 use std::ops::Range;
 
 use pulldown_cmark::{CowStr, Event, LinkType, Options, Parser, Tag, TagEnd, TextMergeStream, html};
-use rusqlite::Connection;
 
 use crate::records::{self, Kind, Record, RecordRef};
 
@@ -211,8 +210,8 @@ impl Ids {
     }
 
     /// The records that exist, in one query.
-    pub fn load(self, c: &Connection) -> anyhow::Result<Mentions> {
-        Ok(Mentions { found: records::sync::find_many(c, &self.want)?, slug: self.slug })
+    pub async fn load(self, c: &mut crate::sql::Conn) -> anyhow::Result<Mentions> {
+        Ok(Mentions { found: records::find_many(c, &self.want).await?, slug: self.slug })
     }
 }
 
@@ -221,6 +220,7 @@ fn key(r: &RecordRef, slug: Option<&str>) -> Option<(String, Kind, i64)> {
 }
 
 /// The records a page's texts mention (D-271), looked up when the page is shown.
+#[derive(Default)]
 pub struct Mentions {
     slug: Option<String>,
     /// In the order the texts first mention them.
@@ -228,8 +228,8 @@ pub struct Mentions {
 }
 
 impl Mentions {
-    pub fn load(c: &Connection, slug: Option<&str>, texts: &[&str]) -> anyhow::Result<Mentions> {
-        Ids::of(slug, texts).load(c)
+    pub async fn load(c: &mut crate::sql::Conn, slug: Option<&str>, texts: &[&str]) -> anyhow::Result<Mentions> {
+        Ids::of(slug, texts).load(c).await
     }
 
     /// Markdown as HTML, with the ids of records that exist as links.

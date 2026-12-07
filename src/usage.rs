@@ -15,7 +15,6 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read as _, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
 use crate::q;
@@ -253,9 +252,9 @@ impl Read {
     /// A round a project sent (`flow sync`): what it stores is the project's own. Its Remote
     /// Control links count as the project's checkout and folder (so they never show for another
     /// project), only Claude Code's own links are kept, and nothing is dated in the future.
-    pub fn confine(&mut self, conn: &Connection, project_id: i64) -> anyhow::Result<()> {
+    pub async fn confine(&mut self, conn: &mut Conn, project_id: i64) -> anyhow::Result<()> {
         let now = crate::util::now_ms();
-        let own = sync::checkouts(conn)?.0.into_iter().find(|(_, _, id)| *id == project_id);
+        let own = checkouts(conn).await?.0.into_iter().find(|(_, _, id)| *id == project_id);
         match own {
             Some((dir, folder, _)) => {
                 self.folder = folder;
@@ -993,7 +992,7 @@ mod tests {
                     super::sync::store(c, &read)?;
                 }
             }
-            fn row(c: &Connection, id: &str) -> (Option<i64>, bool) {
+            fn row(c: &rusqlite::Connection, id: &str) -> (Option<i64>, bool) {
                 c.query_row("SELECT cache_write_1h, fast FROM usage WHERE message_id = ?1", [id], |r| {
                     Ok((r.get(0)?, r.get(1)?))
                 })

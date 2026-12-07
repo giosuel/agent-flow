@@ -13,12 +13,13 @@
 
 use std::collections::HashMap;
 
-use rusqlite::Connection;
 use serde_json::Value;
 
 use super::notes::{Choice, marked};
 use super::uilib::{Choice as AnswerChoice, Pager};
+use crate::q;
 use crate::records::{self, Kind, Record};
+use crate::sql::Conn;
 use crate::tz::Tz;
 use crate::util::ago;
 
@@ -241,8 +242,8 @@ fn day_label(at: i64, now: i64, tz: &Tz) -> String {
     }
 }
 
-pub fn view(
-    c: &Connection,
+pub async fn view(
+    c: &mut Conn,
     slug: &str,
     project_id: i64,
     f: &Filter,
@@ -250,16 +251,17 @@ pub fn view(
     tz: &Tz,
     me: Option<i64>,
 ) -> anyhow::Result<DecisionsView> {
-    let people = crate::people::Names::load(c, me)?;
+    let people = crate::people::Names::load(c, me).await?;
     let ms: Vec<_> =
-        crate::projects::sync::milestones(c, project_id)?.into_iter().filter(|m| m.parent_id.is_none()).collect();
+        crate::projects::milestones(c, project_id).await?.into_iter().filter(|m| m.parent_id.is_none()).collect();
     // Archived milestones keep their decisions; the Scope menu lists them with the closed ones, or
     // nothing would reach them (03-4).
-    let archived_ms: Vec<_> = crate::projects::sync::archived_milestones(c, project_id)?
+    let archived_ms: Vec<_> = crate::projects::archived_milestones(c, project_id)
+        .await?
         .into_iter()
         .filter(|m| m.parent_id.is_none())
         .collect();
-    let all = records::sync::query(
+    let all = records::query(
         c,
         &records::Query {
             project_id: Some(project_id),
@@ -268,7 +270,8 @@ pub fn view(
             limit: 0,
             ..Default::default()
         },
-    )?;
+    )
+    .await?;
     let by_id: HashMap<i64, &Record> = all.iter().map(|r| (r.id, r)).collect();
 
     // The open questions, oldest first, as on the overview.
@@ -298,7 +301,7 @@ pub fn view(
             url: q.url(),
             scope: q.milestone.clone().unwrap_or_else(|| "project".into()),
             asked: format!("asked {}", ago(q.created_at, now)),
-            blocks: crate::waiting::sync::blocks(c, q)?,
+            blocks: crate::waiting::blocks(c, q).await?,
             title: q.title.clone(),
             body: plain(&q.body),
             options,
@@ -310,13 +313,21 @@ pub fn view(
     let mut replaced: HashMap<i64, Vec<i64>> = HashMap::new();
     let mut replaced_by: HashMap<i64, i64> = HashMap::new();
     {
-        let mut stmt = c.prepare(
+        let rows: Vec<(i64, i64, String)> = q!(
             "SELECT l.from_id, l.to_id, l.relation FROM links l JOIN records r ON r.id = l.from_id \
              WHERE r.project_id = ?1 AND r.kind = 'decision' AND l.relation IN ('answers', 'supersedes') \
              ORDER BY l.id",
-        )?;
-        let rows: Vec<(i64, i64, String)> =
-            stmt.query_map([project_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_, _>>()?;
+            project_id
+        )
+        .rows(c)
+        .await
+        .map(|v| {
+            v.into_iter().map(|r| -> anyhow::Result<_> {
+                let r = &r;
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+        })?
+        .collect::<Result<_, _>>()?;
         for (from, to, relation) in rows {
             if relation == "answers" {
                 answers.entry(from).or_insert(to);
@@ -580,19 +591,18 @@ pub fn view(
 mod tests {
     use super::*;
 
-    #[test]
-    fn the_source_reads_as_you_only_for_who_said_it() {
-        use crate::people::Names;
-        use crate::people::sync::{create, set_profile};
+    #[tokio::test]
+    async fn the_source_reads_as_you_only_for_who_said_it() {
+        use crate::people::{Names, create, set_profile};
         use webauthn_rs::prelude::Uuid;
         let db = crate::db::Db::open_memory();
-        db.call_blocking(|c| {
-            let admin = create(c, true, None, Uuid::new_v4())?;
-            set_profile(c, admin, "giosuel", "me@giosuel.ch", "owl")?;
-            let mira = create(c, false, Some(admin), Uuid::new_v4())?;
-            set_profile(c, mira, "mira", "m@x.org", "fox")?;
+        db.run(async |c| {
+            let admin = create(c, true, None, Uuid::new_v4()).await?;
+            set_profile(c, admin, "giosuel", "me@giosuel.ch", "owl").await?;
+            let mira = create(c, false, Some(admin), Uuid::new_v4()).await?;
+            set_profile(c, mira, "mira", "m@x.org", "fox").await?;
             // The admin looks: "owner", from before there were people, is them.
-            let n = Names::load(c, Some(admin))?;
+            let n = Names::load(c, Some(admin)).await?;
             assert_eq!(source_line("owner, in chat", &n), "you, in chat");
             assert_eq!(source_line("owner, answering vinculum/Q-25 in AgentFlow", &n), "you, in AgentFlow");
             assert_eq!(source_line("owner", &n), "you");
@@ -600,11 +610,12 @@ mod tests {
             assert_eq!(source_line("the consultant", &n), "the consultant");
             assert_eq!(source_line("mira, answering Q-5 in AgentFlow", &n), "mira, in AgentFlow");
             // Someone else looks: the admin's words aren't theirs, their own are.
-            let n = Names::load(c, Some(mira))?;
+            let n = Names::load(c, Some(mira)).await?;
             assert_eq!(source_line("owner, in chat", &n), "giosuel, in chat");
             assert_eq!(source_line("mira, answering Q-5 in AgentFlow", &n), "you, in AgentFlow");
             Ok(())
         })
+        .await
         .unwrap();
     }
 

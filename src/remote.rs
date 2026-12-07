@@ -24,7 +24,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
-use rusqlite::params;
 use serde::Serialize;
 use tokio::io::AsyncWriteExt;
 
@@ -462,8 +461,6 @@ pub async fn history(conn: &mut Conn, server: &str, show: Show, limit: i64, offs
 
 /// Moves a job from one state to another; false when it isn't in `from` any more (the scheduler
 /// decides on what it read before it asked the builder: a cancel since then must stand).
-// Its callers move to sqlx with the rest (M25.2); until then they use the twin.
-#[allow(dead_code)]
 async fn move_state(conn: &mut Conn, id: i64, from: &str, to: &str, reason: &str) -> anyhow::Result<bool> {
     let n = q!("UPDATE remote_jobs SET state = ?3, reason = ?4 WHERE id = ?1 AND state = ?2", id, from, to, reason)
         .exec(conn)
@@ -473,8 +470,6 @@ async fn move_state(conn: &mut Conn, id: i64, from: &str, to: &str, reason: &str
 
 /// Jobs that are over here but still hold their slot on a builder: their unit there has yet to be
 /// stopped (`stop_pending`), or their task here (`alive`) is still at it, e.g. copying files.
-// Its callers move to sqlx with the rest (M25.2); until then they use the twin.
-#[allow(dead_code)]
 async fn held(conn: &mut Conn, server: &str, alive: &[i64]) -> anyhow::Result<Vec<Job>> {
     let rows = q!(
         format!(
@@ -492,8 +487,6 @@ async fn held(conn: &mut Conn, server: &str, alive: &[i64]) -> anyhow::Result<Ve
 }
 
 /// The jobs of a builder whose unit there has yet to be stopped.
-// Its callers move to sqlx with the rest (M25.2); until then they use the twin.
-#[allow(dead_code)]
 async fn to_stop(conn: &mut Conn, server: &str) -> anyhow::Result<Vec<i64>> {
     let rows = q!("SELECT id FROM remote_jobs WHERE server = ?1 AND stop_pending = 1 ORDER BY id", server)
         .col(conn)
@@ -502,8 +495,6 @@ async fn to_stop(conn: &mut Conn, server: &str) -> anyhow::Result<Vec<i64>> {
     rows.collect::<Result<_, _>>()
 }
 
-// Its callers move to sqlx with the rest (M25.2); until then they use the twin.
-#[allow(dead_code)]
 async fn set_stop_pending(conn: &mut Conn, id: i64, on: bool) -> anyhow::Result<()> {
     q!("UPDATE remote_jobs SET stop_pending = ?2 WHERE id = ?1", id, on).exec(conn).await?;
     Ok(())
@@ -630,7 +621,7 @@ pub fn servers(state: &crate::web::AppState) -> Vec<BuildServer> {
 
 /// Reads the list again after a change.
 pub async fn reload(state: &crate::web::AppState) {
-    match state.db.call(|c| sync::load_servers(c)).await {
+    match state.db.run(async |c| load_servers(c).await).await {
         Ok(list) => state.remote.lock().unwrap_or_else(|e| e.into_inner()).list = list,
         Err(e) => tracing::warn!("build servers: {e:#}"),
     }
@@ -642,14 +633,18 @@ pub async fn set_paused(state: &crate::web::AppState, name: &str, paused: bool) 
     let n = name.to_owned();
     state
         .db
-        .call(move |c| {
-            c.execute("UPDATE build_servers SET paused = ?2 WHERE name = ?1", params![n, paused])?;
+        .run(async move |c| {
+            q!("UPDATE build_servers SET paused = ?2 WHERE name = ?1", n, paused).exec(c).await?;
             if !paused {
                 // What's still frozen now waits for memory, not for the owner.
-                c.execute(
+                q!(
                     "UPDATE remote_jobs SET reason = ?2 WHERE server = ?1 AND state = 'paused' AND reason = ?3",
-                    params![n, FROZEN_FOR_MEMORY, FROZEN_BY_OWNER],
-                )?;
+                    n,
+                    FROZEN_FOR_MEMORY,
+                    FROZEN_BY_OWNER
+                )
+                .exec(c)
+                .await?;
             }
             Ok(())
         })
@@ -662,10 +657,12 @@ pub async fn set_paused(state: &crate::web::AppState, name: &str, paused: bool) 
 pub async fn load_paused(state: &crate::web::AppState) {
     let names = state
         .db
-        .call(|c| {
-            let mut stmt = c.prepare("SELECT name FROM build_servers WHERE paused = 1")?;
-            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        .run(async |c| {
+            let rows = q!("SELECT name FROM build_servers WHERE paused = 1")
+                .col::<String>(c)
+                .await
+                .map(|v| v.into_iter().map(anyhow::Ok))?;
+            rows.collect::<Result<Vec<_>, _>>()
         })
         .await;
     match names {
@@ -925,9 +922,9 @@ pub fn spawn(state: crate::web::AppState) {
 /// At the start: jobs nobody can follow any more fail, and those that ran on while AgentFlow
 /// restarted are followed again.
 async fn follow_kept_jobs(state: &crate::web::AppState) {
-    match state.db.call(|c| sync::fail_orphans(c)).await {
+    match state.db.run(async |c| fail_orphans(c).await).await {
         Ok(keep) => {
-            let servers = state.db.call(|c| sync::load_servers(c)).await.unwrap_or_default();
+            let servers = state.db.run(async |c| load_servers(c).await).await.unwrap_or_default();
             for (job, rid) in keep {
                 if let Some(server) = servers.iter().find(|s| s.name == job.server).cloned() {
                     tracing::info!("following job #{} on {} again after the restart", job.id, server.name);
@@ -948,7 +945,7 @@ async fn round(
     last_probe: &mut HashMap<String, i64>,
 ) -> anyhow::Result<()> {
     let name = server.name.clone();
-    let mut active = state.db.call(move |c| sync::in_state(c, &name, &["queued", "running", "paused"])).await?;
+    let mut active = state.db.run(async move |c| in_state(c, &name, &["queued", "running", "paused"]).await).await?;
     let now = now_ms();
     let gone = {
         let ids: Vec<i64> = active.iter().map(|j| j.id).collect();
@@ -963,7 +960,7 @@ async fn round(
     }
     active.retain(|j| !gone.contains(&j.id));
     let name = server.name.clone();
-    let stopping = state.db.call(move |c| sync::to_stop(c, &name)).await?;
+    let stopping = state.db.run(async move |c| to_stop(c, &name).await).await?;
     let watched = now - state.remote.lock().unwrap_or_else(|e| e.into_inner()).watched_at < 60_000;
     // Every 5 seconds while jobs wait or run, one is still to be stopped there or someone looks;
     // once a minute otherwise.
@@ -1048,7 +1045,7 @@ async fn round(
             let why = if paused { FROZEN_BY_OWNER } else { FROZEN_FOR_MEMORY };
             if freeze(&data_dir, server, j.id, true).await.is_ok() {
                 let id = j.id;
-                state.db.call(move |c| sync::move_state(c, id, "running", "paused", why)).await?;
+                state.db.run(async move |c| move_state(c, id, "running", "paused", why).await).await?;
             }
         }
         return Ok(());
@@ -1059,7 +1056,7 @@ async fn round(
     {
         if freeze(&data_dir, server, j.id, false).await.is_ok() {
             let id = j.id;
-            state.db.call(move |c| sync::move_state(c, id, "paused", "running", "")).await?;
+            state.db.run(async move |c| move_state(c, id, "paused", "running", "").await).await?;
         }
         return Ok(());
     }
@@ -1068,14 +1065,14 @@ async fn round(
     let mut busy: Vec<Job> = active.iter().filter(|j| j.state != "queued").cloned().collect();
     let alive: Vec<i64> = state.remote.lock().unwrap_or_else(|e| e.into_inner()).running.keys().copied().collect();
     let name = server.name.clone();
-    busy.extend(state.db.call(move |c| sync::held(c, &name, &alive)).await?);
+    busy.extend(state.db.run(async move |c| held(c, &name, &alive).await).await?);
     let live_guard = ServerLive { probe: live_probe.clone(), paused, ..Default::default() };
     for job in active.iter().filter(|j| j.state == "queued") {
         match wait_reason(server, &live_guard, job, &busy) {
             Some(reason) => {
                 if reason != job.reason {
                     let id = job.id;
-                    state.db.call(move |c| sync::move_state(c, id, "queued", "queued", &reason)).await?;
+                    state.db.run(async move |c| move_state(c, id, "queued", "queued", &reason).await).await?;
                 }
             }
             None => {
@@ -1085,12 +1082,9 @@ async fn round(
                 // Only a job that still waits: one cancelled while the builder was asked stays so.
                 let started = state
                     .db
-                    .call(move |c| {
-                        Ok(c.execute(
-                            "UPDATE remote_jobs SET state = 'running', reason = 'copying the changes', started_at = ?2, threads = ?3, slot = ?4
-                             WHERE id = ?1 AND state = 'queued'",
-                            params![id, now_ms(), threads, slot],
-                        )?)
+                    .run(async move |c| {
+                        q!("UPDATE remote_jobs SET state = 'running', reason = 'copying the changes', started_at = ?2, threads = ?3, slot = ?4
+                             WHERE id = ?1 AND state = 'queued'", id, now_ms(), threads, slot).exec(c).await
                     })
                     .await?;
                 if started == 0 {
@@ -1128,7 +1122,7 @@ systemctl --user stop {unit} 2>/dev/null
     if run_script(&state.config.data_dir(), server, &script, Duration::from_secs(30)).await.is_err() {
         return false;
     }
-    let _ = state.db.call(move |c| sync::set_stop_pending(c, id, false)).await;
+    let _ = state.db.run(async move |c| set_stop_pending(c, id, false).await).await;
     true
 }
 
@@ -1139,15 +1133,12 @@ pub async fn cancel(state: &crate::web::AppState, id: i64, by: &str) -> anyhow::
     // job that had started may run on its builder until `try_stop` says otherwise.
     let was = state
         .db
-        .call(move |c| {
-            let job = sync::get(c, id)?.context("no such job")?;
+        .run(async move |c| {
+            let job = get(c, id).await?.context("no such job")?;
             if job.is_finished() {
                 return Ok(None);
             }
-            c.execute(
-                "UPDATE remote_jobs SET state = 'cancelled', reason = ?2, finished_at = ?3, stop_pending = ?4 WHERE id = ?1",
-                params![id, why, now_ms(), job.state != "queued"],
-            )?;
+            q!("UPDATE remote_jobs SET state = 'cancelled', reason = ?2, finished_at = ?3, stop_pending = ?4 WHERE id = ?1", id, why, now_ms(), job.state != "queued").exec(c).await?;
             Ok(Some(job))
         })
         .await?;
@@ -1334,11 +1325,16 @@ async fn flush(state: &crate::web::AppState, job: &Job, out: &mut Out) {
     let counts = (out.lines, out.warnings, out.errors, job.id);
     let r = state
         .db
-        .call(move |c| {
-            c.execute(
+        .run(async move |c| {
+            q!(
                 "UPDATE remote_jobs SET lines = ?1, warnings = ?2, errors = ?3 WHERE id = ?4",
-                params![counts.0, counts.1, counts.2, counts.3],
-            )?;
+                counts.0,
+                counts.1,
+                counts.2,
+                counts.3
+            )
+            .exec(c)
+            .await?;
             Ok(())
         })
         .await;
@@ -1577,20 +1573,25 @@ async fn run_started(
     let (id, sha, changed, sent) = (job.id, synced.sha.clone(), synced.changed as i64, synced.sent);
     let _ = state
         .db
-        .call(move |c| {
-            c.execute(
+        .run(async move |c| {
+            q!(
                 // (A job cancelled meanwhile keeps its reason.)
                 "UPDATE remote_jobs SET commit_sha = ?2, dirty = ?3, sent_bytes = ?4,
                         reason = CASE WHEN state = 'running' THEN '' ELSE reason END WHERE id = ?1",
-                params![id, sha, changed, sent],
-            )?;
+                id,
+                sha,
+                changed,
+                sent
+            )
+            .exec(c)
+            .await?;
             Ok(())
         })
         .await;
 
     // Cancelled while its files were copied (T-165): its command never starts. The copy itself
     // was left to end, so the work folder is whole for the project's next job.
-    if state.db.call(move |c| sync::get(c, id)).await.ok().flatten().is_some_and(|j| j.state == "cancelled") {
+    if state.db.run(async move |c| get(c, id).await).await.ok().flatten().is_some_and(|j| j.state == "cancelled") {
         finish_run(state, server, job, None, out).await;
         return;
     }
@@ -1647,12 +1648,12 @@ async fn finish_run(state: crate::web::AppState, server: BuildServer, job: Job, 
     let id = job.id;
     let _ = state
         .db
-        .call(move |c| {
-            c.execute("UPDATE remote_jobs SET req_id = NULL WHERE id = ?1", [id])?;
+        .run(async move |c| {
+            q!("UPDATE remote_jobs SET req_id = NULL WHERE id = ?1", id).exec(c).await?;
             Ok(())
         })
         .await;
-    if state.db.call(move |c| sync::get(c, id)).await.ok().flatten().is_some_and(|j| j.state == "cancelled") {
+    if state.db.run(async move |c| get(c, id).await).await.ok().flatten().is_some_and(|j| j.state == "cancelled") {
         out.line(&note("cancelled")).await;
         flush(&state, &job, &mut out).await;
         log_finish(&state, &job, "cancelled", None, &out).await;
@@ -1682,8 +1683,8 @@ async fn stream_daemon(
     let id = job.id;
     let _ = state
         .db
-        .call(move |c| {
-            c.execute("UPDATE remote_jobs SET req_id = ?2 WHERE id = ?1", params![id, rid as i64])?;
+        .run(async move |c| {
+            q!("UPDATE remote_jobs SET req_id = ?2 WHERE id = ?1", id, rid as i64).exec(c).await?;
             Ok(())
         })
         .await;
@@ -1826,7 +1827,7 @@ async fn follow(
                                 Reconnected::Streaming => None,
                                 Reconnected::Orphaned => {
                                     let id = job.id;
-                                    let _ = state.db.call(move |c| sync::set_stop_pending(c, id, true)).await;
+                                    let _ = state.db.run(async move |c| set_stop_pending(c, id, true).await).await;
                                     try_stop(state, server, id).await;
                                     Some("its builder restarted and lost the job's output; stopped it there")
                                 }
@@ -1865,7 +1866,7 @@ async fn follow(
                         // It may still run there: stopped when the builder is back, and its slot is
                         // kept until then (T-166).
                         let id = job.id;
-                        let _ = state.db.call(move |c| sync::set_stop_pending(c, id, true)).await;
+                        let _ = state.db.run(async move |c| set_stop_pending(c, id, true).await).await;
                         break None;
                     }
                 }
@@ -1875,7 +1876,7 @@ async fn follow(
                 // once more from here, for one that started after `cancel` looked.
                 crate::builders::hub().kill(&server.name, rid);
                 let id = job.id;
-                let _ = state.db.call(move |c| sync::set_stop_pending(c, id, true)).await;
+                let _ = state.db.run(async move |c| set_stop_pending(c, id, true).await).await;
                 try_stop(state, server, id).await;
                 break None;
             }
@@ -1981,13 +1982,13 @@ async fn daemon_fetch(state: &crate::web::AppState, server: &BuildServer, job: &
     }
     state
         .db
-        .call(move |c| {
-            let list: String = c.query_row("SELECT artifacts FROM remote_jobs WHERE id = ?1", [jid], |r| r.get(0))?;
+        .run(async move |c| {
+            let list: String = q!("SELECT artifacts FROM remote_jobs WHERE id = ?1", jid).one(c).await?;
             let mut v: Vec<String> = serde_json::from_str(&list).unwrap_or_default();
             if !v.contains(&name) {
                 v.push(name);
             }
-            c.execute("UPDATE remote_jobs SET artifacts = ?2 WHERE id = ?1", params![jid, serde_json::to_string(&v)?])?;
+            q!("UPDATE remote_jobs SET artifacts = ?2 WHERE id = ?1", jid, serde_json::to_string(&v)?).exec(c).await?;
             Ok(())
         })
         .await?;
@@ -2001,29 +2002,22 @@ async fn finish(state: &crate::web::AppState, job: &Job, st: &str, reason: &str,
     let what = if job.name.trim().is_empty() { job.command.join(" ") } else { job.name.clone() };
     let _ = state
         .db
-        .call(move |c| {
+        .run(async move |c| {
             let now = now_ms();
-            c.execute(
-                "UPDATE remote_jobs SET state = ?2, reason = ?3, exit_code = ?4, finished_at = ?5 WHERE id = ?1 AND state != 'cancelled'",
-                params![id, s, r, code, now],
-            )?;
+            q!("UPDATE remote_jobs SET state = ?2, reason = ?3, exit_code = ?4, finished_at = ?5 WHERE id = ?1 AND state != 'cancelled'", id, s, r, code, now).exec(c).await?;
             // Its timing: on what the agent said it's on, else the one task in doing (or the one
             // step under way), when that's clear.
-            let (started, on_record, on_milestone): (Option<i64>, Option<i64>, Option<i64>) = c.query_row(
-                "SELECT started_at, on_record, on_milestone FROM remote_jobs WHERE id = ?1",
-                [id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )?;
+            let (started, on_record, on_milestone): (Option<i64>, Option<i64>, Option<i64>) = q!("SELECT started_at, on_record, on_milestone FROM remote_jobs WHERE id = ?1", id).row(c).await.and_then(|r| -> anyhow::Result<_> { let r = &r; Ok((r.get(0)?, r.get(1)?, r.get(2)?)) })?;
             if let (Some(started), "done" | "failed") = (started, s.as_str()) {
-                let p = crate::projects::sync::get_by_id(c, project_id)?;
+                let p = crate::projects::get_by_id(c, project_id).await?;
                 let on = match (on_record, on_milestone) {
-                    (Some(r), _) => crate::records::sync::get(c, r).map(crate::times::On::Record),
-                    (None, Some(m)) => crate::projects::sync::get_milestone(c, m).map(crate::times::On::Step),
-                    (None, None) => crate::times::sync::resolve_on(c, project_id, &p.slug, None),
+                    (Some(r), _) => crate::records::get(c, r).await.map(crate::times::On::Record),
+                    (None, Some(m)) => crate::projects::get_milestone(c, m).await.map(crate::times::On::Step),
+                    (None, None) => crate::times::resolve_on(c, project_id, &p.slug, None).await,
                 };
                 if let Ok(on) = on {
                     let what: String = what.chars().take(200).collect();
-                    crate::times::sync::add(
+                    crate::times::add(
                         c,
                         project_id,
                         &on,
@@ -2038,7 +2032,7 @@ async fn finish(state: &crate::web::AppState, job: &Job, st: &str, reason: &str,
                             job_id: Some(id),
                         },
                         "agentflow",
-                    )?;
+                    ).await?;
                 }
             }
             Ok(())

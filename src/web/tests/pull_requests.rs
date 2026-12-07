@@ -130,12 +130,12 @@ async fn prs_are_listed_read_only_and_merged_on_github() {
 /// A PR stacked on one that can't be merged yet (a draft, failing CI) waits for it: no place in
 /// the order and no "ready", or merging it first would put it into that PR's branch (03-1). "The
 /// agent was told" only when it was (03-5).
-#[test]
-fn a_pr_stacked_on_a_draft_waits_for_it() {
+#[tokio::test]
+async fn a_pr_stacked_on_a_draft_waits_for_it() {
     use crate::github::fake::pr;
     let db = crate::db::Db::open_memory();
-    db.call_blocking(|c| {
-        let p = crate::projects::sync::create(c, "v", "V", "t")?;
+    db.run(async |c| {
+        let p = crate::projects::create(c, "v", "V", "t").await?;
         let mut draft = pr(10, "main", "b10");
         draft.draft = true;
         let mut failing = pr(20, "main", "b20");
@@ -143,13 +143,13 @@ fn a_pr_stacked_on_a_draft_waits_for_it() {
         for info in
             [draft, pr(11, "b10", "b11"), pr(12, "b11", "b12"), failing, pr(21, "b20", "b21"), pr(30, "main", "b30")]
         {
-            crate::prs::sync::upsert(c, &p, "o/r", &info, "poller")?;
+            crate::prs::upsert(c, &p, "o/r", &info, "poller").await?;
         }
         // An older PR, imported: no news of its conflicts.
         let mut imported = pr(40, "main", "b40");
         imported.mergeable = "conflicting".into();
-        crate::prs::sync::upsert(c, &p, "o/r", &imported, "import")?;
-        let lines = crate::web::buttons::pr_lines(c, p.id)?;
+        crate::prs::upsert(c, &p, "o/r", &imported, "import").await?;
+        let lines = crate::web::buttons::pr_lines(c, p.id).await?;
         let line = |n: i64| lines.iter().find(|l| l.number == n).unwrap();
         let shown = |n: i64| (line(n).position, line(n).chip.clone());
         assert_eq!(shown(11), (0, "waits for #10".to_owned()));
@@ -163,63 +163,67 @@ fn a_pr_stacked_on_a_draft_waits_for_it() {
         assert_eq!((shown(40), line(40).note.as_str()), ((0, "conflicts".to_owned()), ""));
         Ok(())
     })
+    .await
     .unwrap();
 }
 
 /// Review of #192, item 1: a PR left on a merged branch isn't first in line under "merge them
 /// from the top": merged first, it would go into that dead branch (03-3).
-#[test]
-fn a_pr_left_on_a_merged_branch_has_no_place_in_the_order() {
+#[tokio::test]
+async fn a_pr_left_on_a_merged_branch_has_no_place_in_the_order() {
     use crate::github::fake::pr;
     let db = crate::db::Db::open_memory();
-    db.call_blocking(|c| {
-        let p = crate::projects::sync::create(c, "v", "V", "t")?;
-        crate::prs::sync::upsert(c, &p, "o/r", &pr(10, "main", "b10"), "poller")?;
-        crate::prs::sync::upsert(c, &p, "o/r", &pr(11, "b10", "b11"), "poller")?;
-        crate::prs::sync::upsert(c, &p, "o/r", &pr(12, "main", "b12"), "poller")?;
+    db.run(async |c| {
+        let p = crate::projects::create(c, "v", "V", "t").await?;
+        crate::prs::upsert(c, &p, "o/r", &pr(10, "main", "b10"), "poller").await?;
+        crate::prs::upsert(c, &p, "o/r", &pr(11, "b10", "b11"), "poller").await?;
+        crate::prs::upsert(c, &p, "o/r", &pr(12, "main", "b12"), "poller").await?;
         let mut merged = pr(10, "main", "b10");
         merged.state = "merged".into();
-        crate::prs::sync::upsert(c, &p, "o/r", &merged, "poller")?;
-        let lines = crate::web::buttons::pr_lines(c, p.id)?;
+        crate::prs::upsert(c, &p, "o/r", &merged, "poller").await?;
+        let lines = crate::web::buttons::pr_lines(c, p.id).await?;
         let shown: Vec<(usize, i64)> = lines.iter().map(|l| (l.position, l.number)).collect();
         assert_eq!(shown, [(0, 11), (1, 12)], "{:?}", lines.iter().map(|l| &l.chip).collect::<Vec<_>>());
         assert!(lines[0].chip.contains("retarget it to main"), "{}", lines[0].chip);
         Ok(())
     })
+    .await
     .unwrap();
 }
 
 /// Review of #192, item 3: a draft first seen with failing CI and conflicts, then made ready with
 /// both still there: its agent hears of them then (03-5), once.
-#[test]
-fn a_draft_made_ready_with_its_problems_is_news() {
+#[tokio::test]
+async fn a_draft_made_ready_with_its_problems_is_news() {
     use crate::github::fake::pr;
     let db = crate::db::Db::open_memory();
-    db.call_blocking(|c| {
-        let p = crate::projects::sync::create(c, "v", "V", "t")?;
+    db.run(async |c| {
+        let p = crate::projects::create(c, "v", "V", "t").await?;
         let mut info = pr(48, "main", "b48");
         (info.ci, info.mergeable, info.draft) = ("failing".into(), "conflicting".into(), true);
-        crate::prs::sync::upsert(c, &p, "o/r", &info, "poller")?;
-        let told = |c: &rusqlite::Connection| -> anyhow::Result<Vec<String>> {
-            Ok(crate::records::sync::recent_events(c, Some(p.id), 20)?
+        crate::prs::upsert(c, &p, "o/r", &info, "poller").await?;
+        let told = async |c: &mut crate::sql::Conn| -> anyhow::Result<Vec<String>> {
+            Ok(crate::records::recent_events(c, Some(p.id), 20)
+                .await?
                 .into_iter()
                 .map(|e| e.kind)
                 .filter(|k| ["pr.ci_failed", "pr.conflicting"].contains(&k.as_str()))
                 .collect())
         };
-        assert!(told(c)?.is_empty(), "a draft's problems aren't news");
+        assert!(told(c).await?.is_empty(), "a draft's problems aren't news");
         info.draft = false;
-        crate::prs::sync::upsert(c, &p, "o/r", &info, "poller")?;
-        let mut kinds = told(c)?;
+        crate::prs::upsert(c, &p, "o/r", &info, "poller").await?;
+        let mut kinds = told(c).await?;
         kinds.sort();
         assert_eq!(kinds, ["pr.ci_failed", "pr.conflicting"]);
-        let lines = crate::web::buttons::pr_lines(c, p.id)?;
+        let lines = crate::web::buttons::pr_lines(c, p.id).await?;
         assert_eq!((lines[0].chip.as_str(), lines[0].note.as_str()), ("CI failing", "the agent was told"));
         // The next round says nothing again.
-        crate::prs::sync::upsert(c, &p, "o/r", &info, "poller")?;
-        assert_eq!(told(c)?.len(), 2);
+        crate::prs::upsert(c, &p, "o/r", &info, "poller").await?;
+        assert_eq!(told(c).await?.len(), 2);
         Ok(())
     })
+    .await
     .unwrap();
 }
 

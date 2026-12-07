@@ -6,7 +6,6 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Form, Json, Router};
-use rusqlite::params;
 use serde::Deserialize;
 use serde_json::json;
 use webauthn_rs::prelude::RegisterPublicKeyCredential;
@@ -16,6 +15,7 @@ use super::{AppError, AppResult, AppState, ClientIp, json_error};
 use crate::activity::{self, Action, Entry, Via};
 use crate::auth::{self, Actor};
 use crate::push::{self, Kind, Notification};
+use crate::q;
 use crate::util::{ago, now_ms};
 use crate::{passkey, tokens};
 
@@ -306,7 +306,8 @@ async fn make_link(
     minutes: i64,
 ) -> anyhow::Result<(String, i64, i64)> {
     let by = by.clone();
-    let (secret, id) = state.db.call(move |c| auth::sync::create_login_link_as(c, kind, person, &by, minutes)).await?;
+    let (secret, id) =
+        state.db.run(async move |c| auth::create_login_link_as(c, kind, person, &by, minutes).await).await?;
     let url = format!("{}/{kind}/{secret}", state.config.public_url.trim_end_matches('/'));
     Ok((url, id, now_ms() + minutes * 60_000))
 }
@@ -355,7 +356,7 @@ async fn person_link(
     Path(id): Path<i64>,
 ) -> AppResult<Response> {
     actor.require_admin()?;
-    let person = state.db.call(move |c| crate::people::sync::get(c, id)).await?.ok_or(AppError::NotFound)?;
+    let person = state.db.run(async move |c| crate::people::get(c, id).await).await?.ok_or(AppError::NotFound)?;
     let link = make_link(&state, auth::purpose::DEVICE, Some(person.id), &actor, auth::LINK_MINUTES).await?;
     log(&state, &actor, &ip, Action::Write, format!("a sign-in link made for {}", person.name())).await;
     render_page(&state, &actor, (None, false), None, Some("people"), Some(made("person", person.id, link))).await
@@ -371,11 +372,11 @@ async fn person_remove(
     actor.require_admin()?;
     let name = state
         .db
-        .call(move |c| {
-            let tx = c.transaction()?;
-            let name = crate::people::sync::get(&tx, id)?.map(|p| p.name());
-            crate::people::sync::remove(&tx, id)?;
-            tx.commit()?;
+        .run(async move |c| {
+            let mut tx = crate::sql::tx(c).await?;
+            let name = crate::people::get(&mut tx, id).await?.map(|p| p.name());
+            crate::people::remove(&mut tx, id).await?;
+            tx.commit().await?;
             Ok(name)
         })
         .await
@@ -396,20 +397,27 @@ async fn link_withdraw(
     let admin = matches!(actor, Actor::Owner { admin: true, .. });
     let link = state
         .db
-        .call(move |c| {
+        .run(async move |c| {
             // Not the links made on the server (`flow server setup` again, `add-device`): those are
             // for when a browser of yours is in someone else's hands, who must not be able to
             // void each one before it's used (the second review).
-            let link: Option<(String, Option<i64>)> = c
-                .query_row(
-                    "UPDATE login_links SET used_at = ?1 WHERE rowid = ?2 AND used_at IS NULL
+            let link: Option<(String, Option<i64>)> = q!(
+                "UPDATE login_links SET used_at = ?1 WHERE rowid = ?2 AND used_at IS NULL
                        AND purpose != 'setup'
                        AND (made_by = ?3 OR (person_id = ?3 AND made_by IS NOT NULL) OR (?4 AND purpose = 'invite'))
                      RETURNING purpose, person_id",
-                    params![now_ms(), id, me, admin],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .ok();
+                now_ms(),
+                id,
+                me,
+                admin
+            )
+            .row(c)
+            .await
+            .and_then(|r| -> anyhow::Result<_> {
+                let r = &r;
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .ok();
             Ok(link)
         })
         .await?;
@@ -441,30 +449,31 @@ async fn render_page(
     let token_dir = state.config.token_dir();
     let (passkeys, devices, toggles, tokens, rotatable, sessions, projects) = state
         .db
-        .call(move |c| {
-            let passkeys = passkey::sync::list(c, me)?;
-            let devices = push::sync::devices(c, me)?;
-            let toggles = Kind::ALL
-                .iter()
-                .map(|&k| Ok((k, push::sync::is_enabled(c, Some(me), k)?)))
-                .collect::<anyhow::Result<Vec<_>>>()?;
-            let tokens = auth::sync::list_tokens(c)?;
-            let rotatable = tokens::sync::rotatable(c, &token_dir)?;
-            let mut stmt = c.prepare(
+        .run(async move |c| {
+            let passkeys = passkey::list(c, me).await?;
+            let devices = push::devices(c, me).await?;
+            let mut toggles = Vec::new();
+            for &k in Kind::ALL.iter() {
+                toggles.push((k, push::is_enabled(c, Some(me), k).await?));
+            }
+            let tokens = auth::list_tokens(c).await?;
+            let rotatable = tokens::rotatable(c, &token_dir).await?;
+            let sessions = q!(
                 "SELECT id, method, user_agent, last_seen_at FROM web_sessions
                  WHERE revoked_at IS NULL AND expires_at > ?1 AND person_id = ?2 ORDER BY last_seen_at DESC",
-            )?;
-            let sessions = stmt
-                .query_map([now, me], |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, Option<String>>(2)?,
-                        r.get::<_, i64>(3)?,
-                    ))
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-            let projects = crate::projects::sync::list(c)?;
+                now,
+                me
+            )
+            .rows(c)
+            .await
+            .map(|v| {
+                v.into_iter().map(|r| -> anyhow::Result<_> {
+                    let r = &r;
+                    Ok((r.get::<i64>(0)?, r.get::<String>(1)?, r.get::<Option<String>>(2)?, r.get::<i64>(3)?))
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+            let projects = crate::projects::list(c).await?;
             Ok((passkeys, devices, toggles, tokens, rotatable, sessions, projects))
         })
         .await?;
@@ -498,7 +507,7 @@ async fn render_page(
 
     let approvals: Vec<(String, String, String, String)> = state
         .db
-        .call(|c| crate::approvals::sync::pending(c))
+        .run(async |c| crate::approvals::pending(c).await)
         .await?
         .iter()
         .map(|a| (a.code.clone(), crate::approvals::describe(a), a.machine.clone(), ago(a.created_at, now)))
@@ -508,22 +517,29 @@ async fn render_page(
     let admin = matches!(actor, Actor::Owner { admin: true, .. });
     let (me_person, people_rows, invites) = state
         .db
-        .call(move |c| {
-            let everyone = crate::people::sync::list(c)?;
+        .run(async move |c| {
+            let everyone = crate::people::list(c).await?;
             let mut rows = Vec::new();
             for p in everyone {
-                let (keys, _) = crate::people::sync::counts(c, p.id)?;
-                let cut = crate::people::cut_line(&crate::people::sync::tokens_to_cut(c, p.id)?);
+                let (keys, _) = crate::people::counts(c, p.id).await?;
+                let cut = crate::people::cut_line(&crate::people::tokens_to_cut(c, p.id).await?);
                 rows.push((p, keys, cut));
             }
-            let mut st = c.prepare(
+            let invites = q!(
                 "SELECT rowid, created_at, expires_at FROM login_links
                  WHERE purpose = 'invite' AND used_at IS NULL AND expires_at > ?1 ORDER BY created_at DESC",
-            )?;
-            let invites = st
-                .query_map([now], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)))?
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok((crate::people::sync::get(c, me)?, rows, invites))
+                now
+            )
+            .rows(c)
+            .await
+            .map(|v| {
+                v.into_iter().map(|r| -> anyhow::Result<_> {
+                    let r = &r;
+                    Ok((r.get::<i64>(0)?, r.get::<i64>(1)?, r.get::<i64>(2)?))
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+            Ok((crate::people::get(c, me).await?, rows, invites))
         })
         .await?;
     let tz = crate::tz::Tz::default();
@@ -625,9 +641,8 @@ async fn render_page(
             let login = |k: &'static str| async move {
                 state
                     .db
-                    .call(move |c| {
-                        Ok(c.query_row("SELECT value FROM settings WHERE key = ?1", [k], |r| r.get::<_, String>(0))
-                            .ok())
+                    .run(async move |c| {
+                        Ok(q!("SELECT value FROM settings WHERE key = ?1", k).one::<String>(c).await.ok())
                     })
                     .await
                     .ok()
@@ -728,9 +743,9 @@ async fn passkey_start(State(state): State<AppState>, Extension(actor): Extensio
     let Some(me) = actor.person() else { return json_error(StatusCode::FORBIDDEN, "sign in first") };
     match state
         .db
-        .call(move |c| {
-            let label = crate::people::sync::get(c, me)?.map(|p| p.name()).unwrap_or_default();
-            pk.start_registration(c, Some(me), &label, &format!("person-{me}"))
+        .run(async move |c| {
+            let label = crate::people::get(c, me).await?.map(|p| p.name()).unwrap_or_default();
+            pk.start_registration(c, Some(me), &label, &format!("person-{me}")).await
         })
         .await
     {
@@ -760,12 +775,12 @@ async fn passkey_finish(
     let Some(me) = actor.person() else { return json_error(StatusCode::FORBIDDEN, "sign in first") };
     match state
         .db
-        .call(move |c| {
+        .run(async move |c| {
             let (key, user) = pk.finish_registration(&body.id, &format!("person-{me}"), &body.credential)?;
-            if user != crate::people::sync::webauthn_id(c, me)? {
+            if user != crate::people::webauthn_id(c, me).await? {
                 anyhow::bail!("this enrolment was started for someone else");
             }
-            crate::passkey::sync::store(c, me, &body.name, &key)
+            crate::passkey::store(c, me, &body.name, &key).await
         })
         .await
     {
@@ -785,7 +800,7 @@ async fn passkey_remove(
 ) -> AppResult<Redirect> {
     actor.require_owner()?;
     let me = actor.person().unwrap_or(0);
-    if !state.db.call(move |c| passkey::sync::remove(c, id, me)).await? {
+    if !state.db.run(async move |c| passkey::remove(c, id, me).await).await? {
         return Err(AppError::NotFound);
     }
     log(&state, &actor, &ip, Action::Write, format!("passkey {id} removed")).await;
@@ -814,7 +829,7 @@ async fn push_subscribe(
     let device = if device.is_empty() { "Browser".to_owned() } else { device };
     let name = device.clone();
     let Some(me) = actor.person() else { return json_error(StatusCode::FORBIDDEN, "sign in first") };
-    match state.db.call(move |c| push::sync::save_subscription(c, &body.subscription, &device, me)).await {
+    match state.db.run(async move |c| push::save_subscription(c, &body.subscription, &device, me).await).await {
         Ok(()) => {
             log(&state, &actor, &ip, Action::Write, format!("notifications turned on for {name}")).await;
             Json(json!({"ok": true})).into_response()
@@ -831,7 +846,7 @@ async fn push_remove(
 ) -> AppResult<Redirect> {
     actor.require_owner()?;
     let me = actor.person().unwrap_or(0);
-    if !state.db.call(move |c| push::sync::remove_device(c, id, me)).await? {
+    if !state.db.run(async move |c| push::remove_device(c, id, me).await).await? {
         return Err(AppError::NotFound);
     }
     log(&state, &actor, &ip, Action::Write, format!("notifications turned off for device {id}")).await;
@@ -876,12 +891,9 @@ async fn github_save(
     let (t, l, w) = (token.clone(), login.clone(), f.which.clone());
     state
         .db
-        .call(move |c| {
-            crate::secrets::sync::store(c, &data, which, &t)?;
-            c.execute(
-                "INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-                rusqlite::params![format!("github.login.{w}"), l],
-            )?;
+        .run(async move |c| {
+            crate::secrets::store(c, &data, which, &t).await?;
+            q!("INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = excluded.value", format!("github.login.{w}"), l).exec(c).await?;
             Ok(())
         })
         .await?;
@@ -897,7 +909,7 @@ async fn github_remove(
 ) -> AppResult<Response> {
     actor.require_owner()?;
     let which = crate::secrets::GitHub::parse(&f.which).map_err(|e| AppError::BadRequest(format!("{e:#}")))?;
-    state.db.call(move |c| crate::secrets::sync::remove(c, which)).await?;
+    state.db.run(async move |c| crate::secrets::remove(c, which).await).await?;
     log(&state, &actor, &ip, Action::Write, format!("GitHub token for {} removed", f.which)).await;
     Ok(Redirect::to("/settings?done=github-removed").into_response())
 }
@@ -943,9 +955,9 @@ async fn notify_save(
     let me = actor.person().unwrap_or(0);
     state
         .db
-        .call(move |c| {
+        .run(async move |c| {
             for k in Kind::ALL {
-                push::sync::set_enabled(c, me, k, on.contains(&k))?;
+                push::set_enabled(c, me, k, on.contains(&k)).await?;
             }
             Ok(())
         })
@@ -964,7 +976,7 @@ async fn token_revoke(
     Path(id): Path<i64>,
 ) -> AppResult<Redirect> {
     actor.require_owner()?;
-    if !state.db.call(move |c| auth::sync::revoke_token(c, id)).await? {
+    if !state.db.run(async move |c| auth::revoke_token(c, id).await).await? {
         return Err(AppError::NotFound);
     }
     log(&state, &actor, &ip, Action::Write, format!("token {id} revoked")).await;
@@ -983,7 +995,7 @@ async fn token_rotate(
     // Refused for tokens that live on other machines: say why instead of a server error.
     let (new_id, path) = state
         .db
-        .call(move |c| tokens::sync::rotate(c, id, &dir, &by))
+        .run(async move |c| tokens::rotate(c, id, &dir, &by).await)
         .await
         .map_err(|e| AppError::BadRequest(format!("{e:#}")))?;
     log(&state, &actor, &ip, Action::Write, format!("token {id} rotated to {new_id}, written to {}", path.display()))
@@ -1002,11 +1014,15 @@ async fn session_end(
     // Only the person's own browsers.
     let n = state
         .db
-        .call(move |c| {
-            Ok(c.execute(
+        .run(async move |c| {
+            q!(
                 "UPDATE web_sessions SET revoked_at = ?1 WHERE id = ?2 AND person_id = ?3 AND revoked_at IS NULL",
-                params![now_ms(), id, me],
-            )?)
+                now_ms(),
+                id,
+                me
+            )
+            .exec(c)
+            .await
         })
         .await?;
     if n == 0 {

@@ -103,6 +103,27 @@ impl Db {
         pool.acquire().await.context("no database connection")
     }
 
+    /// Runs `f` with a connection from sqlx's pool.
+    pub async fn run<T>(&self, f: impl AsyncFnOnce(&mut crate::sql::Conn) -> anyhow::Result<T>) -> anyhow::Result<T> {
+        let mut conn = self.conn().await?;
+        f(&mut conn).await
+    }
+
+    /// Runs `f` as one write: in a transaction that holds the write lock from its first statement,
+    /// committed when `f` returns Ok and rolled back when it returns an error (or the request is
+    /// dropped). What `f` reads is what it writes over, and nothing of it is left half done.
+    ///
+    /// A refusal that should undo the closure's earlier writes must be an `Err`: an `Ok` commits.
+    pub async fn run_write<T>(
+        &self,
+        f: impl AsyncFnOnce(&mut crate::sql::Conn) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        let mut tx = self.begin().await?;
+        let out = f(&mut tx).await?;
+        tx.commit().await?;
+        Ok(out)
+    }
+
     /// A transaction on a connection of its own (`crate::sql::tx` for one on a connection you
     /// hold): committed with `commit()`, rolled back when dropped without it, so an error or a
     /// dropped request leaves nothing half done.

@@ -139,7 +139,7 @@ fn spark(vals: &[f64], warn: bool) -> String {
 async fn hour_and_now(state: &AppState) -> (machine::Totals, Vec<machine::Totals>) {
     let now = machine::totals_now().await;
     let from = now.at - 3_600_000;
-    let mut hour = state.db.call(move |c| machine::sync::totals_since(c, from)).await.unwrap_or_default();
+    let mut hour = state.db.run(async move |c| machine::totals_since(c, from).await).await.unwrap_or_default();
     hour.push(now);
     (now, hour)
 }
@@ -258,16 +258,15 @@ pub async fn build_machines(state: &AppState, only: Option<&str>, today: i64) ->
     let names: Vec<String> = list.iter().map(|b| b.name.clone()).collect();
     let db: Vec<(Vec<Job>, remote::Counts)> = state
         .db
-        .call(move |c| {
-            names
-                .iter()
-                .map(|n| {
-                    Ok((
-                        remote::sync::in_state(c, n, &["running", "paused", "queued"])?,
-                        remote::sync::counts(c, n, today)?,
-                    ))
-                })
-                .collect()
+        .run(async move |c| {
+            let mut out = Vec::new();
+            for n in &names {
+                out.push((
+                    remote::in_state(c, n, &["running", "paused", "queued"]).await?,
+                    remote::counts(c, n, today).await?,
+                ));
+            }
+            anyhow::Ok(out)
         })
         .await?;
     let now = now_ms();
@@ -579,7 +578,7 @@ async fn machine_page(
         })
         .labels("Newer jobs", "Older jobs");
     let (n, offset) = (name.clone(), pager.offset(PER_PAGE));
-    let jobs = state.db.call(move |c| remote::sync::history(c, &n, show, PER_PAGE, offset)).await?;
+    let jobs = state.db.run(async move |c| remote::history(c, &n, show, PER_PAGE, offset).await).await?;
     let path = vec![PathPart::link("Machines", "/machines"), PathPart::here(name.clone())];
     let shows = [("All", remote::Show::All), ("Failed", remote::Show::Failed), ("Running", remote::Show::Running)]
         .into_iter()

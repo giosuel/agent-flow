@@ -8,13 +8,13 @@ use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::post;
 use axum::{Extension, Form, Router};
-use rusqlite::Connection;
 use serde_json::Value;
 
 use super::{AppError, AppResult, AppState, ClientIp};
 use crate::activity::{self, Action, Entry, Via};
 use crate::auth::Actor;
 use crate::records::{self, Kind, Query, Record};
+use crate::sql::Conn;
 use crate::util::ago;
 
 pub fn routes() -> Router<AppState> {
@@ -39,21 +39,23 @@ pub struct Item {
 }
 
 /// The newest release's label (its tag, else its title) for a project.
-pub fn latest_release(c: &Connection, project_id: i64) -> anyhow::Result<Option<String>> {
-    let mut list = records::sync::query(
+pub async fn latest_release(c: &mut Conn, project_id: i64) -> anyhow::Result<Option<String>> {
+    let mut list = records::query(
         c,
         &Query { project_id: Some(project_id), kinds: vec![Kind::Release], limit: 0, ..Default::default() },
-    )?;
+    )
+    .await?;
     list.sort_by_key(|r| r.created_at);
     Ok(list.last().map(|r| if r.str("tag").is_empty() { r.title.clone() } else { r.str("tag").to_owned() }))
 }
 
 /// The project's builds that are still offered, oldest first.
-pub fn builds_oldest_first(c: &Connection, project_id: i64) -> anyhow::Result<Vec<Record>> {
-    let mut list = records::sync::query(
+pub async fn builds_oldest_first(c: &mut Conn, project_id: i64) -> anyhow::Result<Vec<Record>> {
+    let mut list = records::query(
         c,
         &Query { project_id: Some(project_id), kinds: vec![Kind::Build], limit: 0, ..Default::default() },
-    )?;
+    )
+    .await?;
     list.retain(|b| b.state != "withdrawn");
     list.sort_by_key(|b| (b.created_at, b.number));
     Ok(list)
@@ -159,8 +161,8 @@ pub enum Place<'a> {
     Build,
 }
 
-pub fn view(
-    c: &Connection,
+pub async fn view(
+    c: &mut Conn,
     project_id: i64,
     slug: &str,
     place: Place<'_>,
@@ -168,12 +170,12 @@ pub fn view(
     is_owner: bool,
     now: i64,
 ) -> anyhow::Result<View> {
-    let items = crate::totest::sync::open_items(c, project_id)?;
+    let items = crate::totest::open_items(c, project_id).await?;
     let current = match &place {
         Place::Release(r) => Some(if r.str("tag").is_empty() { r.title.clone() } else { r.str("tag").to_owned() }),
-        Place::Build => latest_release(c, project_id)?,
+        Place::Build => latest_release(c, project_id).await?,
     };
-    let builds = builds_oldest_first(c, project_id)?;
+    let builds = builds_oldest_first(c, project_id).await?;
     let refs: Vec<&Record> = builds.iter().collect();
     let cx = Context {
         builds: &refs,
@@ -222,9 +224,9 @@ async fn mark(
     let (s, i, v, by) = (slug.clone(), id.clone(), verdict.clone(), actor.name());
     let done = state
         .db
-        .call(move |c| {
-            let r = records::sync::find_str(c, &format!("{s}/{i}"), None)?;
-            crate::totest::sync::owner_mark(c, &r, &v, &note, &by)
+        .run(async move |c| {
+            let r = records::find_str(c, &format!("{s}/{i}"), None).await?;
+            crate::totest::owner_mark(c, &r, &v, &note, &by).await
         })
         .await
         .map_err(|e| AppError::BadRequest(format!("{e:#}")))?;

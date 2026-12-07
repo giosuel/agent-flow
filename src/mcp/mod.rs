@@ -24,6 +24,7 @@ use serde_json::json;
 
 use crate::activity::{self, Action, Entry, Via};
 use crate::auth::Actor;
+use crate::sql::Conn;
 use crate::web::AppState;
 
 /// What every agent sees when it connects. The handbook comes later through `handbook_read()`.
@@ -128,15 +129,15 @@ impl FlowMcp {
         let (unread, news) = self
             .state
             .db
-            .call(move |c| match &a {
+            .run(async move |c| match &a {
                 Actor::Project { project_id, slug, .. } => {
                     // A sign of life; the first call of a new agent also starts its read cursor.
-                    crate::projects::sync::seen(c, *project_id)?;
+                    crate::projects::seen(c, *project_id).await?;
                     if carry {
-                        let news = crate::waiting::sync::read_news(c, *project_id, slug)?;
+                        let news = crate::waiting::read_news(c, *project_id, slug).await?;
                         Ok((0, news.iter().map(crate::waiting::news_json).collect::<Vec<_>>()))
                     } else {
-                        Ok((crate::waiting::sync::unread_count(c, *project_id, slug)?, Vec::new()))
+                        Ok((crate::waiting::unread_count(c, *project_id, slug).await?, Vec::new()))
                     }
                 }
                 _ => Ok((0, Vec::new())),
@@ -210,8 +211,8 @@ impl Outcome {
 }
 
 /// A record a tool may change: in the caller's own project (any, for the consultant).
-pub fn writable(c: &rusqlite::Connection, actor: &Actor, id: &str) -> anyhow::Result<crate::records::Record> {
-    let r = crate::records::sync::find_str(c, id, actor.project())?;
+pub async fn writable(c: &mut Conn, actor: &Actor, id: &str) -> anyhow::Result<crate::records::Record> {
+    let r = crate::records::find_str(c, id, actor.project()).await?;
     if !actor.can_write_project(r.project_id) {
         anyhow::bail!("your token can change only your own project's records; {} belongs to {}", r.ref_id, r.project);
     }
@@ -220,8 +221,8 @@ pub fn writable(c: &rusqlite::Connection, actor: &Actor, id: &str) -> anyhow::Re
 
 /// The project a tool acts on. A project token acts on its own project and may read others; the
 /// consultant (admin) names the project; the owner's devices only read.
-pub fn target_project(
-    conn: &rusqlite::Connection,
+pub async fn target_project(
+    conn: &mut Conn,
     actor: &Actor,
     project: Option<&str>,
     write: bool,
@@ -232,17 +233,17 @@ pub fn target_project(
             Some(p) if p != slug && write => {
                 anyhow::bail!("your token can change only {slug}; ask {p}'s agent or the consultant")
             }
-            Some(p) => crate::projects::sync::require(conn, p),
-            None => crate::projects::sync::require(conn, slug),
+            Some(p) => crate::projects::require(conn, p).await,
+            None => crate::projects::require(conn, slug).await,
         },
         Actor::Admin { .. } | Actor::System(_) => {
-            crate::projects::sync::require(conn, project.ok_or_else(|| anyhow::anyhow!("say which project"))?)
+            crate::projects::require(conn, project.ok_or_else(|| anyhow::anyhow!("say which project"))?).await
         }
         Actor::Device { .. } | Actor::Owner { .. } => {
             if write {
                 anyhow::bail!("this token can only read");
             }
-            crate::projects::sync::require(conn, project.ok_or_else(|| anyhow::anyhow!("say which project"))?)
+            crate::projects::require(conn, project.ok_or_else(|| anyhow::anyhow!("say which project"))?).await
         }
         Actor::Builder { .. } => anyhow::bail!("a builder's token is only for building"),
         Actor::Anonymous => anyhow::bail!("not signed in"),

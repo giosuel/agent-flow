@@ -237,7 +237,7 @@ pub fn spawn_sampler(state: crate::web::AppState) {
         let mut first = true;
         loop {
             tick.tick().await;
-            let checkouts = match state.db.call(|c| sync::checkout_dirs(c)).await {
+            let checkouts = match state.db.run(async |c| checkout_dirs(c).await).await {
                 Ok(c) => c,
                 Err(e) => {
                     tracing::warn!("machine sample: {e:#}");
@@ -254,7 +254,7 @@ pub fn spawn_sampler(state: crate::web::AppState) {
             sampler = s;
             // The whole machine every minute, for the cards' last hour.
             let t = totals_now().await;
-            if let Err(e) = state.db.call(move |c| sync::store_totals(c, &t)).await {
+            if let Err(e) = state.db.run(async move |c| store_totals(c, &t).await).await {
                 tracing::warn!("machine sample: {e:#}");
             }
             if std::mem::take(&mut first) {
@@ -262,7 +262,7 @@ pub fn spawn_sampler(state: crate::web::AppState) {
                 continue;
             }
             let now = crate::util::now_ms();
-            if let Err(e) = state.db.call(move |c| sync::store(c, now, &shares)).await {
+            if let Err(e) = state.db.run(async move |c| store(c, now, &shares).await).await {
                 tracing::warn!("machine sample: {e:#}");
             }
             beat.round();

@@ -12,12 +12,13 @@
 
 use std::collections::HashMap;
 
-use rusqlite::Connection;
 use serde_json::Value;
 
 use super::notes::Choice;
 use super::totest::{Context, Group, Item, grouped, item};
+use crate::q;
 use crate::records::{self, Kind, Query, Record};
+use crate::sql::Conn;
 use crate::tz::Tz;
 use crate::util::ago;
 
@@ -207,8 +208,8 @@ fn primary(g: &[Record]) -> &Record {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn view(
-    c: &Connection,
+pub async fn view(
+    c: &mut Conn,
     slug: &str,
     project_id: i64,
     f: &Filter,
@@ -217,10 +218,10 @@ pub fn view(
     now: i64,
     tz: &Tz,
 ) -> anyhow::Result<BuildsView> {
-    let builds = super::totest::builds_oldest_first(c, project_id)?;
+    let builds = super::totest::builds_oldest_first(c, project_id).await?;
     let refs: Vec<&Record> = builds.iter().collect();
     let groups = groups_of(&refs);
-    let release = super::totest::latest_release(c, project_id)?;
+    let release = super::totest::latest_release(c, project_id).await?;
     let newest_group = groups.first();
     let newest_short = newest_group.map(|g| primary(g).short_id());
     // An item of any record of a build (one commit, several platforms) counts as the build's,
@@ -232,10 +233,11 @@ pub fn view(
             g.iter().map(move |r| (r.short_id(), p.clone()))
         })
         .collect();
-    let mut items = records::sync::query(
+    let mut items = records::query(
         c,
         &Query { project_id: Some(project_id), kinds: vec![Kind::Test], limit: 0, ..Default::default() },
-    )?;
+    )
+    .await?;
     items.sort_by_key(|r| (r.created_at, r.number));
     let cx = Context {
         builds: &refs,
@@ -405,10 +407,7 @@ pub fn view(
             }
         }
         for b in g {
-            let mut stmt = c.prepare(
-                "SELECT r.state FROM links l JOIN records r ON r.id = l.from_id WHERE l.to_id = ?1 AND l.relation = 'feedback_on'",
-            )?;
-            let states: Vec<String> = stmt.query_map([b.id], |x| x.get(0))?.collect::<Result<_, _>>()?;
+            let states: Vec<String> = q!("SELECT r.state FROM links l JOIN records r ON r.id = l.from_id WHERE l.to_id = ?1 AND l.relation = 'feedback_on'", b.id).col(c).await.map(|v| v.into_iter().map(anyhow::Ok))?.collect::<Result<_, _>>()?;
             for s in states {
                 match s.as_str() {
                     "works" => works += 1,
@@ -515,12 +514,12 @@ mod tests {
     use crate::records::NewRecord;
     use serde_json::json;
 
-    #[test]
-    fn an_earlier_builds_items_count_whichever_platform_they_came_with() {
+    #[tokio::test]
+    async fn an_earlier_builds_items_count_whichever_platform_they_came_with() {
         let db = crate::db::Db::open_memory();
-        db.call_blocking(|c| {
-            let p = crate::projects::sync::create(c, "vinculum", "Vinculum", "test")?.id;
-            let add = |kind, title: &str, at: i64, data: Value| {
+        db.run(async |c| {
+            let p = crate::projects::create(c, "vinculum", "Vinculum", "test").await?.id;
+            let add = async |c: &mut crate::sql::Conn, kind: Kind, title: &str, at: i64, data: Value| {
                 let data = data.as_object().cloned().unwrap_or_default();
                 let new = NewRecord {
                     kind: Some(kind),
@@ -529,32 +528,33 @@ mod tests {
                     data,
                     ..Default::default()
                 };
-                records::sync::create(c, p, "vinculum", new)
+                records::create(c, p, "vinculum", new).await
             };
-            add(Kind::Test, "Tray icon", 50, json!({"category": "Tray"}))?;
+            add(c, Kind::Test, "Tray icon", 50, json!({"category": "Tray"})).await?;
             // One commit for two platforms, Windows first (B-1, B-2), then a newer build (B-3).
-            add(Kind::Build, "One", 100, json!({"commit": "c1", "platform": "windows-x86_64"}))?;
-            add(Kind::Build, "One", 101, json!({"commit": "c1"}))?;
-            add(Kind::Build, "Two", 200, json!({"commit": "c2"}))?;
-            let v = view(c, "vinculum", p, &Filter::default(), true, false, 300, &Tz::default())?;
+            add(c, Kind::Build, "One", 100, json!({"commit": "c1", "platform": "windows-x86_64"})).await?;
+            add(c, Kind::Build, "One", 101, json!({"commit": "c1"})).await?;
+            add(c, Kind::Build, "Two", 200, json!({"commit": "c2"})).await?;
+            let v = view(c, "vinculum", p, &Filter::default(), true, false, 300, &Tz::default()).await?;
             let from: Vec<(&str, &str)> = v.froms.iter().map(|x| (x.0.as_str(), x.1.as_str())).collect();
             assert!(from.iter().any(|(label, n)| label.starts_with("B-2 ") && *n == "1"), "{from:?}");
             let item = &v.groups[0].items[0];
             assert_eq!(item.chip.as_ref().map(|x| x.1.as_str()), Some("in B-2"));
             let picked = Filter::new(None, None, Some("B-2"), None);
-            let v = view(c, "vinculum", p, &picked, true, false, 300, &Tz::default())?;
+            let v = view(c, "vinculum", p, &picked, true, false, 300, &Tz::default()).await?;
             assert_eq!(v.groups.iter().map(|g| g.items.len()).sum::<usize>(), 1);
             Ok(())
         })
+        .await
         .unwrap();
     }
 
-    #[test]
-    fn the_menus_count_what_picking_shows() {
+    #[tokio::test]
+    async fn the_menus_count_what_picking_shows() {
         let db = crate::db::Db::open_memory();
-        db.call_blocking(|c| {
-            let p = crate::projects::sync::create(c, "vinculum", "Vinculum", "test")?.id;
-            let add = |kind, title: &str, at: i64, data: Value| {
+        db.run(async |c| {
+            let p = crate::projects::create(c, "vinculum", "Vinculum", "test").await?.id;
+            let add = async |c: &mut crate::sql::Conn, kind: Kind, title: &str, at: i64, data: Value| {
                 let data = data.as_object().cloned().unwrap_or_default();
                 let new = NewRecord {
                     kind: Some(kind),
@@ -563,27 +563,28 @@ mod tests {
                     data,
                     ..Default::default()
                 };
-                records::sync::create(c, p, "vinculum", new)
+                records::create(c, p, "vinculum", new).await
             };
             // One item from an earlier build (B-1), one from the newest (B-2), both in UI.
-            add(Kind::Test, "Old menu", 50, json!({"category": "UI"}))?;
-            add(Kind::Build, "One", 100, json!({"commit": "c1"}))?;
-            add(Kind::Test, "New menu", 150, json!({"category": "UI"}))?;
-            add(Kind::Build, "Two", 200, json!({"commit": "c2"}))?;
-            let shown = |f: &Filter| -> anyhow::Result<usize> {
-                let v = view(c, "vinculum", p, f, true, false, 300, &Tz::default())?;
+            add(c, Kind::Test, "Old menu", 50, json!({"category": "UI"})).await?;
+            add(c, Kind::Build, "One", 100, json!({"commit": "c1"})).await?;
+            add(c, Kind::Test, "New menu", 150, json!({"category": "UI"})).await?;
+            add(c, Kind::Build, "Two", 200, json!({"commit": "c2"})).await?;
+            let shown = async |c: &mut crate::sql::Conn, f: &Filter| -> anyhow::Result<usize> {
+                let v = view(c, "vinculum", p, f, true, false, 300, &Tz::default()).await?;
                 Ok(v.groups.iter().map(|g| g.items.len()).sum())
             };
-            let v = view(c, "vinculum", p, &Filter::default(), true, false, 300, &Tz::default())?;
+            let v = view(c, "vinculum", p, &Filter::default(), true, false, 300, &Tz::default()).await?;
             // Unfiltered, the list holds the earlier one; the newest build's card has the other.
-            assert_eq!(shown(&Filter::default())?, 1);
+            assert_eq!(shown(c, &Filter::default()).await?, 1);
             let ui = v.cats.iter().find(|x| x.0 == "UI").expect("UI in the menu");
-            assert_eq!(ui.1, shown(&Filter::new(None, Some("UI"), None, None))?.to_string(), "{:?}", v.cats);
+            assert_eq!(ui.1, shown(c, &Filter::new(None, Some("UI"), None, None)).await?.to_string(), "{:?}", v.cats);
             assert_eq!(ui.1, "2");
             let b2 = v.froms.iter().find(|x| x.0.starts_with("B-2 ")).expect("the newest build in From");
-            assert_eq!(b2.1, shown(&Filter::new(None, None, Some("B-2"), None))?.to_string(), "{:?}", v.froms);
+            assert_eq!(b2.1, shown(c, &Filter::new(None, None, Some("B-2"), None)).await?.to_string(), "{:?}", v.froms);
             Ok(())
         })
+        .await
         .unwrap();
     }
 

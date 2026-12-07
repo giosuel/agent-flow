@@ -463,18 +463,19 @@ pub async fn submit(
     let dd = d.clone();
     let repo2 = repo.clone();
     let plan = db
-        .call(move |c| {
-            let project = crate::mcp::target_project(c, &a, dd.project.as_deref(), true)?;
-            let find = |r: &str| -> anyhow::Result<Record> {
-                records::sync::try_find(c, &RecordRef::parse(r.trim())?, Some(&project.slug))?
+        .run(async move |c| {
+            let project = crate::mcp::target_project(c, &a, dd.project.as_deref(), true).await?;
+            async fn find(c: &mut Conn, project: &crate::projects::Project, r: &str) -> anyhow::Result<Record> {
+                records::try_find(c, &RecordRef::parse(r.trim())?, Some(&project.slug))
+                    .await?
                     .filter(|r| r.project_id == project.id && r.kind == Kind::Contribution)
                     .ok_or_else(|| anyhow::anyhow!("{} has no contribution {}", project.slug, r.trim()))
-            };
+            }
             let plan = if kind.is_new() {
                 crate::github::check_repo(&repo2)?;
                 match dd.revise.trim() {
                     "" => {
-                        crate::contributions::sync::check_room(c, project.id)?;
+                        crate::contributions::check_room(c, project.id).await?;
                         Plan {
                             project_id: project.id,
                             slug: project.slug.clone(),
@@ -487,7 +488,7 @@ pub async fn submit(
                         }
                     }
                     r => {
-                        let r = find(r)?;
+                        let r = find(c, &project, r).await?;
                         if !matches!(r.state.as_str(), "draft" | "shown") {
                             bail!("{} was {} already; a new version goes into a new draft", r.short_id(), r.state);
                         }
@@ -511,7 +512,7 @@ pub async fn submit(
                 if on.is_empty() {
                     bail!("say which contribution it's for, e.g. on: C-4");
                 }
-                let r = find(on)?;
+                let r = find(c, &project, on).await?;
                 if !matches!(r.state.as_str(), "sent" | "merged" | "closed") || r.data.get("number").is_none() {
                     bail!("{} isn't sent yet; change its draft instead", r.short_id());
                 }
@@ -550,14 +551,16 @@ pub async fn submit(
                 }
             };
             if !dd.agreed.trim().is_empty() {
-                let ok = records::sync::try_find(c, &RecordRef::parse(dd.agreed.trim())?, Some(&project.slug))?
+                let ok = records::try_find(c, &RecordRef::parse(dd.agreed.trim())?, Some(&project.slug))
+                    .await?
                     .is_some_and(|r| r.kind == Kind::Decision && r.project_id == project.id);
                 if !ok {
                     bail!("{} isn't a decision of {}", dd.agreed.trim(), project.slug);
                 }
             }
             if !dd.task.trim().is_empty() {
-                records::sync::try_find(c, &RecordRef::parse(dd.task.trim())?, Some(&project.slug))?
+                records::try_find(c, &RecordRef::parse(dd.task.trim())?, Some(&project.slug))
+                    .await?
                     .filter(|r| r.project_id == project.id)
                     .ok_or_else(|| anyhow::anyhow!("{} has no record {}", project.slug, dd.task.trim()))?;
             }
@@ -599,12 +602,12 @@ pub async fn submit(
     };
 
     let author = actor.name();
-    db.write(move |c| {
+    db.run_write(async move |c| {
         // The plan is from before the import, which can take a while: the record is read again
         // here, and a draft the owner sent, dropped or sent back since isn't written over.
         let mut plan = plan;
         if let Some(old) = &plan.record {
-            let now = records::sync::get(c, old.id)?;
+            let now = records::get(c, old.id).await?;
             still_as_planned(old, &now, kind)?;
             plan.record = Some(now);
         }
@@ -640,7 +643,7 @@ pub async fn submit(
             }
             match &plan.record {
                 None => {
-                    let r = records::sync::create(
+                    let r = records::create(
                         c,
                         plan.project_id,
                         &author,
@@ -652,7 +655,8 @@ pub async fn submit(
                             data,
                             ..Default::default()
                         },
-                    )?;
+                    )
+                    .await?;
                     (r, String::new())
                 }
                 Some(old) => {
@@ -664,7 +668,7 @@ pub async fn submit(
                         quiet: true,
                         ..Default::default()
                     };
-                    let (r, _) = records::sync::update(c, old, &author, patch)?;
+                    let (r, _) = records::update(c, old, &author, patch).await?;
                     let what = format!("sent version {} of the draft: {}", plan.version, r.title);
                     (r, what)
                 }
@@ -681,7 +685,7 @@ pub async fn submit(
             let mut patch_data = Map::new();
             patch_data.insert("reply".into(), Value::Object(reply));
             let (r, _) =
-                records::sync::update(c, old, &author, Patch { data: patch_data, quiet: true, ..Default::default() })?;
+                records::update(c, old, &author, Patch { data: patch_data, quiet: true, ..Default::default() }).await?;
             let what = if plan.version > 1 {
                 format!("sent version {} of the {} draft for {}", plan.version, kind.as_str(), r.title)
             } else {
@@ -695,7 +699,7 @@ pub async fn submit(
         };
         // A new record has its own "created" event already.
         if plan.record.is_some() {
-            records::sync::event(c, Some(r.project_id), Some(r.id), "contribution.drafted", &what, &author)?;
+            records::event(c, Some(r.project_id), Some(r.id), "contribution.drafted", &what, &author).await?;
         }
         Ok(r)
     })
@@ -1181,9 +1185,9 @@ pub async fn send(
     // Claim it, so a second press (or tab) can't send it twice: in one transaction with the
     // owner's edits, which go in with the claim or not at all.
     let r = db
-        .call(move |c| {
-            let tx = c.transaction()?;
-            let r = records::sync::get(&tx, record_id)?;
+        .run(async move |c| {
+            let mut tx = crate::sql::tx(c).await?;
+            let r = records::get(&mut tx, record_id).await?;
             if fingerprint(&r) != fingerprint_seen {
                 bail!("the draft changed since you opened it; look at it again");
             }
@@ -1194,9 +1198,10 @@ pub async fn send(
             if p.state != "shown" {
                 bail!("the draft isn't waiting for you (it's {})", p.state);
             }
-            sync::claim(&tx, &r)?;
-            let r = sync::save_edits(&tx, &records::sync::get(&tx, record_id)?, &title, &body, &by1)?;
-            tx.commit()?;
+            claim(&mut tx, &r).await?;
+            let current = records::get(&mut tx, record_id).await?;
+            let r = save_edits(&mut tx, &current, &title, &body, &by1).await?;
+            tx.commit().await?;
             Ok(r)
         })
         .await?;
@@ -1205,26 +1210,27 @@ pub async fn send(
     match result {
         Ok((url, fork)) => {
             let url2 = url.clone();
-            db.call(move |c| {
-                let r = records::sync::get(c, id)?;
-                sync::finish_sent(c, &r, &url2, fork.as_deref(), &by2)
+            db.run(async move |c| {
+                let r = records::get(c, id).await?;
+                finish_sent(c, &r, &url2, fork.as_deref(), &by2).await
             })
             .await?;
             Ok(url)
         }
         Err(e) => {
             let msg = format!("{e:#}");
-            db.call(move |c| {
-                let r = records::sync::get(c, id)?;
-                sync::set_pending_state(c, &r, "shown", None, &by2)?;
-                records::sync::event(
+            db.run(async move |c| {
+                let r = records::get(c, id).await?;
+                set_pending_state(c, &r, "shown", None, &by2).await?;
+                records::event(
                     c,
                     Some(r.project_id),
                     Some(r.id),
                     "contribution.failed",
                     &format!("Sending {} failed: {msg}", r.short_id()),
                     "github",
-                )?;
+                )
+                .await?;
                 Ok(())
             })
             .await?;
@@ -1240,7 +1246,6 @@ pub const SENDING_ALREADY: &str = "it's being sent already";
 /// UPDATE itself, as in `actions::claim`: of two presses at once (a double tap, two tabs), each
 /// read "shown", and only one finds it so when it writes. Before, both went on to post it (NEW-1).
 /// A note that AgentFlow restarted during an earlier send goes with the claim.
-#[allow(dead_code)] // its callers move to sqlx later in T-331
 async fn claim(conn: &mut Conn, r: &Record) -> anyhow::Result<()> {
     let p = pending(r).context("there's no draft here")?;
     let now = crate::util::now_ms();
@@ -1371,7 +1376,6 @@ async fn push_and_post(env: &Env<'_>, poster: &dyn Poster, r: &Record) -> anyhow
     Ok((url, fork))
 }
 
-#[allow(dead_code)] // its callers move to sqlx later in T-331
 async fn finish_sent(conn: &mut Conn, r: &Record, url: &str, fork: Option<&str>, by: &str) -> anyhow::Result<Record> {
     let p = pending(r).context("there's no draft here")?;
     let kind = p.kind;
