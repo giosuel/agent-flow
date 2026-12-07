@@ -174,7 +174,7 @@ impl FlowMcp {
                 let project = target_project(c, &a, p.project.as_deref(), false)?;
                 let buttons = |c: &rusqlite::Connection, id: i64| -> anyhow::Result<Vec<Value>> {
                     let mut out = Vec::new();
-                    for b in actions::for_record(c, id)? {
+                    for b in actions::sync::for_record(c, id)? {
                         let why = actions::enabled(c, &b)?.err();
                         out.push(json!({"id": b.id, "label": b.label, "state": b.state, "locked_because": why, "exit_code": b.exit_code}));
                     }
@@ -271,7 +271,7 @@ impl FlowMcp {
                     } else {
                         let command = crate::prs::tag_command(proj.repo.trim(), tag, &message);
                         let requires: Vec<String> = p.waits_for.clone();
-                        let id = crate::actions::add(
+                        let id = crate::actions::sync::add(
                             &tx,
                             &r,
                             &crate::actions::NewButton {
@@ -327,7 +327,7 @@ impl FlowMcp {
                 // by one with the new message, so what the owner reads is what gets tagged.
                 let mut button = Value::Null;
                 let tag = r.str("tag").to_owned();
-                for old in crate::actions::for_record(&tx, r.id)? {
+                for old in crate::actions::sync::for_record(&tx, r.id)? {
                     let ours = crate::prs::is_server_command(&old.command) && old.command.contains("/git/tags -f tag=");
                     if !ours || old.state != "waiting" {
                         continue;
@@ -339,8 +339,8 @@ impl FlowMcp {
                     if command == old.command {
                         continue;
                     }
-                    crate::actions::withdraw(&tx, old.id, &a.name())?;
-                    let id = crate::actions::add(
+                    crate::actions::sync::withdraw(&tx, old.id, &a.name())?;
+                    let id = crate::actions::sync::add(
                         &tx,
                         &r,
                         &crate::actions::NewButton {
@@ -399,7 +399,7 @@ impl FlowMcp {
                     workdir: &p.workdir,
                     requires: &p.requires,
                 };
-                let id = actions::add(&tx, &r, &button, &a.name())?;
+                let id = actions::sync::add(&tx, &r, &button, &a.name())?;
                 tx.commit()?;
                 Ok(Outcome::new(json!({"button": id, "on": r.ref_id}))
                     .summary(format!("button \"{}\" added to {}", p.label.trim(), r.short_id()))
@@ -422,10 +422,10 @@ impl FlowMcp {
             .state
             .db
             .call(move |c| {
-                let b = actions::get(c, p.id)?.ok_or_else(|| anyhow::anyhow!("no button {}", p.id))?;
+                let b = actions::sync::get(c, p.id)?.ok_or_else(|| anyhow::anyhow!("no button {}", p.id))?;
                 let r = records::sync::get(c, b.record_id)?;
                 writable(c, &a, &r.ref_id)?;
-                actions::withdraw(c, b.id, &a.name())?;
+                actions::sync::withdraw(c, b.id, &a.name())?;
                 Ok(Outcome::new(json!({"withdrawn": b.id}))
                     .summary(format!("button {} withdrawn", b.id))
                     .project(r.project.clone())

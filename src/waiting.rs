@@ -4,7 +4,7 @@
 //! The owner, 2026-11-11: merges "don't really matter that much. we could keep a separate count
 //! for that". So merges and releases are listed but not counted in the badge.
 
-use rusqlite::{Connection, params};
+use rusqlite::Connection;
 use serde_json::Value;
 
 use crate::q;
@@ -37,7 +37,7 @@ pub fn load(conn: &Connection) -> anyhow::Result<Waiting> {
     // Urgent first, then questions that block something, then the oldest.
     let (going_ahead, questions): (Vec<Record>, Vec<Record>) = questions.into_iter().partition(is_going_ahead);
     let (in_chat, mut questions): (Vec<Record>, Vec<Record>) = questions.into_iter().partition(is_in_chat);
-    let blocking = blocking_ids(conn)?;
+    let blocking = sync::blocking_ids(conn)?;
     questions.sort_by_key(|q| {
         let urgent = q.data.get("urgent").and_then(Value::as_bool).unwrap_or(false);
         (!urgent, !blocking.contains(&q.id), q.created_at)
@@ -106,29 +106,21 @@ pub fn load(conn: &Connection) -> anyhow::Result<Waiting> {
 const LIVE: &str = "AND project_id NOT IN (SELECT id FROM projects WHERE status = 'archived')";
 
 /// Just the badge number, for every page's navigation.
-pub fn count(conn: &Connection) -> anyhow::Result<usize> {
-    let questions: i64 = conn.query_row(
-        &format!(
-            "SELECT count(*) FROM records WHERE kind = 'question' AND state = 'open'
+pub async fn count(conn: &mut Conn) -> anyhow::Result<usize> {
+    let questions: i64 = q!(format!(
+        "SELECT count(*) FROM records WHERE kind = 'question' AND state = 'open'
                AND NOT coalesce(json_extract(data, '$.going_ahead'), 0)
                AND NOT coalesce(json_extract(data, '$.in_chat'), 0) {LIVE}"
-        ),
-        [],
-        |r| r.get(0),
-    )?;
-    let builds: i64 = conn.query_row(
-        &format!("SELECT count(*) FROM records WHERE kind = 'build' AND state = 'published' AND json_extract(data, '$.ready_for_feedback') {LIVE}"),
-        [],
-        |r| r.get(0),
-    )?;
-    let drafts: i64 = conn.query_row(
-        &format!(
-            "SELECT count(*) FROM records WHERE kind = 'contribution'
+    ))
+    .one(conn)
+    .await?;
+    let builds: i64 = q!(format!("SELECT count(*) FROM records WHERE kind = 'build' AND state = 'published' AND json_extract(data, '$.ready_for_feedback') {LIVE}")).one(conn).await?;
+    let drafts: i64 = q!(format!(
+        "SELECT count(*) FROM records WHERE kind = 'contribution'
                AND (state = 'shown' OR (state = 'sent' AND json_extract(data, '$.reply.state') = 'shown')) {LIVE}"
-        ),
-        [],
-        |r| r.get(0),
-    )?;
+    ))
+    .one(conn)
+    .await?;
     Ok((questions + builds + drafts) as usize)
 }
 
@@ -142,22 +134,33 @@ pub fn is_in_chat(q: &Record) -> bool {
     q.data.get("in_chat").and_then(Value::as_bool).unwrap_or(false)
 }
 
-fn blocking_ids(conn: &Connection) -> anyhow::Result<Vec<i64>> {
-    let mut stmt = conn.prepare("SELECT DISTINCT from_id FROM links WHERE relation = 'blocks'")?;
-    let rows = stmt.query_map([], |r| r.get(0))?;
-    Ok(rows.collect::<Result<_, _>>()?)
+// Its callers move to sqlx with the rest (M25.2); until then they use the twin.
+#[allow(dead_code)]
+async fn blocking_ids(conn: &mut Conn) -> anyhow::Result<Vec<i64>> {
+    let rows = q!("SELECT DISTINCT from_id FROM links WHERE relation = 'blocks'")
+        .col(conn)
+        .await
+        .map(|v| v.into_iter().map(anyhow::Ok))?;
+    rows.collect::<Result<_, _>>()
 }
 
 /// What a question blocks, by name and page, for "Blocks: Sidebar layout".
-pub fn blocks(conn: &Connection, q: &Record) -> anyhow::Result<Vec<(String, String)>> {
-    Ok(blocked(conn, q)?.into_iter().map(|r| (r.title.clone(), r.url())).collect())
+pub async fn blocks(conn: &mut Conn, q: &Record) -> anyhow::Result<Vec<(String, String)>> {
+    Ok(blocked(conn, q).await?.into_iter().map(|r| (r.title.clone(), r.url())).collect())
 }
 
 /// The records the question holds, in the order they were linked.
-pub fn blocked(conn: &Connection, q: &Record) -> anyhow::Result<Vec<Record>> {
-    let mut stmt = conn.prepare("SELECT to_id FROM links WHERE from_id = ?1 AND relation = 'blocks' ORDER BY id")?;
-    let ids: Vec<i64> = stmt.query_map([q.id], |r| r.get(0))?.collect::<Result<_, _>>()?;
-    ids.into_iter().map(|id| records::sync::get(conn, id)).collect()
+pub async fn blocked(conn: &mut Conn, q: &Record) -> anyhow::Result<Vec<Record>> {
+    let ids: Vec<i64> = q!("SELECT to_id FROM links WHERE from_id = ?1 AND relation = 'blocks' ORDER BY id", q.id)
+        .col(conn)
+        .await
+        .map(|v| v.into_iter().map(anyhow::Ok))?
+        .collect::<Result<_, _>>()?;
+    let mut out = Vec::with_capacity(ids.len());
+    for id in ids {
+        out.push(records::get(conn, id).await?);
+    }
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -166,9 +169,9 @@ pub fn blocked(conn: &Connection, q: &Record) -> anyhow::Result<Vec<Record>> {
 /// Events in the project that someone else caused (the owner answering, another agent, the
 /// consultant, AgentFlow itself), after the agent's cursor.
 /// Returns at most `UNREAD_PAGE`; the caller moves the cursor to the last one it handed out.
-pub fn unread(conn: &Connection, project_id: i64, slug: &str) -> anyhow::Result<Vec<Event>> {
-    let after = sync::cursor(conn, project_id)?;
-    records::sync::events_by_others(conn, project_id, slug, after, UNREAD_PAGE)
+pub async fn unread(conn: &mut Conn, project_id: i64, slug: &str) -> anyhow::Result<Vec<Event>> {
+    let after = cursor(conn, project_id).await?;
+    records::events_by_others(conn, project_id, slug, after, UNREAD_PAGE).await
 }
 
 pub const UNREAD_PAGE: i64 = 200;
@@ -176,17 +179,17 @@ pub const UNREAD_PAGE: i64 = 200;
 /// Reads the news: unread events by others, oldest first, and moves the bookmark past them, so
 /// each comes once, whichever way it reaches the agent (since_last_check, a write call's reply,
 /// `flow news`).
-pub fn read_news(conn: &Connection, project_id: i64, slug: &str) -> anyhow::Result<Vec<Event>> {
-    let events = unread(conn, project_id, slug)?;
+pub async fn read_news(conn: &mut Conn, project_id: i64, slug: &str) -> anyhow::Result<Vec<Event>> {
+    let events = unread(conn, project_id, slug).await?;
     if let Some(last) = events.last() {
-        sync::set_cursor(conn, project_id, last.seq)?;
+        set_cursor(conn, project_id, last.seq).await?;
     }
     Ok(events)
 }
 
 /// News again: events by others within the last `window_ms`, read or not; the bookmark stays.
-pub fn news_again(conn: &Connection, project_id: i64, slug: &str, window_ms: i64) -> anyhow::Result<Vec<Event>> {
-    records::sync::events_by_others_since(conn, project_id, slug, now_ms() - window_ms, UNREAD_PAGE)
+pub async fn news_again(conn: &mut Conn, project_id: i64, slug: &str, window_ms: i64) -> anyhow::Result<Vec<Event>> {
+    records::events_by_others_since(conn, project_id, slug, now_ms() - window_ms, UNREAD_PAGE).await
 }
 
 /// How an event reads in news.
@@ -195,13 +198,11 @@ pub fn news_json(e: &Event) -> serde_json::Value {
 }
 
 /// How many unread events there are, without a cap.
-pub fn unread_count(conn: &Connection, project_id: i64, slug: &str) -> anyhow::Result<i64> {
-    let after = sync::cursor(conn, project_id)?;
-    Ok(conn.query_row(
-        "SELECT count(*) FROM events WHERE project_id = ?1 AND seq > ?2 AND actor != ?3",
-        params![project_id, after, slug],
-        |r| r.get(0),
-    )?)
+pub async fn unread_count(conn: &mut Conn, project_id: i64, slug: &str) -> anyhow::Result<i64> {
+    let after = cursor(conn, project_id).await?;
+    q!("SELECT count(*) FROM events WHERE project_id = ?1 AND seq > ?2 AND actor != ?3", project_id, after, slug)
+        .one(conn)
+        .await
 }
 
 pub async fn cursor(c: &mut Conn, project_id: i64) -> anyhow::Result<i64> {
@@ -272,8 +273,8 @@ mod tests {
             let w = load(c)?;
             let order: Vec<_> = w.questions.iter().map(|q| q.title.as_str()).collect();
             assert_eq!(order, ["urgent", "blocker", "old"]);
-            assert_eq!(count(c)?, 3);
-            assert_eq!(blocks(c, &blocker)?, [("t".to_owned(), "/p/v/T-1".to_owned())]);
+            assert_eq!(sync::count(c)?, 3);
+            assert_eq!(sync::blocks(c, &blocker)?, [("t".to_owned(), "/p/v/T-1".to_owned())]);
             let _ = urgent;
             Ok(())
         })
@@ -285,13 +286,13 @@ mod tests {
         let db = Db::open_memory();
         db.call_blocking(|c| {
             let p = crate::projects::sync::create(c, "v", "V", "admin")?.id;
-            assert!(unread(c, p, "v")?.is_empty(), "history before the first look isn't unread");
+            assert!(sync::unread(c, p, "v")?.is_empty(), "history before the first look isn't unread");
             records::sync::event(c, Some(p), None, "x", "agent did something", "v")?;
             let seq = records::sync::event(c, Some(p), None, "question.answered", "Owner answered Q-1", "owner")?;
-            let u = unread(c, p, "v")?;
+            let u = sync::unread(c, p, "v")?;
             assert_eq!(u.len(), 1);
             sync::set_cursor(c, p, seq)?;
-            assert!(unread(c, p, "v")?.is_empty());
+            assert!(sync::unread(c, p, "v")?.is_empty());
             sync::set_cursor(c, p, 1)?;
             assert_eq!(sync::cursor(c, p)?, seq, "cursors never move back");
             Ok(())
@@ -309,16 +310,16 @@ mod tests {
                 records::sync::event(c, Some(p), None, "task.created", &format!("own {i}"), "v")?;
             }
             records::sync::event(c, Some(p), None, "question.answered", "Owner answered Q-1", "owner")?;
-            let u = unread(c, p, "v")?;
+            let u = sync::unread(c, p, "v")?;
             assert_eq!(u.len(), 1);
-            assert_eq!(unread_count(c, p, "v")?, 1);
+            assert_eq!(sync::unread_count(c, p, "v")?, 1);
             for i in 0..(UNREAD_PAGE + 5) {
                 records::sync::event(c, Some(p), None, "x", &format!("theirs {i}"), "owner")?;
             }
-            let page = unread(c, p, "v")?;
+            let page = sync::unread(c, p, "v")?;
             assert_eq!(page.len() as i64, UNREAD_PAGE);
             sync::set_cursor(c, p, page.last().unwrap().seq)?;
-            assert_eq!(unread(c, p, "v")?.len(), 6, "the rest stays unread, nothing is skipped");
+            assert_eq!(sync::unread(c, p, "v")?.len(), 6, "the rest stays unread, nothing is skipped");
             Ok(())
         })
         .unwrap();

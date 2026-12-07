@@ -314,7 +314,7 @@ async fn base(
     let found = state
         .db
         .call(move |c| {
-            let Some(server) = wanted.or(crate::remote::project_server(c, project_id)?) else { return Ok(None) };
+            let Some(server) = wanted.or(crate::remote::sync::project_server(c, project_id)?) else { return Ok(None) };
             let sha = c
                 .query_row(
                     "SELECT commit_sha FROM remote_jobs WHERE project_id = ?1 AND server = ?2 AND commit_sha != '' ORDER BY id DESC LIMIT 1",
@@ -349,8 +349,13 @@ async fn result_in(
     let Some(builder) = builder_of(&state, &actor).await else {
         return json_error(StatusCode::FORBIDDEN, "for builders");
     };
-    let mine =
-        state.db.call(move |c| crate::remote::get(c, job)).await.ok().flatten().is_some_and(|j| j.server == builder);
+    let mine = state
+        .db
+        .call(move |c| crate::remote::sync::get(c, job))
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|j| j.server == builder);
     if !mine || !name.ends_with(".tar.zst") || name.contains('/') || name.starts_with('.') {
         return json_error(StatusCode::FORBIDDEN, "not this builder's job");
     }
@@ -374,7 +379,7 @@ async fn result_out(
     let Actor::Project { project_id, .. } = actor else {
         return json_error(StatusCode::FORBIDDEN, "for projects' agents");
     };
-    let Some(job) = state.db.call(move |c| crate::remote::get(c, id)).await.ok().flatten() else {
+    let Some(job) = state.db.call(move |c| crate::remote::sync::get(c, id)).await.ok().flatten() else {
         return json_error(StatusCode::NOT_FOUND, "no such result");
     };
     // Another project's job is refused as that, like its output and stopping it.
@@ -420,7 +425,7 @@ async fn status(
         (l.map(|l| l.probe.clone()).unwrap_or_default(), l.is_some_and(|l| l.paused))
     };
     let n = b.name.clone();
-    let jobs = state.db.call(move |c| crate::remote::recent(c, Some(&n), 30)).await.unwrap_or_default();
+    let jobs = state.db.call(move |c| crate::remote::sync::recent(c, Some(&n), 30)).await.unwrap_or_default();
     let hello = hub().hello(&b.name);
     let now = crate::util::now_ms();
     Json(json!({
@@ -545,13 +550,13 @@ async fn edit(
         b.slots = v;
     }
     let (n, b2) = (name.clone(), b.clone());
-    if let Err(err) = state.db.call(move |c| crate::remote::set_limits(c, &n, &b2)).await {
+    if let Err(err) = state.db.call(move |c| crate::remote::sync::set_limits(c, &n, &b2)).await {
         return json_error(StatusCode::BAD_REQUEST, format!("{err:#}"));
     }
     let mut now_called = name.clone();
     if let Some(new) = e.name.filter(|n| n != &name) {
         let (old, n2) = (name.clone(), new.clone());
-        if let Err(err) = state.db.call(move |c| crate::remote::rename_server(c, &old, &n2)).await {
+        if let Err(err) = state.db.call(move |c| crate::remote::sync::rename_server(c, &old, &n2)).await {
             return json_error(StatusCode::BAD_REQUEST, format!("{err:#}"));
         }
         hub().drop_builder(&name);
@@ -572,7 +577,7 @@ async fn remove_self(State(state): State<AppState>, Extension(actor): Extension<
         return json_error(StatusCode::FORBIDDEN, "a builder removes itself with its own token");
     };
     let n = name.clone();
-    if let Err(e) = state.db.call(move |c| crate::remote::remove_server(c, &n)).await {
+    if let Err(e) = state.db.call(move |c| crate::remote::sync::remove_server(c, &n)).await {
         return json_error(StatusCode::CONFLICT, format!("{e:#}"));
     }
     hub().drop_builder(&name);

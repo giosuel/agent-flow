@@ -119,7 +119,7 @@ async fn dashboard(
             let featured = match w.questions.first() {
                 Some(q) => {
                     let mentions = markdown::Mentions::load(c, Some(&q.project), &[&q.body])?;
-                    Some(featured(q, name(&q.project), waiting::blocked(c, q)?, now, &mentions))
+                    Some(featured(q, name(&q.project), waiting::sync::blocked(c, q)?, now, &mentions))
                 }
                 None => None,
             };
@@ -129,7 +129,7 @@ async fn dashboard(
                 .iter()
                 .skip(1)
                 .map(|q| {
-                    let blocks = waiting::blocks(c, q).unwrap_or_default();
+                    let blocks = waiting::sync::blocks(c, q).unwrap_or_default();
                     let detail = if blocks.is_empty() {
                         format!("asked {}", ago(q.created_at, now))
                     } else {

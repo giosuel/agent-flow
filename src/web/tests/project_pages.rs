@@ -420,7 +420,7 @@ async fn the_dashboards_status_line_and_machine_card_agree() {
             tmp_free_gb: 1.0,
             load1: 0.0,
         };
-        crate::machine::store_totals(c, &t)
+        crate::machine::sync::store_totals(c, &t)
     })
     .await
     .unwrap();
@@ -537,7 +537,7 @@ async fn projects_are_archived_and_restored() {
     };
     let waiting = |s: &TestServer| {
         let db = s.state.db.clone();
-        async move { db.call(|c| crate::waiting::count(c)).await.unwrap() }
+        async move { db.call(|c| crate::waiting::sync::count(c)).await.unwrap() }
     };
     assert_eq!(waiting(&s).await, 1);
     assert!(set("archived").await.status().is_redirection());

@@ -301,7 +301,7 @@ async fn a_tag_pushed_by_hand_marks_its_release_tagged() {
     assert_eq!(got["state"], "tagged", "{got}");
     let (_, m) = call("get_milestone", json!({"milestone": "M4"})).await;
     assert_eq!(m["state"], "closed", "{m}");
-    let row = s.state.db.call(move |c| crate::actions::get(c, button)).await.unwrap().unwrap();
+    let row = s.state.db.call(move |c| crate::actions::sync::get(c, button)).await.unwrap().unwrap();
     assert_eq!(row.state, "withdrawn");
 }
 
@@ -477,7 +477,7 @@ async fn drafts_for_other_repositories_go_out_only_when_the_owner_sends_them() {
     // Nothing went out; the owner has something waiting.
     assert!(s.poster.posted.lock().unwrap().is_empty());
     assert_eq!(git_in(&fork, &["for-each-ref"]), "", "nothing pushed");
-    let count = s.db.call(|c| crate::waiting::count(c)).await.unwrap();
+    let count = s.db.call(|c| crate::waiting::sync::count(c)).await.unwrap();
     assert_eq!(count, 1);
 
     // The page shows what AgentFlow read from the bundle, and the checks.
@@ -538,7 +538,7 @@ async fn drafts_for_other_repositories_go_out_only_when_the_owner_sends_them() {
     let ts = mcp_session(&s, &agent).await;
     let (_, news) = mcp_tool(&s, &agent, &ts, "since_last_check", json!({})).await;
     assert!(news.to_string().contains("add a test"), "{news}");
-    assert_eq!(s.db.call(|c| crate::waiting::count(c)).await.unwrap(), 0, "back with the agent");
+    assert_eq!(s.db.call(|c| crate::waiting::sync::count(c)).await.unwrap(), 0, "back with the agent");
     let r =
         s.db.call(|c| {
             Ok(crate::records::sync::try_find(c, &crate::records::RecordRef::parse("imaginarium/C-1")?, None)?.unwrap())

@@ -295,7 +295,7 @@ mod tests {
             let news = update(c, &r, &item("closed", 2))?.unwrap();
             assert!(news.contains("now closed"));
             assert!(watched(c)?.is_empty());
-            let events = crate::waiting::unread(c, p.id, "imaginarium")?;
+            let events = crate::waiting::sync::unread(c, p.id, "imaginarium")?;
             assert_eq!(events.iter().filter(|e| e.kind == "contribution.updated").count(), 2);
             // Only so many are watched at once; closed ones don't count.
             for n in 0..MAX_WATCHED as i64 {

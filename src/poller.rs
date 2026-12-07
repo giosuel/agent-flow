@@ -221,7 +221,7 @@ pub async fn check_pushed_tags(state: &AppState) -> anyhow::Result<()> {
                             |row| row.get(0),
                         )?;
                         if r.state == "waiting" && !pressed {
-                            crate::actions::mark_tagged(c, &r, prs::GITHUB)?;
+                            crate::actions::sync::mark_tagged(c, &r, prs::GITHUB)?;
                             records::sync::event(
                                 c,
                                 Some(r.project_id),

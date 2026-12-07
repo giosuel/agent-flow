@@ -305,7 +305,7 @@ pub async fn serve(state: AppState) -> anyhow::Result<()> {
         env!("APP_VERSION"),
         state.config.public_url
     );
-    let recovered = state.db.call(|c| crate::actions::recover_interrupted(c)).await?;
+    let recovered = state.db.call(|c| crate::actions::sync::recover_interrupted(c)).await?;
     // The handbook: brought in once from the old ai-handbook checkout, then written out as files.
     let (data, from) = (state.config.data_dir(), state.config.handbook_dir());
     match state
@@ -509,7 +509,7 @@ fn spawn_archiver(state: AppState) {
                 tracing::info!("removed {n} unused blobs ({} MB) and {results} old jobs' results", bytes >> 20);
             }
             let data = state.config.data_dir();
-            match state.db.call(move |c| crate::remote::remove_old_output(c, &data, now)).await {
+            match state.db.call(move |c| crate::remote::sync::remove_old_output(c, &data, now)).await {
                 Ok(0) => {}
                 Ok(n) => tracing::info!("removed the output of {n} jobs that ended a month ago"),
                 Err(e) => tracing::warn!("removing old jobs' output: {e:#}"),

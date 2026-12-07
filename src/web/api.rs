@@ -105,8 +105,8 @@ async fn news(
     let result = state
         .db
         .call(move |c| match q.again {
-            Some(min) if min > 0 => waiting::news_again(c, project_id, &slug, min * 60_000),
-            _ => waiting::read_news(c, project_id, &slug),
+            Some(min) if min > 0 => waiting::sync::news_again(c, project_id, &slug, min * 60_000),
+            _ => waiting::sync::read_news(c, project_id, &slug),
         })
         .await;
     match result {
@@ -168,7 +168,7 @@ async fn hello(
                 brief: false,
             };
             let mut reply = crate::mcp::hello_reply(c, &project, &p, &token_dir)?;
-            let news = waiting::read_news(c, project.id, &project.slug)?;
+            let news = waiting::sync::read_news(c, project.id, &project.slug)?;
             reply["news"] = news.iter().map(waiting::news_json).collect::<Vec<_>>().into();
             Ok((reply, Some(p.session), project.slug))
         })
@@ -259,7 +259,7 @@ async fn wait(
         let found = state
             .db
             .call(move |c| {
-                let mut events = waiting::unread(c, project_id, &s)?;
+                let mut events = waiting::sync::unread(c, project_id, &s)?;
                 if let Some(r) = &r
                     && !events.iter().any(|e| e.record.as_deref() == Some(r))
                 {

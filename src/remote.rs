@@ -24,12 +24,16 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::params;
 use serde::Serialize;
 use tokio::io::AsyncWriteExt;
 
 use crate::config::BuildServer;
+use crate::q;
+use crate::sql::{Conn, Row};
 use crate::util::now_ms;
+
+pub mod sync;
 
 // ---------------------------------------------------------------------------------------------
 // Scripts
@@ -290,7 +294,7 @@ const JOB_COLUMNS: &str =
      j.reason, j.exit_code, j.commit_sha, j.dirty, j.threads, j.sent_bytes, j.lines, j.warnings, j.errors, j.created_at,
      j.started_at, j.finished_at, j.manifest, j.bundle, j.setup, j.artifacts, j.slot, j.name";
 
-fn job_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
+fn job_from_row(r: &Row) -> anyhow::Result<Job> {
     let list = |s: String| serde_json::from_str::<Vec<String>>(&s).unwrap_or_default();
     Ok(Job {
         id: r.get(0)?,
@@ -325,33 +329,42 @@ fn job_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
     })
 }
 
-pub fn get(conn: &Connection, id: i64) -> anyhow::Result<Option<Job>> {
-    Ok(conn
-        .query_row(
-            &format!("SELECT {JOB_COLUMNS} FROM remote_jobs j JOIN projects p ON p.id = j.project_id WHERE j.id = ?1"),
-            [id],
-            job_from_row,
-        )
-        .optional()?)
+pub async fn get(conn: &mut Conn, id: i64) -> anyhow::Result<Option<Job>> {
+    q!(format!("SELECT {JOB_COLUMNS} FROM remote_jobs j JOIN projects p ON p.id = j.project_id WHERE j.id = ?1"), id)
+        .opt(conn)
+        .await
+        .and_then(|o| o.map(|r| job_from_row(&r)).transpose())
 }
 
 /// The newest jobs, of one server or all.
-pub fn recent(conn: &Connection, server: Option<&str>, limit: i64) -> anyhow::Result<Vec<Job>> {
-    let mut stmt = conn.prepare(&format!(
-        "SELECT {JOB_COLUMNS} FROM remote_jobs j JOIN projects p ON p.id = j.project_id
+pub async fn recent(conn: &mut Conn, server: Option<&str>, limit: i64) -> anyhow::Result<Vec<Job>> {
+    let rows = q!(
+        format!(
+            "SELECT {JOB_COLUMNS} FROM remote_jobs j JOIN projects p ON p.id = j.project_id
          WHERE (?1 IS NULL OR j.server = ?1) ORDER BY j.id DESC LIMIT ?2"
-    ))?;
-    let rows = stmt.query_map(params![server, limit], job_from_row)?;
-    Ok(rows.collect::<Result<_, _>>()?)
+        ),
+        server,
+        limit
+    )
+    .rows(conn)
+    .await
+    .map(|v| v.into_iter().map(|r| job_from_row(&r)))?;
+    rows.collect::<Result<_, _>>()
 }
 
-pub fn in_state(conn: &Connection, server: &str, states: &[&str]) -> anyhow::Result<Vec<Job>> {
-    let mut stmt = conn.prepare(&format!(
-        "SELECT {JOB_COLUMNS} FROM remote_jobs j JOIN projects p ON p.id = j.project_id
+pub async fn in_state(conn: &mut Conn, server: &str, states: &[&str]) -> anyhow::Result<Vec<Job>> {
+    let rows = q!(
+        format!(
+            "SELECT {JOB_COLUMNS} FROM remote_jobs j JOIN projects p ON p.id = j.project_id
          WHERE j.server = ?1 AND j.state IN (SELECT value FROM json_each(?2)) ORDER BY j.id"
-    ))?;
-    let rows = stmt.query_map(params![server, serde_json::to_string(states)?], job_from_row)?;
-    Ok(rows.collect::<Result<_, _>>()?)
+        ),
+        server,
+        serde_json::to_string(states)?
+    )
+    .rows(conn)
+    .await
+    .map(|v| v.into_iter().map(|r| job_from_row(&r)))?;
+    rows.collect::<Result<_, _>>()
 }
 
 /// Which of a build server's jobs its page lists (D-277).
@@ -414,15 +427,11 @@ impl Counts {
     }
 }
 
-pub fn counts(conn: &Connection, server: &str, today: i64) -> anyhow::Result<Counts> {
-    Ok(conn.query_row(
-        "SELECT count(*), coalesce(sum(state = 'failed'), 0), coalesce(sum(state IN ('running', 'paused', 'queued')), 0),
+pub async fn counts(conn: &mut Conn, server: &str, today: i64) -> anyhow::Result<Counts> {
+    q!("SELECT count(*), coalesce(sum(state = 'failed'), 0), coalesce(sum(state IN ('running', 'paused', 'queued')), 0),
                 min(created_at), coalesce(sum(created_at >= ?2), 0), coalesce(sum(created_at >= ?2 AND state = 'failed'), 0),
                 max(finished_at)
-         FROM remote_jobs WHERE server = ?1",
-        params![server, today],
-        |r| {
-            Ok(Counts {
+         FROM remote_jobs WHERE server = ?1", server, today).row(conn).await.and_then(|r| -> anyhow::Result<_> { let r = &r; Ok(Counts {
                 all: r.get(0)?,
                 failed: r.get(1)?,
                 running: r.get(2)?,
@@ -430,53 +439,73 @@ pub fn counts(conn: &Connection, server: &str, today: i64) -> anyhow::Result<Cou
                 today: r.get(4)?,
                 today_failed: r.get(5)?,
                 last_finished: r.get(6)?,
-            })
-        },
-    )?)
+            }) })
 }
 
 /// One page of a build server's jobs, the newest first: `limit` of those `show` lists, from `offset`.
-pub fn history(conn: &Connection, server: &str, show: Show, limit: i64, offset: i64) -> anyhow::Result<Vec<Job>> {
-    let mut stmt = conn.prepare(&format!(
-        "SELECT {JOB_COLUMNS} FROM remote_jobs j JOIN projects p ON p.id = j.project_id
+pub async fn history(conn: &mut Conn, server: &str, show: Show, limit: i64, offset: i64) -> anyhow::Result<Vec<Job>> {
+    let rows = q!(
+        format!(
+            "SELECT {JOB_COLUMNS} FROM remote_jobs j JOIN projects p ON p.id = j.project_id
          WHERE j.server = ?1 AND {} ORDER BY j.id DESC LIMIT ?2 OFFSET ?3",
-        show.sql()
-    ))?;
-    let rows = stmt.query_map(params![server, limit, offset], job_from_row)?;
-    Ok(rows.collect::<Result<_, _>>()?)
+            show.sql()
+        ),
+        server,
+        limit,
+        offset
+    )
+    .rows(conn)
+    .await
+    .map(|v| v.into_iter().map(|r| job_from_row(&r)))?;
+    rows.collect::<Result<_, _>>()
 }
 
 /// Moves a job from one state to another; false when it isn't in `from` any more (the scheduler
 /// decides on what it read before it asked the builder: a cancel since then must stand).
-fn move_state(conn: &Connection, id: i64, from: &str, to: &str, reason: &str) -> anyhow::Result<bool> {
-    let n = conn.execute(
-        "UPDATE remote_jobs SET state = ?3, reason = ?4 WHERE id = ?1 AND state = ?2",
-        params![id, from, to, reason],
-    )?;
+// Its callers move to sqlx with the rest (M25.2); until then they use the twin.
+#[allow(dead_code)]
+async fn move_state(conn: &mut Conn, id: i64, from: &str, to: &str, reason: &str) -> anyhow::Result<bool> {
+    let n = q!("UPDATE remote_jobs SET state = ?3, reason = ?4 WHERE id = ?1 AND state = ?2", id, from, to, reason)
+        .exec(conn)
+        .await?;
     Ok(n > 0)
 }
 
 /// Jobs that are over here but still hold their slot on a builder: their unit there has yet to be
 /// stopped (`stop_pending`), or their task here (`alive`) is still at it, e.g. copying files.
-fn held(conn: &Connection, server: &str, alive: &[i64]) -> anyhow::Result<Vec<Job>> {
-    let mut stmt = conn.prepare(&format!(
-        "SELECT {JOB_COLUMNS} FROM remote_jobs j JOIN projects p ON p.id = j.project_id
+// Its callers move to sqlx with the rest (M25.2); until then they use the twin.
+#[allow(dead_code)]
+async fn held(conn: &mut Conn, server: &str, alive: &[i64]) -> anyhow::Result<Vec<Job>> {
+    let rows = q!(
+        format!(
+            "SELECT {JOB_COLUMNS} FROM remote_jobs j JOIN projects p ON p.id = j.project_id
          WHERE j.server = ?1 AND j.state IN ('done', 'failed', 'cancelled')
            AND (j.stop_pending = 1 OR j.id IN (SELECT value FROM json_each(?2))) ORDER BY j.id"
-    ))?;
-    let rows = stmt.query_map(params![server, serde_json::to_string(alive)?], job_from_row)?;
-    Ok(rows.collect::<Result<_, _>>()?)
+        ),
+        server,
+        serde_json::to_string(alive)?
+    )
+    .rows(conn)
+    .await
+    .map(|v| v.into_iter().map(|r| job_from_row(&r)))?;
+    rows.collect::<Result<_, _>>()
 }
 
 /// The jobs of a builder whose unit there has yet to be stopped.
-fn to_stop(conn: &Connection, server: &str) -> anyhow::Result<Vec<i64>> {
-    let mut stmt = conn.prepare("SELECT id FROM remote_jobs WHERE server = ?1 AND stop_pending = 1 ORDER BY id")?;
-    let rows = stmt.query_map([server], |r| r.get(0))?;
-    Ok(rows.collect::<Result<_, _>>()?)
+// Its callers move to sqlx with the rest (M25.2); until then they use the twin.
+#[allow(dead_code)]
+async fn to_stop(conn: &mut Conn, server: &str) -> anyhow::Result<Vec<i64>> {
+    let rows = q!("SELECT id FROM remote_jobs WHERE server = ?1 AND stop_pending = 1 ORDER BY id", server)
+        .col(conn)
+        .await
+        .map(|v| v.into_iter().map(anyhow::Ok))?;
+    rows.collect::<Result<_, _>>()
 }
 
-fn set_stop_pending(conn: &Connection, id: i64, on: bool) -> anyhow::Result<()> {
-    conn.execute("UPDATE remote_jobs SET stop_pending = ?2 WHERE id = ?1", params![id, on])?;
+// Its callers move to sqlx with the rest (M25.2); until then they use the twin.
+#[allow(dead_code)]
+async fn set_stop_pending(conn: &mut Conn, id: i64, on: bool) -> anyhow::Result<()> {
+    q!("UPDATE remote_jobs SET stop_pending = ?2 WHERE id = ?1", id, on).exec(conn).await?;
     Ok(())
 }
 
@@ -513,7 +542,7 @@ pub struct NewJob {
     pub on_milestone: Option<i64>,
 }
 
-pub fn create(conn: &Connection, j: &NewJob) -> anyhow::Result<i64> {
+pub async fn create(conn: &mut Conn, j: &NewJob) -> anyhow::Result<i64> {
     if j.command.is_empty() || j.command.iter().map(String::len).sum::<usize>() > 8000 {
         bail!("give the command to run, e.g. -- cargo build --release");
     }
@@ -524,55 +553,37 @@ pub fn create(conn: &Connection, j: &NewJob) -> anyhow::Result<i64> {
     for f in &j.fetch {
         check_fetch(f)?;
     }
-    conn.execute(
-        "INSERT INTO remote_jobs (server, project_id, actor, dir, subdir, command, fetch, gpu, state, reason, created_at,
+    let new_id = q!("INSERT INTO remote_jobs (server, project_id, actor, dir, subdir, command, fetch, gpu, state, reason, created_at,
                                   manifest, bundle, setup, name, on_record, on_milestone)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'queued', 'waiting for its turn', ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
-        params![
-            j.server,
-            j.project_id,
-            j.actor,
-            j.dir,
-            j.subdir,
-            serde_json::to_string(&j.command)?,
-            serde_json::to_string(&j.fetch)?,
-            j.gpu,
-            now_ms(),
-            j.manifest,
-            j.bundle,
-            j.setup,
-            name,
-            j.on_record,
-            j.on_milestone
-        ],
-    )?;
-    Ok(conn.last_insert_rowid())
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'queued', 'waiting for its turn', ?9, ?10, ?11, ?12, ?13, ?14, ?15)", j.server, j.project_id, j.actor, j.dir, j.subdir, serde_json::to_string(&j.command)?, serde_json::to_string(&j.fetch)?, j.gpu, now_ms(), j.manifest, j.bundle, j.setup, name, j.on_record, j.on_milestone).insert(conn).await?;
+    Ok(new_id)
 }
 
 /// Jobs that were running when AgentFlow stopped: nobody waits for their output any more, so
 /// they're over.
-pub fn fail_orphans(conn: &Connection) -> anyhow::Result<Vec<(Job, u64)>> {
+pub async fn fail_orphans(conn: &mut Conn) -> anyhow::Result<Vec<(Job, u64)>> {
     // Those whose request on the builder is known run on: the scheduler follows them again.
-    let keep: Vec<(Job, u64)> = in_states(conn, &["running", "paused"])?
-        .into_iter()
-        .filter_map(|j| {
-            let rid: Option<i64> =
-                conn.query_row("SELECT req_id FROM remote_jobs WHERE id = ?1", [j.id], |r| r.get(0)).ok().flatten();
-            rid.map(|r| (j, r as u64))
-        })
-        .collect();
-    conn.execute(
+    let mut keep: Vec<(Job, u64)> = Vec::new();
+    for j in in_states(conn, &["running", "paused"]).await? {
+        let rid: Option<i64> = q!("SELECT req_id FROM remote_jobs WHERE id = ?1", j.id).one(conn).await.ok().flatten();
+        if let Some(r) = rid {
+            keep.push((j, r as u64));
+        }
+    }
+    q!(
         "UPDATE remote_jobs SET state = 'failed', reason = 'AgentFlow restarted while it ran', finished_at = ?1
          WHERE state IN ('running', 'paused') AND req_id IS NULL",
-        [now_ms()],
-    )?;
+        now_ms()
+    )
+    .exec(conn)
+    .await?;
     Ok(keep)
 }
 
-fn in_states(conn: &Connection, states: &[&str]) -> anyhow::Result<Vec<Job>> {
+async fn in_states(conn: &mut Conn, states: &[&str]) -> anyhow::Result<Vec<Job>> {
     let mut out = Vec::new();
-    for s in load_servers(conn)? {
-        out.extend(in_state(conn, &s.name, states)?);
+    for s in load_servers(conn).await? {
+        out.extend(in_state(conn, &s.name, states).await?);
     }
     Ok(out)
 }
@@ -619,7 +630,7 @@ pub fn servers(state: &crate::web::AppState) -> Vec<BuildServer> {
 
 /// Reads the list again after a change.
 pub async fn reload(state: &crate::web::AppState) {
-    match state.db.call(|c| load_servers(c)).await {
+    match state.db.call(|c| sync::load_servers(c)).await {
         Ok(list) => state.remote.lock().unwrap_or_else(|e| e.into_inner()).list = list,
         Err(e) => tracing::warn!("build servers: {e:#}"),
     }
@@ -672,23 +683,26 @@ pub async fn load_paused(state: &crate::web::AppState) {
 const FROZEN_BY_OWNER: &str = "builds are paused";
 const FROZEN_FOR_MEMORY: &str = "memory is short: you're using it";
 
-pub fn load_servers(conn: &Connection) -> anyhow::Result<Vec<BuildServer>> {
-    let mut stmt = conn.prepare(
-        "SELECT name, root, min_threads, min_memory_gb, reserve_memory_gb, keep_days, slots
-         FROM build_servers ORDER BY created_at, name",
-    )?;
-    let rows = stmt.query_map([], |r| {
-        Ok(BuildServer {
-            name: r.get(0)?,
-            root: r.get(1)?,
-            min_threads: r.get(2)?,
-            min_memory_gb: r.get(3)?,
-            reserve_memory_gb: r.get(4)?,
-            keep_days: r.get(5)?,
-            slots: r.get(6)?,
+pub async fn load_servers(conn: &mut Conn) -> anyhow::Result<Vec<BuildServer>> {
+    let rows = q!("SELECT name, root, min_threads, min_memory_gb, reserve_memory_gb, keep_days, slots
+         FROM build_servers ORDER BY created_at, name")
+    .rows(conn)
+    .await
+    .map(|v| {
+        v.into_iter().map(|r| -> anyhow::Result<_> {
+            let r = &r;
+            Ok(BuildServer {
+                name: r.get(0)?,
+                root: r.get(1)?,
+                min_threads: r.get(2)?,
+                min_memory_gb: r.get(3)?,
+                reserve_memory_gb: r.get(4)?,
+                keep_days: r.get(5)?,
+                slots: r.get(6)?,
+            })
         })
     })?;
-    Ok(rows.collect::<Result<_, _>>()?)
+    rows.collect::<Result<_, _>>()
 }
 
 /// A name, a work folder and limits AgentFlow accepts.
@@ -711,109 +725,94 @@ pub fn check_server(b: &BuildServer) -> anyhow::Result<()> {
 }
 
 /// The builder whose name is this one in any case, as it's written.
-pub fn same_name(conn: &Connection, name: &str) -> anyhow::Result<Option<String>> {
-    Ok(conn
-        .query_row("SELECT name FROM build_servers WHERE lower(name) = lower(?1) LIMIT 1", [name], |r| r.get(0))
-        .optional()?)
+pub async fn same_name(conn: &mut Conn, name: &str) -> anyhow::Result<Option<String>> {
+    q!("SELECT name FROM build_servers WHERE lower(name) = lower(?1) LIMIT 1", name).opt_one(conn).await
 }
 
 /// Whether a builder has a token it can connect with.
-pub fn has_token(conn: &Connection, name: &str) -> anyhow::Result<bool> {
-    Ok(conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM tokens WHERE kind = 'builder' AND name = ?1 AND revoked_at IS NULL)",
-        [name],
-        |r| r.get(0),
-    )?)
+pub async fn has_token(conn: &mut Conn, name: &str) -> anyhow::Result<bool> {
+    q!("SELECT EXISTS (SELECT 1 FROM tokens WHERE kind = 'builder' AND name = ?1 AND revoked_at IS NULL)", name)
+        .one(conn)
+        .await
 }
 
 /// A builder that connects itself (`flow builder add`). One without a token yet (a former SSH
 /// builder) is taken over: its projects and job history stay.
-pub fn add_daemon(conn: &Connection, b: &BuildServer) -> anyhow::Result<()> {
+pub async fn add_daemon(conn: &mut Conn, b: &BuildServer) -> anyhow::Result<()> {
     check_server(b)?;
-    let n = conn.execute(
-        "INSERT OR IGNORE INTO build_servers (name, ssh, key_file, root, min_threads, min_memory_gb, reserve_memory_gb, keep_days, created_at, kind)
-         VALUES (?1, '', '', ?2, ?3, ?4, ?5, ?6, ?7, 'daemon')",
-        params![b.name, b.root, b.min_threads, b.min_memory_gb, b.reserve_memory_gb, b.keep_days, now_ms()],
-    )?;
-    if n == 0 && has_token(conn, &b.name)? {
+    let n = q!("INSERT OR IGNORE INTO build_servers (name, ssh, key_file, root, min_threads, min_memory_gb, reserve_memory_gb, keep_days, created_at, kind)
+         VALUES (?1, '', '', ?2, ?3, ?4, ?5, ?6, ?7, 'daemon')", b.name, b.root, b.min_threads, b.min_memory_gb, b.reserve_memory_gb, b.keep_days, now_ms()).exec(conn).await?;
+    if n == 0 && has_token(conn, &b.name).await? {
         bail!("a builder called {} exists already; flow builder edit or remove it", b.name);
     }
     Ok(())
 }
 
-pub fn set_limits(conn: &Connection, name: &str, b: &BuildServer) -> anyhow::Result<()> {
+pub async fn set_limits(conn: &mut Conn, name: &str, b: &BuildServer) -> anyhow::Result<()> {
     check_server(b)?;
-    conn.execute(
-        "UPDATE build_servers SET min_threads = ?2, min_memory_gb = ?3, reserve_memory_gb = ?4, keep_days = ?5, slots = ?6 WHERE name = ?1",
-        params![name, b.min_threads, b.min_memory_gb, b.reserve_memory_gb, b.keep_days, b.slots],
-    )?;
+    q!("UPDATE build_servers SET min_threads = ?2, min_memory_gb = ?3, reserve_memory_gb = ?4, keep_days = ?5, slots = ?6 WHERE name = ?1", name, b.min_threads, b.min_memory_gb, b.reserve_memory_gb, b.keep_days, b.slots).exec(conn).await?;
     Ok(())
 }
 
 /// Removes a server; refused while jobs wait or run on it. Projects that picked it build locally.
-pub fn remove_server(conn: &Connection, name: &str) -> anyhow::Result<()> {
-    let busy: i64 = conn.query_row(
-        "SELECT count(*) FROM remote_jobs WHERE server = ?1 AND state IN ('queued', 'running', 'paused')",
-        [name],
-        |r| r.get(0),
-    )?;
+pub async fn remove_server(conn: &mut Conn, name: &str) -> anyhow::Result<()> {
+    let busy: i64 =
+        q!("SELECT count(*) FROM remote_jobs WHERE server = ?1 AND state IN ('queued', 'running', 'paused')", name)
+            .one(conn)
+            .await?;
     if busy > 0 {
         bail!("{name} has jobs waiting or running; cancel them first");
     }
-    conn.execute("DELETE FROM project_build_server WHERE server = ?1", [name])?;
-    conn.execute("DELETE FROM build_servers WHERE name = ?1", [name])?;
+    q!("DELETE FROM project_build_server WHERE server = ?1", name).exec(conn).await?;
+    q!("DELETE FROM build_servers WHERE name = ?1", name).exec(conn).await?;
     // A builder that connected itself loses its token with it.
-    conn.execute(
-        "UPDATE tokens SET revoked_at = ?2 WHERE kind = 'builder' AND name = ?1 AND revoked_at IS NULL",
-        params![name, now_ms()],
-    )?;
+    q!("UPDATE tokens SET revoked_at = ?2 WHERE kind = 'builder' AND name = ?1 AND revoked_at IS NULL", name, now_ms())
+        .exec(conn)
+        .await?;
     Ok(())
 }
 
 /// Renames a builder: its projects, its job history and its token (a builder connects by name)
 /// move with it.
-pub fn rename_server(conn: &mut Connection, old: &str, new: &str) -> anyhow::Result<()> {
+pub async fn rename_server(conn: &mut Conn, old: &str, new: &str) -> anyhow::Result<()> {
     let probe = BuildServer { name: new.to_owned(), ..Default::default() };
     check_server(&probe)?;
-    let tx = conn.transaction()?;
+    let mut tx = crate::sql::tx(conn).await?;
     // A job in flight is tied to the builder's name: rename once it's idle.
-    let busy: i64 = tx.query_row(
-        "SELECT count(*) FROM remote_jobs WHERE server = ?1 AND state IN ('queued', 'running', 'paused')",
-        [old],
-        |r| r.get(0),
-    )?;
+    let busy: i64 =
+        q!("SELECT count(*) FROM remote_jobs WHERE server = ?1 AND state IN ('queued', 'running', 'paused')", old)
+            .one(&mut tx)
+            .await?;
     if busy > 0 {
         bail!("{old} has jobs waiting or running; rename it when they're done");
     }
-    let taken: bool =
-        tx.query_row("SELECT EXISTS (SELECT 1 FROM build_servers WHERE name = ?1)", [new], |r| r.get(0))?;
+    let taken: bool = q!("SELECT EXISTS (SELECT 1 FROM build_servers WHERE name = ?1)", new).one(&mut tx).await?;
     if taken {
         bail!("there's a builder called {new} already");
     }
-    if tx.execute("UPDATE build_servers SET name = ?2 WHERE name = ?1", params![old, new])? == 0 {
+    if q!("UPDATE build_servers SET name = ?2 WHERE name = ?1", old, new).exec(&mut tx).await? == 0 {
         bail!("no builder called {old}");
     }
-    tx.execute("UPDATE project_build_server SET server = ?2 WHERE server = ?1", params![old, new])?;
-    tx.execute("UPDATE remote_jobs SET server = ?2 WHERE server = ?1", params![old, new])?;
-    tx.execute("UPDATE tokens SET name = ?2 WHERE kind = 'builder' AND name = ?1", params![old, new])?;
-    tx.commit()?;
+    q!("UPDATE project_build_server SET server = ?2 WHERE server = ?1", old, new).exec(&mut tx).await?;
+    q!("UPDATE remote_jobs SET server = ?2 WHERE server = ?1", old, new).exec(&mut tx).await?;
+    q!("UPDATE tokens SET name = ?2 WHERE kind = 'builder' AND name = ?1", old, new).exec(&mut tx).await?;
+    tx.commit().await?;
     Ok(())
 }
 
 /// The build server a project picked, if any.
-pub fn project_server(conn: &Connection, project_id: i64) -> anyhow::Result<Option<String>> {
-    Ok(conn
-        .query_row("SELECT server FROM project_build_server WHERE project_id = ?1", [project_id], |r| r.get(0))
-        .optional()?)
+pub async fn project_server(conn: &mut Conn, project_id: i64) -> anyhow::Result<Option<String>> {
+    q!("SELECT server FROM project_build_server WHERE project_id = ?1", project_id).opt_one(conn).await
 }
 
 /// Where a project's agent builds, for `hello` and `flow remote` (the owner, 2026-11-17: agents
 /// kept building locally while a builder was online): the picked builder and whether it's online,
 /// or, with none picked, the builders that are online.
-pub fn build_hint(conn: &Connection, project_id: i64) -> anyhow::Result<serde_json::Value> {
+pub async fn build_hint(conn: &mut Conn, project_id: i64) -> anyhow::Result<serde_json::Value> {
     let hub = crate::builders::hub();
-    let online: Vec<String> = load_servers(conn)?.into_iter().map(|b| b.name).filter(|n| hub.is_online(n)).collect();
-    Ok(match project_server(conn, project_id)? {
+    let online: Vec<String> =
+        load_servers(conn).await?.into_iter().map(|b| b.name).filter(|n| hub.is_online(n)).collect();
+    Ok(match project_server(conn, project_id).await? {
         Some(name) => {
             let up = hub.is_online(&name);
             serde_json::json!({
@@ -839,21 +838,23 @@ pub fn build_hint(conn: &Connection, project_id: i64) -> anyhow::Result<serde_js
 }
 
 /// Picks a project's build server ("" for none).
-pub fn set_project_server(conn: &Connection, project_id: i64, server: &str) -> anyhow::Result<()> {
+pub async fn set_project_server(conn: &mut Conn, project_id: i64, server: &str) -> anyhow::Result<()> {
     if server.is_empty() {
-        conn.execute("DELETE FROM project_build_server WHERE project_id = ?1", [project_id])?;
+        q!("DELETE FROM project_build_server WHERE project_id = ?1", project_id).exec(conn).await?;
         return Ok(());
     }
-    let known: bool =
-        conn.query_row("SELECT EXISTS (SELECT 1 FROM build_servers WHERE name = ?1)", [server], |r| r.get(0))?;
+    let known: bool = q!("SELECT EXISTS (SELECT 1 FROM build_servers WHERE name = ?1)", server).one(conn).await?;
     if !known {
         bail!("there's no build server called {server}");
     }
-    conn.execute(
+    q!(
         "INSERT INTO project_build_server (project_id, server) VALUES (?1, ?2)
          ON CONFLICT (project_id) DO UPDATE SET server = excluded.server",
-        params![project_id, server],
-    )?;
+        project_id,
+        server
+    )
+    .exec(conn)
+    .await?;
     Ok(())
 }
 
@@ -924,9 +925,9 @@ pub fn spawn(state: crate::web::AppState) {
 /// At the start: jobs nobody can follow any more fail, and those that ran on while AgentFlow
 /// restarted are followed again.
 async fn follow_kept_jobs(state: &crate::web::AppState) {
-    match state.db.call(|c| fail_orphans(c)).await {
+    match state.db.call(|c| sync::fail_orphans(c)).await {
         Ok(keep) => {
-            let servers = state.db.call(|c| load_servers(c)).await.unwrap_or_default();
+            let servers = state.db.call(|c| sync::load_servers(c)).await.unwrap_or_default();
             for (job, rid) in keep {
                 if let Some(server) = servers.iter().find(|s| s.name == job.server).cloned() {
                     tracing::info!("following job #{} on {} again after the restart", job.id, server.name);
@@ -947,7 +948,7 @@ async fn round(
     last_probe: &mut HashMap<String, i64>,
 ) -> anyhow::Result<()> {
     let name = server.name.clone();
-    let mut active = state.db.call(move |c| in_state(c, &name, &["queued", "running", "paused"])).await?;
+    let mut active = state.db.call(move |c| sync::in_state(c, &name, &["queued", "running", "paused"])).await?;
     let now = now_ms();
     let gone = {
         let ids: Vec<i64> = active.iter().map(|j| j.id).collect();
@@ -962,7 +963,7 @@ async fn round(
     }
     active.retain(|j| !gone.contains(&j.id));
     let name = server.name.clone();
-    let stopping = state.db.call(move |c| to_stop(c, &name)).await?;
+    let stopping = state.db.call(move |c| sync::to_stop(c, &name)).await?;
     let watched = now - state.remote.lock().unwrap_or_else(|e| e.into_inner()).watched_at < 60_000;
     // Every 5 seconds while jobs wait or run, one is still to be stopped there or someone looks;
     // once a minute otherwise.
@@ -1047,7 +1048,7 @@ async fn round(
             let why = if paused { FROZEN_BY_OWNER } else { FROZEN_FOR_MEMORY };
             if freeze(&data_dir, server, j.id, true).await.is_ok() {
                 let id = j.id;
-                state.db.call(move |c| move_state(c, id, "running", "paused", why)).await?;
+                state.db.call(move |c| sync::move_state(c, id, "running", "paused", why)).await?;
             }
         }
         return Ok(());
@@ -1058,7 +1059,7 @@ async fn round(
     {
         if freeze(&data_dir, server, j.id, false).await.is_ok() {
             let id = j.id;
-            state.db.call(move |c| move_state(c, id, "paused", "running", "")).await?;
+            state.db.call(move |c| sync::move_state(c, id, "paused", "running", "")).await?;
         }
         return Ok(());
     }
@@ -1067,14 +1068,14 @@ async fn round(
     let mut busy: Vec<Job> = active.iter().filter(|j| j.state != "queued").cloned().collect();
     let alive: Vec<i64> = state.remote.lock().unwrap_or_else(|e| e.into_inner()).running.keys().copied().collect();
     let name = server.name.clone();
-    busy.extend(state.db.call(move |c| held(c, &name, &alive)).await?);
+    busy.extend(state.db.call(move |c| sync::held(c, &name, &alive)).await?);
     let live_guard = ServerLive { probe: live_probe.clone(), paused, ..Default::default() };
     for job in active.iter().filter(|j| j.state == "queued") {
         match wait_reason(server, &live_guard, job, &busy) {
             Some(reason) => {
                 if reason != job.reason {
                     let id = job.id;
-                    state.db.call(move |c| move_state(c, id, "queued", "queued", &reason)).await?;
+                    state.db.call(move |c| sync::move_state(c, id, "queued", "queued", &reason)).await?;
                 }
             }
             None => {
@@ -1127,7 +1128,7 @@ systemctl --user stop {unit} 2>/dev/null
     if run_script(&state.config.data_dir(), server, &script, Duration::from_secs(30)).await.is_err() {
         return false;
     }
-    let _ = state.db.call(move |c| set_stop_pending(c, id, false)).await;
+    let _ = state.db.call(move |c| sync::set_stop_pending(c, id, false)).await;
     true
 }
 
@@ -1139,7 +1140,7 @@ pub async fn cancel(state: &crate::web::AppState, id: i64, by: &str) -> anyhow::
     let was = state
         .db
         .call(move |c| {
-            let job = get(c, id)?.context("no such job")?;
+            let job = sync::get(c, id)?.context("no such job")?;
             if job.is_finished() {
                 return Ok(None);
             }
@@ -1589,7 +1590,7 @@ async fn run_started(
 
     // Cancelled while its files were copied (T-165): its command never starts. The copy itself
     // was left to end, so the work folder is whole for the project's next job.
-    if state.db.call(move |c| get(c, id)).await.ok().flatten().is_some_and(|j| j.state == "cancelled") {
+    if state.db.call(move |c| sync::get(c, id)).await.ok().flatten().is_some_and(|j| j.state == "cancelled") {
         finish_run(state, server, job, None, out).await;
         return;
     }
@@ -1651,7 +1652,7 @@ async fn finish_run(state: crate::web::AppState, server: BuildServer, job: Job, 
             Ok(())
         })
         .await;
-    if state.db.call(move |c| get(c, id)).await.ok().flatten().is_some_and(|j| j.state == "cancelled") {
+    if state.db.call(move |c| sync::get(c, id)).await.ok().flatten().is_some_and(|j| j.state == "cancelled") {
         out.line(&note("cancelled")).await;
         flush(&state, &job, &mut out).await;
         log_finish(&state, &job, "cancelled", None, &out).await;
@@ -1825,7 +1826,7 @@ async fn follow(
                                 Reconnected::Streaming => None,
                                 Reconnected::Orphaned => {
                                     let id = job.id;
-                                    let _ = state.db.call(move |c| set_stop_pending(c, id, true)).await;
+                                    let _ = state.db.call(move |c| sync::set_stop_pending(c, id, true)).await;
                                     try_stop(state, server, id).await;
                                     Some("its builder restarted and lost the job's output; stopped it there")
                                 }
@@ -1864,7 +1865,7 @@ async fn follow(
                         // It may still run there: stopped when the builder is back, and its slot is
                         // kept until then (T-166).
                         let id = job.id;
-                        let _ = state.db.call(move |c| set_stop_pending(c, id, true)).await;
+                        let _ = state.db.call(move |c| sync::set_stop_pending(c, id, true)).await;
                         break None;
                     }
                 }
@@ -1874,7 +1875,7 @@ async fn follow(
                 // once more from here, for one that started after `cancel` looked.
                 crate::builders::hub().kill(&server.name, rid);
                 let id = job.id;
-                let _ = state.db.call(move |c| set_stop_pending(c, id, true)).await;
+                let _ = state.db.call(move |c| sync::set_stop_pending(c, id, true)).await;
                 try_stop(state, server, id).await;
                 break None;
             }
@@ -2191,7 +2192,7 @@ pub fn lines_before(data_dir: &Path, id: i64, at: u64) -> usize {
 /// ended keeps its file whatever its age: `flow remote` and a restarted AgentFlow read on from it.
 /// Also the Log's entries of single lines, from before the file was the one copy, as old. Returns
 /// how many files went.
-pub fn remove_old_output(conn: &Connection, data_dir: &Path, now: i64) -> anyhow::Result<usize> {
+pub async fn remove_old_output(conn: &mut Conn, data_dir: &Path, now: i64) -> anyhow::Result<usize> {
     let cutoff = now - OUTPUT_KEPT_DAYS * 86_400_000;
     let mut removed = 0;
     if let Ok(dir) = std::fs::read_dir(data_dir.join("remote").join("jobs")) {
@@ -2201,14 +2202,13 @@ pub fn remove_old_output(conn: &Connection, data_dir: &Path, now: i64) -> anyhow
             else {
                 continue;
             };
-            let ended: Option<i64> = conn
-                .query_row(
-                    "SELECT COALESCE(finished_at, created_at) FROM remote_jobs
+            let ended: Option<i64> = q!(
+                "SELECT COALESCE(finished_at, created_at) FROM remote_jobs
                      WHERE id = ?1 AND state IN ('done', 'failed', 'cancelled')",
-                    [id],
-                    |r| r.get(0),
-                )
-                .optional()?;
+                id
+            )
+            .opt_one(conn)
+            .await?;
             if ended.is_some_and(|t| t < cutoff) && std::fs::remove_file(e.path()).is_ok() {
                 removed += 1;
             }
@@ -2216,10 +2216,12 @@ pub fn remove_old_output(conn: &Connection, data_dir: &Path, now: i64) -> anyhow
     }
     // A batch at a time, so the database isn't held long; what's left goes next time.
     for _ in 0..20 {
-        let n = conn.execute(
+        let n = q!(
             "DELETE FROM log WHERE seq IN (SELECT seq FROM log WHERE action = 'output' AND at < ?1 LIMIT 50000)",
-            [cutoff],
-        )?;
+            cutoff
+        )
+        .exec(conn)
+        .await?;
         if n < 50000 {
             break;
         }
@@ -2491,7 +2493,7 @@ mod tests {
                 slots: 1,
                 ..Default::default()
             };
-            add_daemon(c, &server)?;
+            sync::add_daemon(c, &server)?;
             let new = || NewJob {
                 name: "Tests".into(),
                 server: "hq".into(),
@@ -2501,23 +2503,23 @@ mod tests {
                 setup: true,
                 ..Default::default()
             };
-            let first = create(c, &new())?;
+            let first = sync::create(c, &new())?;
             // Cancelled while the scheduler asked the builder: neither its new wait reason nor
             // "frozen" or "thawed" brings it back.
             c.execute("UPDATE remote_jobs SET state = 'cancelled', reason = 'cancelled by p' WHERE id = ?1", [first])?;
-            assert!(!move_state(c, first, "queued", "queued", "waiting for 4 free threads")?);
-            assert!(!move_state(c, first, "running", "paused", FROZEN_FOR_MEMORY)?);
-            assert!(!move_state(c, first, "paused", "running", "")?);
-            let j = get(c, first)?.unwrap();
+            assert!(!sync::move_state(c, first, "queued", "queued", "waiting for 4 free threads")?);
+            assert!(!sync::move_state(c, first, "running", "paused", FROZEN_FOR_MEMORY)?);
+            assert!(!sync::move_state(c, first, "paused", "running", "")?);
+            let j = sync::get(c, first)?.unwrap();
             assert_eq!((j.state.as_str(), j.reason.as_str()), ("cancelled", "cancelled by p"));
-            let second = create(c, &new())?;
-            assert!(move_state(c, second, "queued", "queued", "waiting for 4 free threads")?);
+            let second = sync::create(c, &new())?;
+            assert!(sync::move_state(c, second, "queued", "queued", "waiting for 4 free threads")?);
 
             // Its unit couldn't be stopped: it holds the slot, so the project's next job waits.
-            assert!(held(c, "hq", &[])?.is_empty());
-            set_stop_pending(c, first, true)?;
-            assert_eq!(to_stop(c, "hq")?, [first]);
-            let busy = held(c, "hq", &[])?;
+            assert!(sync::held(c, "hq", &[])?.is_empty());
+            sync::set_stop_pending(c, first, true)?;
+            assert_eq!(sync::to_stop(c, "hq")?, [first]);
+            let busy = sync::held(c, "hq", &[])?;
             assert_eq!(busy.iter().map(|j| j.id).collect::<Vec<_>>(), [first]);
             let live = ServerLive {
                 probe: Probe {
@@ -2529,13 +2531,13 @@ mod tests {
                 },
                 ..Default::default()
             };
-            let next = get(c, second)?.unwrap();
+            let next = sync::get(c, second)?.unwrap();
             assert!(wait_reason(&server, &live, &next, &busy).unwrap().contains("this project"));
             // Stopped there: the slot is free.
-            set_stop_pending(c, first, false)?;
-            assert_eq!(wait_reason(&server, &live, &next, &held(c, "hq", &[])?), None);
+            sync::set_stop_pending(c, first, false)?;
+            assert_eq!(wait_reason(&server, &live, &next, &sync::held(c, "hq", &[])?), None);
             // So does one whose task here is still at it (copying its files).
-            assert_eq!(held(c, "hq", &[first])?.len(), 1);
+            assert_eq!(sync::held(c, "hq", &[first])?.len(), 1);
             Ok(())
         })
         .unwrap();

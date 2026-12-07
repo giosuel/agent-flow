@@ -298,7 +298,7 @@ pub fn view(
             url: q.url(),
             scope: q.milestone.clone().unwrap_or_else(|| "project".into()),
             asked: format!("asked {}", ago(q.created_at, now)),
-            blocks: crate::waiting::blocks(c, q)?,
+            blocks: crate::waiting::sync::blocks(c, q)?,
             title: q.title.clone(),
             body: plain(&q.body),
             options,

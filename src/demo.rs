@@ -298,7 +298,7 @@ pub fn create(c: &mut Connection, data_dir: &Path) -> anyhow::Result<String> {
         workdir: "~",
         requires: &requires,
     };
-    crate::actions::add(c, &release, &b, SLUG)?;
+    crate::actions::sync::add(c, &release, &b, SLUG)?;
 
     // Two builds that `flow run lumen-demo` really runs: B-1 tried, B-2 waiting for feedback.
     let b1 =

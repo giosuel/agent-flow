@@ -89,7 +89,7 @@ async fn start(State(state): State<AppState>, Extension(actor): Extension<Actor>
     let servers = remote::servers(&state);
     // The one asked for, else the one the owner picked for the project in its Settings.
     let pid = *project_id;
-    let picked = state.db.call(move |c| remote::project_server(c, pid)).await.ok().flatten();
+    let picked = state.db.call(move |c| remote::sync::project_server(c, pid)).await.ok().flatten();
     let wanted = s.server.clone().or(picked);
     let Some(server) = wanted.as_ref().and_then(|n| servers.iter().find(|b| &b.name == n)) else {
         // Nothing picked: said apart from offline, naming the builders that are online, so an agent
@@ -169,7 +169,7 @@ async fn start(State(state): State<AppState>, Extension(actor): Extension<Actor>
                     crate::times::On::Step(m) => new.on_milestone = Some(m.id),
                 }
             }
-            remote::create(c, &new)
+            remote::sync::create(c, &new)
         })
         .await;
     let id = match created {
@@ -238,7 +238,7 @@ async fn output(
 }
 
 async fn readable_job(state: &AppState, actor: &Actor, id: i64) -> Result<Job, Box<Response>> {
-    let Ok(Some(job)) = state.db.call(move |c| remote::get(c, id)).await else {
+    let Ok(Some(job)) = state.db.call(move |c| remote::sync::get(c, id)).await else {
         return Err(Box::new(json_error(StatusCode::NOT_FOUND, "no such job")));
     };
     if !may_read(actor, &job) {
@@ -295,7 +295,7 @@ async fn cancel_api(
     Extension(actor): Extension<Actor>,
     Path(id): Path<i64>,
 ) -> Response {
-    let Ok(Some(job)) = state.db.call(move |c| remote::get(c, id)).await else {
+    let Ok(Some(job)) = state.db.call(move |c| remote::sync::get(c, id)).await else {
         return json_error(StatusCode::NOT_FOUND, "no such job");
     };
     if !may(&actor, &job) {
@@ -577,7 +577,7 @@ async fn job_page(
     tz: crate::tz::Tz,
 ) -> AppResult<Response> {
     actor.require_owner()?;
-    let job = state.db.call(move |c| remote::get(c, id)).await?.ok_or(AppError::NotFound)?;
+    let job = state.db.call(move |c| remote::sync::get(c, id)).await?.ok_or(AppError::NotFound)?;
     // The last part of the output; the page follows from there. Its lines keep their numbers in
     // the whole (02-7); the first, which began before, gives way to a note.
     let data_dir = state.config.data_dir();
@@ -746,7 +746,7 @@ pub async fn servers_card(state: &AppState, code: Option<&str>) -> anyhow::Resul
     let names: Vec<String> = list.iter().map(|b| b.name.clone()).collect();
     let jobs: Vec<Vec<Job>> = state
         .db
-        .call(move |c| names.iter().map(|n| remote::in_state(c, n, &["queued", "running", "paused"])).collect())
+        .call(move |c| names.iter().map(|n| remote::sync::in_state(c, n, &["queued", "running", "paused"])).collect())
         .await?;
     let hub = crate::builders::hub();
     let live = state.remote.lock().unwrap_or_else(|e| e.into_inner());
@@ -899,7 +899,7 @@ pub async fn save_limits(
     (b.min_threads, b.min_memory_gb, b.reserve_memory_gb, b.keep_days, b.slots) =
         (f.min_threads, f.min_memory_gb, f.reserve_memory_gb, f.keep_days, f.slots);
     let n = name.clone();
-    if state.db.call(move |c| remote::set_limits(c, &n, &b)).await.is_err() {
+    if state.db.call(move |c| remote::sync::set_limits(c, &n, &b)).await.is_err() {
         return Ok(back_to_card("error-limits"));
     }
     remote::reload(&state).await;
@@ -925,7 +925,7 @@ pub async fn rename_server(
         return Ok(back_to_card("saved"));
     }
     let (old, n2) = (name.clone(), new.clone());
-    if state.db.call(move |c| remote::rename_server(c, &old, &n2)).await.is_err() {
+    if state.db.call(move |c| remote::sync::rename_server(c, &old, &n2)).await.is_err() {
         return Ok(back_to_card("error-name"));
     }
     crate::builders::hub().drop_builder(&name);
@@ -946,7 +946,7 @@ pub async fn remove_server(
     actor.require_owner()?;
     find_server(&state, &name)?;
     let n = name.clone();
-    if state.db.call(move |c| remote::remove_server(c, &n)).await.is_err() {
+    if state.db.call(move |c| remote::sync::remove_server(c, &n)).await.is_err() {
         return Ok(back_to_card("error-busy"));
     }
     crate::builders::hub().drop_builder(&name);

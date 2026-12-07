@@ -40,7 +40,7 @@ pub fn view(c: &Connection, a: &ActionRow, now: i64) -> anyhow::Result<ButtonVie
     let why = actions::enabled(c, a)?.err().unwrap_or_default();
     Ok(ButtonView {
         id: a.id,
-        confirm: actions::confirm(c, a)?,
+        confirm: actions::sync::confirm(c, a)?,
         label: a.label.clone(),
         hash: a.hash(),
         command: a.command.clone(),
@@ -64,7 +64,7 @@ pub fn view(c: &Connection, a: &ActionRow, now: i64) -> anyhow::Result<ButtonVie
 }
 
 pub fn views(c: &Connection, record_id: i64, now: i64) -> anyhow::Result<Vec<ButtonView>> {
-    actions::for_record(c, record_id)?.iter().map(|a| view(c, a, now)).collect()
+    actions::sync::for_record(c, record_id)?.iter().map(|a| view(c, a, now)).collect()
 }
 
 /// A PR in the Pull requests tab: one read-only line in merge order (the owner, 2026-11-26, Q-37,
@@ -302,7 +302,7 @@ async fn press(state: &AppState, actor: &Actor, ip: &ClientIp, id: i64, hash: &s
         let record = state2
             .db
             .call(move |c| {
-                actions::finish(c, &a, &result, &who)?;
+                actions::sync::finish(c, &a, &result, &who)?;
                 records::sync::get(c, a.record_id)
             })
             .await?;

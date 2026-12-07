@@ -616,7 +616,7 @@ pub fn import(
     let tx = c.transaction()?;
     // The agent hears of the import in one line, not one per PR: if it had read all its
     // news before, the import's own events are marked read too.
-    let caught_up = crate::waiting::unread_count(&tx, p.id, &p.slug)? == 0;
+    let caught_up = crate::waiting::sync::unread_count(&tx, p.id, &p.slug)? == 0;
     let mut added = Vec::new();
     for info in wanted {
         let exists = crate::records::sync::try_find(
@@ -908,7 +908,7 @@ mod tests {
             crate::projects::sync::update(c, p.id, &patch, "owner")?;
             let p = crate::projects::sync::get_by_id(c, p.id)?;
             let (r, _) = sync(c, &p, "o/r", &pr(48, "main", "b48"), "poller")?;
-            assert!(crate::actions::for_record(c, r.id)?.is_empty(), "no Merge button (Q-37)");
+            assert!(crate::actions::sync::for_record(c, r.id)?.is_empty(), "no Merge button (Q-37)");
             // One from before is withdrawn when the PR syncs.
             let old = crate::actions::NewButton {
                 label: "Merge",
@@ -917,11 +917,11 @@ mod tests {
                 workdir: "",
                 requires: &[],
             };
-            crate::actions::add(c, &r, &old, "agentflow")?;
+            crate::actions::sync::add(c, &r, &old, "agentflow")?;
             let mut conflicting = pr(48, "main", "b48");
             conflicting.mergeable = "conflicting".into();
             let (_, done) = sync(c, &p, "o/r", &conflicting, "poller")?;
-            assert!(crate::actions::for_record(c, r.id)?.is_empty(), "withdrawn");
+            assert!(crate::actions::sync::for_record(c, r.id)?.is_empty(), "withdrawn");
             // GitHub calling it conflicting tells the agent once.
             assert!(done.conflicted);
             let (_, again) = sync(c, &p, "o/r", &conflicting, "poller")?;

@@ -169,8 +169,8 @@ pub fn check_args(c: &Connection, action: &str, args: &Value) -> anyhow::Result<
             crate::remote::check_server(&b)?;
             // One waiting for its machine (a former SSH builder) is taken over, whatever the case
             // of its name ("HEADQUARTERS" takes over "headquarters").
-            let name = crate::remote::same_name(c, &name)?.unwrap_or(name);
-            if crate::remote::has_token(c, &name)? {
+            let name = crate::remote::sync::same_name(c, &name)?.unwrap_or(name);
+            if crate::remote::sync::has_token(c, &name)? {
                 bail!("a builder called {name} exists already");
             }
             Ok(())
@@ -489,7 +489,7 @@ pub fn execute(c: &mut Connection, a: &Approval, by: &Actor) -> anyhow::Result<V
             let memory = a.args.get("memory_gb").and_then(Value::as_f64).unwrap_or(16.0);
             let name = s("name");
             let b = crate::config::BuildServer {
-                name: crate::remote::same_name(&tx, &name)?.unwrap_or(name),
+                name: crate::remote::sync::same_name(&tx, &name)?.unwrap_or(name),
                 // Starting limits from the machine: a quarter of its threads and memory free
                 // before another job starts, an eighth of its memory kept for its user.
                 min_threads: (threads / 4.0).round().max(1.0),
@@ -497,7 +497,7 @@ pub fn execute(c: &mut Connection, a: &Approval, by: &Actor) -> anyhow::Result<V
                 reserve_memory_gb: (memory / 8.0).round().max(1.0),
                 ..Default::default()
             };
-            crate::remote::add_daemon(&tx, &b)?;
+            crate::remote::sync::add_daemon(&tx, &b)?;
             let (id, secret) = auth::sync::create_token_as(&tx, TokenKind::Builder, &b.name, None, by)?;
             tx.commit()?;
             Ok(
@@ -505,7 +505,7 @@ pub fn execute(c: &mut Connection, a: &Approval, by: &Actor) -> anyhow::Result<V
             )
         }
         "builder_remove" => {
-            crate::remote::remove_server(c, &s("name"))?;
+            crate::remote::sync::remove_server(c, &s("name"))?;
             crate::builders::hub().drop_builder(&s("name"));
             Ok(json!({"removed": s("name")}))
         }

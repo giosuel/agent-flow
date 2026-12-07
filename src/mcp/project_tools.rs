@@ -335,7 +335,7 @@ pub(crate) fn hello_reply(
         },
     )?;
     let recent = records::sync::recent_events(c, Some(project.id), 15)?;
-    let unread = crate::waiting::unread_count(c, project.id, &project.slug)?;
+    let unread = crate::waiting::sync::unread_count(c, project.id, &project.slug)?;
     let reply = json!({
         "project": project_json(&projects::sync::get_by_id(c, project.id)?, now_ms()),
         // Your project document: rules for working on it, stack, roadmap, pointers.
@@ -352,7 +352,7 @@ pub(crate) fn hello_reply(
         "new_project_decisions": new_project_decisions,
         "unread_events": unread,
         // Where heavy builds and tests go.
-        "builds": crate::remote::build_hint(c, project.id)?,
+        "builds": crate::remote::sync::build_hint(c, project.id)?,
         "recent_events": recent.iter().map(|e| json!({"at": crate::util::fmt_utc(e.at), "what": e.summary, "by": e.actor})).collect::<Vec<_>>(),
         // The CLI (publish, screenshot, contribute, remote, wait) needs the same token.
         "cli": {
@@ -420,9 +420,9 @@ impl FlowMcp {
                     Some(w) => {
                         let min = crate::steps::parse_minutes(w)
                             .ok_or_else(|| anyhow::anyhow!("again is a duration, e.g. \"1h\" or \"30 min\""))?;
-                        crate::waiting::news_again(c, project.id, &project.slug, min * 60_000)?
+                        crate::waiting::sync::news_again(c, project.id, &project.slug, min * 60_000)?
                     }
-                    None => crate::waiting::read_news(c, project.id, &project.slug)?,
+                    None => crate::waiting::sync::read_news(c, project.id, &project.slug)?,
                 };
                 let more = events.len() as i64 == crate::waiting::UNREAD_PAGE;
                 let list: Vec<Value> = events

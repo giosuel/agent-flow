@@ -1,6 +1,10 @@
 //! This machine's load and memory, read from /proc. AgentFlow runs on one machine, so this is
 //! the machine every local agent shares.
 
+use crate::q;
+use crate::sql::Conn;
+
+pub mod sync;
 #[derive(Debug, Clone, Default)]
 pub struct Snapshot {
     pub cores: usize,
@@ -233,7 +237,7 @@ pub fn spawn_sampler(state: crate::web::AppState) {
         let mut first = true;
         loop {
             tick.tick().await;
-            let checkouts = match state.db.call(|c| checkout_dirs(c)).await {
+            let checkouts = match state.db.call(|c| sync::checkout_dirs(c)).await {
                 Ok(c) => c,
                 Err(e) => {
                     tracing::warn!("machine sample: {e:#}");
@@ -250,7 +254,7 @@ pub fn spawn_sampler(state: crate::web::AppState) {
             sampler = s;
             // The whole machine every minute, for the cards' last hour.
             let t = totals_now().await;
-            if let Err(e) = state.db.call(move |c| store_totals(c, &t)).await {
+            if let Err(e) = state.db.call(move |c| sync::store_totals(c, &t)).await {
                 tracing::warn!("machine sample: {e:#}");
             }
             if std::mem::take(&mut first) {
@@ -258,7 +262,7 @@ pub fn spawn_sampler(state: crate::web::AppState) {
                 continue;
             }
             let now = crate::util::now_ms();
-            if let Err(e) = state.db.call(move |c| store(c, now, &shares)).await {
+            if let Err(e) = state.db.call(move |c| sync::store(c, now, &shares)).await {
                 tracing::warn!("machine sample: {e:#}");
             }
             beat.round();
@@ -267,8 +271,9 @@ pub fn spawn_sampler(state: crate::web::AppState) {
 }
 
 /// Each project's checkout, expanded, with its slug.
-pub fn checkout_dirs(c: &rusqlite::Connection) -> anyhow::Result<Vec<(std::path::PathBuf, String)>> {
-    Ok(crate::projects::sync::list(c)?
+pub async fn checkout_dirs(c: &mut Conn) -> anyhow::Result<Vec<(std::path::PathBuf, String)>> {
+    Ok(crate::projects::list(c)
+        .await?
         .into_iter()
         .filter(|p| !p.checkout.trim().is_empty())
         .map(|p| (crate::util::expand_home(p.checkout.trim()), p.slug))
@@ -300,71 +305,97 @@ pub async fn totals_now() -> Totals {
     }
 }
 
-pub fn store_totals(c: &rusqlite::Connection, t: &Totals) -> anyhow::Result<()> {
-    c.execute(
-        "INSERT OR REPLACE INTO machine_totals (at, cpu, mem_gb, disk_free_gb, tmp_free_gb, load1) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        rusqlite::params![t.at, t.cpu, t.mem_gb, t.disk_free_gb, t.tmp_free_gb, t.load1],
-    )?;
-    c.execute("DELETE FROM machine_totals WHERE at < ?1", [t.at - KEEP_MS])?;
+pub async fn store_totals(c: &mut Conn, t: &Totals) -> anyhow::Result<()> {
+    q!("INSERT OR REPLACE INTO machine_totals (at, cpu, mem_gb, disk_free_gb, tmp_free_gb, load1) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", t.at, t.cpu, t.mem_gb, t.disk_free_gb, t.tmp_free_gb, t.load1).exec(c).await?;
+    q!("DELETE FROM machine_totals WHERE at < ?1", t.at - KEEP_MS).exec(c).await?;
     Ok(())
 }
 
 /// The machine's minutes since `from`, oldest first.
-pub fn totals_since(c: &rusqlite::Connection, from: i64) -> anyhow::Result<Vec<Totals>> {
-    let mut stmt = c.prepare(
+pub async fn totals_since(c: &mut Conn, from: i64) -> anyhow::Result<Vec<Totals>> {
+    let rows = q!(
         "SELECT at, cpu, mem_gb, disk_free_gb, tmp_free_gb, load1 FROM machine_totals WHERE at >= ?1 ORDER BY at",
-    )?;
-    let rows = stmt.query_map([from], |r| {
-        Ok(Totals {
-            at: r.get(0)?,
-            cpu: r.get(1)?,
-            mem_gb: r.get(2)?,
-            disk_free_gb: r.get(3)?,
-            tmp_free_gb: r.get(4)?,
-            load1: r.get(5)?,
+        from
+    )
+    .rows(c)
+    .await
+    .map(|v| {
+        v.into_iter().map(|r| -> anyhow::Result<_> {
+            let r = &r;
+            Ok(Totals {
+                at: r.get(0)?,
+                cpu: r.get(1)?,
+                mem_gb: r.get(2)?,
+                disk_free_gb: r.get(3)?,
+                tmp_free_gb: r.get(4)?,
+                load1: r.get(5)?,
+            })
         })
     })?;
-    Ok(rows.collect::<Result<_, _>>()?)
+    rows.collect::<Result<_, _>>()
 }
 
-pub fn store(c: &rusqlite::Connection, at: i64, shares: &[(String, Share)]) -> anyhow::Result<()> {
+pub async fn store(c: &mut Conn, at: i64, shares: &[(String, Share)]) -> anyhow::Result<()> {
     for (g, s) in shares {
-        c.execute(
+        q!(
             "INSERT INTO machine_samples (at, grp, cores, mem_kb, top) VALUES (?1, ?2, ?3, ?4, ?5)",
-            rusqlite::params![at, g, s.cores, s.mem_kb as i64, s.top],
-        )?;
+            at,
+            g,
+            s.cores,
+            s.mem_kb as i64,
+            s.top
+        )
+        .exec(c)
+        .await?;
     }
-    c.execute("DELETE FROM machine_samples WHERE at < ?1", [at - KEEP_MS])?;
+    q!("DELETE FROM machine_samples WHERE at < ?1", at - KEEP_MS).exec(c).await?;
     Ok(())
 }
 
 /// Average cores and memory per (bucket, group) from `from`, buckets of `step` ms. A group has
 /// rows only in minutes it had processes, so the average is over every sample of the bucket:
 /// an agent busy for one minute of fifteen counts a fifteenth.
-pub fn history(c: &rusqlite::Connection, from: i64, step: i64) -> anyhow::Result<Vec<(i64, String, f64, f64)>> {
-    let mut stmt = c.prepare(
+pub async fn history(c: &mut Conn, from: i64, step: i64) -> anyhow::Result<Vec<(i64, String, f64, f64)>> {
+    let rows = q!(
         "WITH s AS (SELECT (at - ?1) / ?2 AS b, at, grp, cores, mem_kb FROM machine_samples WHERE at >= ?1),
               n AS (SELECT b, count(DISTINCT at) AS k FROM s GROUP BY b)
          SELECT s.b, s.grp, sum(s.cores) / n.k, sum(s.mem_kb) * 1.0 / n.k FROM s JOIN n USING (b)
          GROUP BY s.b, s.grp ORDER BY s.b",
-    )?;
-    let rows = stmt.query_map(rusqlite::params![from, step], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
-    Ok(rows.collect::<Result<_, _>>()?)
+        from,
+        step
+    )
+    .rows(c)
+    .await
+    .map(|v| {
+        v.into_iter().map(|r| -> anyhow::Result<_> {
+            let r = &r;
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })
+    })?;
+    rows.collect::<Result<_, _>>()
 }
 
 /// A group's day: (group, CPU-hours, peak memory in KB, cores in the newest sample, its busiest command).
 pub type GroupDay = (String, f64, i64, f64, String);
 
 /// Per group since `from`.
-pub fn group_summary(c: &rusqlite::Connection, from: i64) -> anyhow::Result<Vec<GroupDay>> {
-    let mut stmt = c.prepare(
+pub async fn group_summary(c: &mut Conn, from: i64) -> anyhow::Result<Vec<GroupDay>> {
+    let rows = q!(
         "SELECT grp, sum(cores) / 60.0, max(mem_kb),
                 (SELECT cores FROM machine_samples s2 WHERE s2.grp = s.grp ORDER BY at DESC LIMIT 1),
                 (SELECT top FROM machine_samples s2 WHERE s2.grp = s.grp ORDER BY at DESC LIMIT 1)
          FROM machine_samples s WHERE at >= ?1 GROUP BY grp",
-    )?;
-    let rows = stmt.query_map([from], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?;
-    Ok(rows.collect::<Result<_, _>>()?)
+        from
+    )
+    .rows(c)
+    .await
+    .map(|v| {
+        v.into_iter().map(|r| -> anyhow::Result<_> {
+            let r = &r;
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })
+    })?;
+    rows.collect::<Result<_, _>>()
 }
 
 #[cfg(test)]
@@ -389,10 +420,10 @@ mod tests {
         db.call_blocking(|c| {
             let share = |cores: f64| super::Share { cores, mem_kb: 1024, top: String::new() };
             // Three minutes; the agent only has processes in the first.
-            super::store(c, 0, &[("machine".into(), share(1.0)), ("vinculum".into(), share(3.0))])?;
-            super::store(c, 60_000, &[("machine".into(), share(1.0))])?;
-            super::store(c, 120_000, &[("machine".into(), share(1.0))])?;
-            let h = super::history(c, 0, 180_000)?;
+            super::sync::store(c, 0, &[("machine".into(), share(1.0)), ("vinculum".into(), share(3.0))])?;
+            super::sync::store(c, 60_000, &[("machine".into(), share(1.0))])?;
+            super::sync::store(c, 120_000, &[("machine".into(), share(1.0))])?;
+            let h = super::sync::history(c, 0, 180_000)?;
             let v = h.iter().find(|r| r.1 == "vinculum").unwrap();
             assert!((v.2 - 1.0).abs() < 1e-9, "3 cores for a third of the bucket: {v:?}");
             Ok(())

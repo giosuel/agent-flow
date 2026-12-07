@@ -158,7 +158,7 @@ pub fn load(c: &Connection, now: i64, tz: &Tz, online: usize, agents: usize) -> 
 
     // Build servers: online or not, and the job each runs.
     let mut builders = Vec::new();
-    for b in crate::remote::load_servers(c)? {
+    for b in crate::remote::sync::load_servers(c)? {
         let job: Option<(String, String)> = c
             .query_row(
                 "SELECT j.command, p.slug FROM remote_jobs j JOIN projects p ON p.id = j.project_id
@@ -187,7 +187,7 @@ pub fn load(c: &Connection, now: i64, tz: &Tz, online: usize, agents: usize) -> 
     }
 
     // CPU over the last hour: 24 bars of 2.5 minutes.
-    let mins = crate::machine::totals_since(c, now - 3_600_000)?;
+    let mins = crate::machine::sync::totals_since(c, now - 3_600_000)?;
     let mut buckets = [0.0f64; 24];
     for t in &mins {
         let i = (((t.at - (now - 3_600_000)) / 150_000) as usize).min(23);

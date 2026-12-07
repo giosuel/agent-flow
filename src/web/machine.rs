@@ -139,7 +139,7 @@ fn spark(vals: &[f64], warn: bool) -> String {
 async fn hour_and_now(state: &AppState) -> (machine::Totals, Vec<machine::Totals>) {
     let now = machine::totals_now().await;
     let from = now.at - 3_600_000;
-    let mut hour = state.db.call(move |c| machine::totals_since(c, from)).await.unwrap_or_default();
+    let mut hour = state.db.call(move |c| machine::sync::totals_since(c, from)).await.unwrap_or_default();
     hour.push(now);
     (now, hour)
 }
@@ -261,7 +261,12 @@ pub async fn build_machines(state: &AppState, only: Option<&str>, today: i64) ->
         .call(move |c| {
             names
                 .iter()
-                .map(|n| Ok((remote::in_state(c, n, &["running", "paused", "queued"])?, remote::counts(c, n, today)?)))
+                .map(|n| {
+                    Ok((
+                        remote::sync::in_state(c, n, &["running", "paused", "queued"])?,
+                        remote::sync::counts(c, n, today)?,
+                    ))
+                })
                 .collect()
         })
         .await?;
@@ -574,7 +579,7 @@ async fn machine_page(
         })
         .labels("Newer jobs", "Older jobs");
     let (n, offset) = (name.clone(), pager.offset(PER_PAGE));
-    let jobs = state.db.call(move |c| remote::history(c, &n, show, PER_PAGE, offset)).await?;
+    let jobs = state.db.call(move |c| remote::sync::history(c, &n, show, PER_PAGE, offset)).await?;
     let path = vec![PathPart::link("Machines", "/machines"), PathPart::here(name.clone())];
     let shows = [("All", remote::Show::All), ("Failed", remote::Show::Failed), ("Running", remote::Show::Running)]
         .into_iter()

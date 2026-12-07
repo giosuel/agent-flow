@@ -622,9 +622,9 @@ async fn what_a_person_does_carries_their_name() {
     let job =
         s.db.call(|c| {
             let b = crate::config::BuildServer { name: "hq-v-people".into(), ..Default::default() };
-            crate::remote::add_daemon(c, &b)?;
+            crate::remote::sync::add_daemon(c, &b)?;
             let p = crate::projects::sync::require(c, "vinculum")?;
-            crate::remote::create(
+            crate::remote::sync::create(
                 c,
                 &crate::remote::NewJob {
                     name: "Tests".into(),
@@ -640,7 +640,7 @@ async fn what_a_person_does_carries_their_name() {
         .unwrap();
     crate::remote::reload(&s.state).await;
     post(format!("/machines/jobs/{job}/cancel"), vec![]).await;
-    let reason = s.db.call(move |c| Ok(crate::remote::get(c, job)?.unwrap().reason)).await.unwrap();
+    let reason = s.db.call(move |c| Ok(crate::remote::sync::get(c, job)?.unwrap().reason)).await.unwrap();
     assert_eq!(reason, "cancelled by mira", "the job's reason");
 }
 
@@ -663,7 +663,7 @@ async fn a_button_press_names_who_pressed() {
     let (aid, hash): (i64, String) =
         s.db.call(|c| {
             let id: i64 = c.query_row("SELECT id FROM actions ORDER BY id DESC LIMIT 1", [], |r| r.get(0))?;
-            Ok((id, crate::actions::get(c, id)?.unwrap().hash()))
+            Ok((id, crate::actions::sync::get(c, id)?.unwrap().hash()))
         })
         .await
         .unwrap();

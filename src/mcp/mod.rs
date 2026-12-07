@@ -133,10 +133,10 @@ impl FlowMcp {
                     // A sign of life; the first call of a new agent also starts its read cursor.
                     crate::projects::sync::seen(c, *project_id)?;
                     if carry {
-                        let news = crate::waiting::read_news(c, *project_id, slug)?;
+                        let news = crate::waiting::sync::read_news(c, *project_id, slug)?;
                         Ok((0, news.iter().map(crate::waiting::news_json).collect::<Vec<_>>()))
                     } else {
-                        Ok((crate::waiting::unread_count(c, *project_id, slug)?, Vec::new()))
+                        Ok((crate::waiting::sync::unread_count(c, *project_id, slug)?, Vec::new()))
                     }
                 }
                 _ => Ok((0, Vec::new())),

@@ -523,10 +523,10 @@ async fn answers_make_scoped_decisions_and_releases_bring_their_tag_button() {
     );
     // Asked in a chat the owner is having: recorded, but no badge (and no push).
     assert!(!call("ask_question", json!({"title": "Now?", "in_chat": true, "urgent": true})).await.0);
-    let before = s.db.call(|c| crate::waiting::count(c)).await.unwrap();
+    let before = s.db.call(|c| crate::waiting::sync::count(c)).await.unwrap();
     let (ok, r) = call("ask_question", json!({"title": "Rename it to Atlas?", "in_chat": true})).await;
     assert!(ok, "{r}");
-    assert_eq!(s.db.call(|c| crate::waiting::count(c)).await.unwrap(), before);
+    assert_eq!(s.db.call(|c| crate::waiting::sync::count(c)).await.unwrap(), before);
     let dash = s.http.get(s.url("/")).header(COOKIE, &cookie).send().await.unwrap().text().await.unwrap();
     assert!(dash.contains("Asked in chat") && dash.contains("Rename it to Atlas?"), "{dash}");
 
@@ -690,7 +690,7 @@ async fn agents_can_go_ahead_with_a_default_while_a_question_waits() {
     let (ok, _) = mcp_tool(&s, &token, &ms, "ask_question", ask("Second one", true, Some(2))).await;
     assert!(ok);
     // Not in the badge; in its own group on the Dashboard; the question's page says so.
-    assert_eq!(s.db.call(|c| crate::waiting::count(c)).await.unwrap(), 0);
+    assert_eq!(s.db.call(|c| crate::waiting::sync::count(c)).await.unwrap(), 0);
     let dash = s.http.get(s.url("/")).header(COOKIE, &cookie).send().await.unwrap().text().await.unwrap();
     assert!(
         dash.contains("Going ahead unless you say otherwise") && dash.contains("going ahead with 2: Icons with labels")

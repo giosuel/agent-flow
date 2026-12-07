@@ -92,8 +92,11 @@ async fn save_settings(
             // All or nothing (NEW-3, 03-6): a check that refuses leaves every field as it was.
             let tx = c.transaction()?;
             let p = projects::sync::require(&tx, &s)?;
-            let new_server = crate::remote::project_server(&tx, p.id)?.unwrap_or_default() != server;
-            if new_server && !server.is_empty() && !crate::remote::load_servers(&tx)?.iter().any(|b| b.name == server) {
+            let new_server = crate::remote::sync::project_server(&tx, p.id)?.unwrap_or_default() != server;
+            if new_server
+                && !server.is_empty()
+                && !crate::remote::sync::load_servers(&tx)?.iter().any(|b| b.name == server)
+            {
                 return Ok(Err("server"));
             }
             let mut changed = match projects::sync::update(&tx, p.id, &patch, &who) {
@@ -104,7 +107,7 @@ async fn save_settings(
                 Err(e) => return Err(e),
             };
             if new_server {
-                crate::remote::set_project_server(&tx, p.id, &server)?;
+                crate::remote::sync::set_project_server(&tx, p.id, &server)?;
                 changed.push("build server");
             }
             tx.commit()?;
@@ -142,7 +145,7 @@ async fn settings_refused(
         .db
         .call(move |c| {
             let p = projects::sync::require(c, &s)?;
-            let servers = crate::remote::load_servers(c)?.into_iter().map(|b| b.name).collect::<Vec<_>>();
+            let servers = crate::remote::sync::load_servers(c)?.into_iter().map(|b| b.name).collect::<Vec<_>>();
             Ok((p, servers))
         })
         .await?;
@@ -261,8 +264,8 @@ async fn settings_page(
 
 fn edit_view(c: &Connection, p: &Project) -> anyhow::Result<EditView> {
     Ok(EditView {
-        build_server: crate::remote::project_server(c, p.id)?.unwrap_or_default(),
-        servers: crate::remote::load_servers(c)?.into_iter().map(|b| b.name).collect(),
+        build_server: crate::remote::sync::project_server(c, p.id)?.unwrap_or_default(),
+        servers: crate::remote::sync::load_servers(c)?.into_iter().map(|b| b.name).collect(),
         name: p.name.clone(),
         description: p.description.clone(),
         repo: p.repo.clone(),
@@ -1686,7 +1689,7 @@ fn build_project_page(
                 url: q.url(),
                 scope: q.milestone.clone().unwrap_or_else(|| "project".into()),
                 asked: format!("asked {}", ago(q.created_at, now)),
-                blocks: crate::waiting::blocks(c, q)?,
+                blocks: crate::waiting::sync::blocks(c, q)?,
                 title: q.title.clone(),
                 options,
                 more,
@@ -1739,7 +1742,7 @@ fn build_project_page(
         ms_counts,
         qcards,
         server: if tab == "overview" {
-            crate::remote::project_server(c, p.id)?.unwrap_or_default()
+            crate::remote::sync::project_server(c, p.id)?.unwrap_or_default()
         } else {
             String::new()
         },
