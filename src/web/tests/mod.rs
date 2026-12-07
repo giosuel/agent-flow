@@ -216,6 +216,8 @@ async fn owner_page(s: &TestServer, cookie: &str, path: &str) -> String {
 
 /// Plan's link to the step the board shows: its picked row in the step list (D-219, D-308).
 fn step_bar_link(html: &str) -> String {
+    // The list has a header like Milestones' (the owner, 2026-12-07).
+    assert!(html.contains(r#"<div class="card-head srail-head"><h2 id="steps-h">Steps</h2>"#), "{html}");
     let row = html.find(r#"<a class="srail-row"#).expect("a step list");
     let on = html[row..].find(r#" on" href=""#).expect("a picked step") + row + r#" on" href=""#.len();
     html[on..].split('"').next().unwrap().to_owned()
