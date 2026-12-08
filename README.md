@@ -134,7 +134,8 @@ such as Push tag are pressed only from the owner's signed-in browser.
 
 - One Rust crate, three programs. The server is axum, with rmcp for MCP and askama for the pages;
   the pages are server-rendered with a little JavaScript and load nothing from a CDN.
-- One SQLite database (WAL mode) in the data folder. AgentFlow doesn't back itself up: the
+- One database, through sqlx: SQLite (WAL mode) in the data folder by default, or Postgres, MySQL
+  or MariaDB, set in `[database]` in the config. AgentFlow doesn't back itself up: the
   self-hosting docs say what to back up. `agentflow export` writes every project as Markdown.
 - As its own Unix user, the server can't touch the agents' files; what has to happen as them
   (buttons, `gh`, token files, transcripts) goes to `agentflow hands` over a Unix socket only the
