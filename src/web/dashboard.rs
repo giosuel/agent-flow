@@ -224,24 +224,27 @@ async fn dashboard(
             }
             // What the owner can test, per project (not counted: they test when they can).
             let to_test: Vec<Item> = {
-                let rows =
-                    q!("SELECT p.slug, p.name, count(*), group_concat(DISTINCT json_extract(r.data, '$.category'))
+                let d = crate::sql::Dialect::of(c);
+                let rows = q!(format!(
+                    "SELECT p.slug, p.name, count(*), {}
                      FROM records r JOIN projects p ON p.id = r.project_id
                      WHERE r.kind = 'test' AND r.state = 'open' AND p.status != 'archived'
-                     GROUP BY p.id ORDER BY min(r.created_at)")
-                    .rows(c)
-                    .await
-                    .map(|v| {
-                        v.into_iter().map(|row| -> anyhow::Result<_> {
-                            let row = &row;
-                            Ok((
-                                row.get::<String>(0)?,
-                                row.get::<String>(1)?,
-                                row.get::<i64>(2)?,
-                                row.get::<Option<String>>(3)?,
-                            ))
-                        })
-                    })?;
+                     GROUP BY p.id, p.slug, p.name ORDER BY min(r.created_at)",
+                    d.group_concat_distinct(&d.json_text("r.data", "category"))
+                ))
+                .rows(c)
+                .await
+                .map(|v| {
+                    v.into_iter().map(|row| -> anyhow::Result<_> {
+                        let row = &row;
+                        Ok((
+                            row.get::<String>(0)?,
+                            row.get::<String>(1)?,
+                            row.get::<i64>(2)?,
+                            row.get::<Option<String>>(3)?,
+                        ))
+                    })
+                })?;
                 rows.filter_map(Result::ok)
                     .map(|(slug, pname, n, cats)| Item {
                         icon: icon("task"),

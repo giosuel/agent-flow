@@ -12,10 +12,10 @@ use crate::records::{self, Kind, Record};
 use crate::sql::Conn;
 use crate::util::fmt_utc;
 
-/// Exports from the database at `db_path`, opened read-only: the program that runs it never
+/// Exports from the database `db`, opened read-only: the program that runs it never
 /// migrates it, so it can run beside the server, and during an install before the old server stops.
-pub async fn export_from(db_path: &Path, dir: &Path) -> anyhow::Result<usize> {
-    let mut conn = crate::db::connect(db_path, true).await?;
+pub async fn export_from(db: &crate::db::Target, dir: &Path) -> anyhow::Result<usize> {
+    let mut conn = crate::db::connect(db, true).await?;
     export(&mut conn, dir).await
 }
 
@@ -124,7 +124,7 @@ mod tests {
         .await
         .unwrap();
         let out = dir.path().join("export");
-        assert_eq!(export_from(&path, &out).await.unwrap(), 1);
+        assert_eq!(export_from(&path.clone().into(), &out).await.unwrap(), 1);
         let md = std::fs::read_to_string(out.join("vinculum.md")).unwrap();
         assert!(md.starts_with("# Vinculum") && md.contains("Tabs on the left (current)") && md.contains("Fits 11"));
         assert!(std::fs::read_dir(&out).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().starts_with('.')));

@@ -1,7 +1,9 @@
-//! The database, through sqlx (M25; the owner, 2026-12-07, D-316): SQLite in WAL mode for now.
-//! Writers queue on SQLite's own lock (busy timeout, transactions IMMEDIATE), which is plenty for
-//! about 15 agents and one owner. Queries go through `crate::sql`; `run` hands a closure a
-//! connection from the pool, `run_write` one in a transaction.
+//! The database, through sqlx (M25, D-316): SQLite in WAL mode by default, or Postgres at a URL
+//! (`[database]` in the config, D-312). Writers take turns on every database: SQLite's own write
+//! lock (busy timeout, transactions IMMEDIATE), an advisory lock on Postgres. That is plenty for
+//! about 15 agents and one owner, and code that reads before it writes needn't care which
+//! database it runs on. Queries go through `crate::sql`; `run` hands a closure a connection from
+//! the pool, `run_write` one in a transaction.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -10,9 +12,93 @@ use anyhow::Context;
 use sqlx::AssertSqlSafe;
 
 use crate::q;
-use crate::sql::Conn;
+use crate::sql::{Conn, Dialect};
 
-/// Schema migrations, applied in order. `PRAGMA user_version` holds how many have run.
+/// Where the data lives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Target {
+    /// A SQLite file, made when missing.
+    Sqlite(PathBuf),
+    /// A database on a server, its password in the URL.
+    Server { url: String, dialect: Dialect },
+}
+
+impl Target {
+    /// `[database] url`, with the password from `password_file` when there is one.
+    pub fn parse(url: &str, password: Option<&str>) -> anyhow::Result<Target> {
+        let mut u = url::Url::parse(url).context("[database] url isn't a URL")?;
+        let dialect = match u.scheme() {
+            "sqlite" => {
+                if password.is_some() {
+                    anyhow::bail!("[database] password_file is for a database server, not a SQLite file");
+                }
+                let path = PathBuf::from(u.path());
+                if !path.is_absolute() || u.path() == "/" {
+                    anyhow::bail!(
+                        "[database] url: a SQLite file needs its whole path, as sqlite:///srv/agentflow/flow.db"
+                    );
+                }
+                return Ok(Target::Sqlite(path));
+            }
+            "postgres" | "postgresql" => Dialect::Postgres,
+            "mysql" | "mariadb" => anyhow::bail!("[database] url: MySQL and MariaDB aren't supported yet"),
+            other => {
+                anyhow::bail!("[database] url: {other}:// isn't a database AgentFlow knows (postgres:// or sqlite://)")
+            }
+        };
+        if let Some(p) = password {
+            u.set_password(Some(p)).map_err(|()| anyhow::anyhow!("[database] url can't take a password"))?;
+        }
+        Ok(Target::Server { url: u.into(), dialect })
+    }
+
+    pub fn dialect(&self) -> Dialect {
+        match self {
+            Target::Sqlite(_) => Dialect::Sqlite,
+            Target::Server { dialect, .. } => *dialect,
+        }
+    }
+
+    /// For logs and messages: the URL without its password.
+    pub fn describe(&self) -> String {
+        match self {
+            Target::Sqlite(p) => p.display().to_string(),
+            Target::Server { url, .. } => match url::Url::parse(url) {
+                Ok(mut u) => {
+                    if u.password().is_some() {
+                        let _ = u.set_password(Some("…"));
+                    }
+                    u.into()
+                }
+                Err(_) => "(a database URL)".into(),
+            },
+        }
+    }
+}
+
+impl From<&Path> for Target {
+    fn from(p: &Path) -> Target {
+        Target::Sqlite(p.to_owned())
+    }
+}
+impl From<&PathBuf> for Target {
+    fn from(p: &PathBuf) -> Target {
+        Target::Sqlite(p.clone())
+    }
+}
+impl From<PathBuf> for Target {
+    fn from(p: PathBuf) -> Target {
+        Target::Sqlite(p)
+    }
+}
+impl From<&Target> for Target {
+    fn from(t: &Target) -> Target {
+        t.clone()
+    }
+}
+
+/// Schema migrations, applied in order. `PRAGMA user_version` holds how many have run (on a
+/// database server, the table `schema_version`).
 pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/001_init.sql"),
     include_str!("../migrations/002_passkeys_push.sql"),
@@ -53,7 +139,17 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/037_prs.sql"),
     include_str!("../migrations/038_jobs.sql"),
     include_str!("../migrations/039_timing_jobs.sql"),
+    include_str!("../migrations/040_portable_names.sql"),
+    include_str!("../migrations/041_login_link_ids.sql"),
 ];
+
+/// A database server (Postgres, MySQL) starts at the schema SQLite has after this many
+/// migrations, made in one go from its baseline; later migrations run on it as on SQLite.
+const SERVER_BASELINE: usize = 41;
+const POSTGRES_BASELINE: &str = include_str!("../migrations/postgres/041_baseline.sql");
+/// Later migrations whose SQLite SQL doesn't fit a database server, by number: their variant
+/// for it.
+const SERVER_MIGRATIONS: &[(usize, &str)] = &[];
 
 const POOL_SIZE: u32 = 6;
 
@@ -63,48 +159,59 @@ pub struct Db {
 }
 
 struct Inner {
-    path: PathBuf,
+    target: Target,
     /// Made when first used: sqlx needs the async runtime for it, and a test's `Db` may be made
     /// before.
     pool: tokio::sync::OnceCell<sqlx::AnyPool>,
-    /// A test's database lives in its own folder, removed when the last handle goes.
+    /// A test's database, removed when the last handle goes (after the pool, declared above).
     #[cfg(test)]
-    _dir: Option<tempfile::TempDir>,
+    _scratch: Option<test_db::Scratch>,
 }
 
 impl Db {
-    /// Opens (and creates) the database and brings its schema up to date.
-    pub async fn open(path: &Path) -> anyhow::Result<Self> {
-        if let Some(dir) = path.parent() {
+    /// Opens the database (a SQLite file is made when missing) and brings its schema up to date.
+    pub async fn open(target: impl Into<Target>) -> anyhow::Result<Self> {
+        let target = target.into();
+        if let Target::Sqlite(path) = &target
+            && let Some(dir) = path.parent()
+        {
             std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
             restrict_permissions(dir);
         }
-        let db = Self::at(path.to_owned());
+        let db = Self::at(target);
         {
             let mut c = db.conn().await?;
-            wal(&mut c).await?;
+            if let Target::Sqlite(_) = db.inner.target {
+                wal(&mut c).await?;
+            }
             migrate(&mut c).await?;
         }
-        restrict_permissions(path);
+        if let Target::Sqlite(path) = &db.inner.target {
+            restrict_permissions(path);
+        }
         Ok(db)
     }
 
-    fn at(path: PathBuf) -> Self {
+    fn at(target: Target) -> Self {
         Self {
             inner: Arc::new(Inner {
-                path,
+                target,
                 pool: tokio::sync::OnceCell::new(),
                 #[cfg(test)]
-                _dir: None,
+                _scratch: None,
             }),
         }
     }
 
+    pub fn target(&self) -> &Target {
+        &self.inner.target
+    }
+
     /// A connection from the pool.
     pub async fn conn(&self) -> anyhow::Result<sqlx::pool::PoolConnection<sqlx::Any>> {
-        let path = self.inner.path.clone();
-        let pool = self.inner.pool.get_or_try_init(|| async move { sqlite_pool(&path) }).await?;
-        pool.acquire().await.context("no database connection")
+        let target = &self.inner.target;
+        let pool = self.inner.pool.get_or_try_init(|| async move { pool(target) }).await?;
+        pool.acquire().await.with_context(|| format!("no connection to the database at {}", target.describe()))
     }
 
     /// Runs `f` with a connection from the pool.
@@ -131,50 +238,49 @@ impl Db {
     pub async fn begin(&self) -> anyhow::Result<crate::sql::Tx<'static>> {
         use sqlx::SqlSafeStr as _;
         let conn = self.conn().await?;
-        let begin = crate::sql::Dialect::of(&conn).begin();
-        Ok(sqlx::Transaction::begin(conn, Some(begin.into_sql_str())).await?)
+        let d = Dialect::of(&conn);
+        let mut tx = sqlx::Transaction::begin(conn, Some(d.begin().into_sql_str())).await?;
+        d.take_write_turn(&mut tx).await?;
+        Ok(tx)
     }
 
-    /// A database of its own for a test, in a temporary folder: a copy of one migrated once per
-    /// test run.
+    /// A database of its own for a test: a copy of one migrated once per test run. SQLite in a
+    /// temporary folder, or with `AGENTFLOW_TEST_DATABASE=postgres://…` a database of its own on
+    /// that server (see `test_db`).
     #[cfg(test)]
     pub fn open_memory() -> Self {
-        static TEMPLATE: std::sync::OnceLock<(tempfile::TempDir, PathBuf)> = std::sync::OnceLock::new();
-        let (_, template) = TEMPLATE.get_or_init(|| {
-            // Its own thread and runtime: this may run inside a test's runtime, which can't block.
-            std::thread::spawn(|| {
-                let dir = tempfile::tempdir().unwrap();
-                let path = dir.path().join("template.db");
-                let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-                rt.block_on(async {
-                    let db = Db::open(&path).await.unwrap();
-                    let mut c = db.conn().await.unwrap();
-                    q!("PRAGMA wal_checkpoint(TRUNCATE)").rows(&mut c).await.unwrap();
-                    drop(c);
-                    db.inner.pool.get().unwrap().close().await;
-                });
-                (dir, path)
-            })
-            .join()
-            .unwrap()
-        });
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("flow.db");
-        std::fs::copy(template, &path).unwrap();
-        Self { inner: Arc::new(Inner { path, pool: tokio::sync::OnceCell::new(), _dir: Some(dir) }) }
+        let (target, scratch) = test_db::fresh();
+        Self { inner: Arc::new(Inner { target, pool: tokio::sync::OnceCell::new(), _scratch: Some(scratch) }) }
+    }
+
+    /// Closes the pool's connections (a test's template before it's copied).
+    #[cfg(test)]
+    async fn close(&self) {
+        if let Some(p) = self.inner.pool.get() {
+            p.close().await;
+        }
     }
 }
 
-/// One connection of its own to the SQLite database at `path`, which must exist: read-only for
-/// what reads beside the server without ever migrating (`agentflow export`).
-pub async fn connect(path: &Path, read_only: bool) -> anyhow::Result<sqlx::AnyConnection> {
+/// One connection of its own, outside the pool, to a database that exists: read-only for what
+/// reads beside the server without ever migrating (`agentflow export`).
+pub async fn connect(target: &Target, read_only: bool) -> anyhow::Result<sqlx::AnyConnection> {
     use sqlx::Connection as _;
     sqlx::any::install_default_drivers();
-    let mode = if read_only { "ro" } else { "rw" };
-    let mut c = sqlx::AnyConnection::connect(&format!("sqlite://{}?mode={mode}", path.display()))
-        .await
-        .with_context(|| format!("opening {}", path.display()))?;
-    q!("PRAGMA busy_timeout = 10000").rows(&mut c).await?;
+    let url = match target {
+        Target::Sqlite(path) => format!("sqlite://{}?mode={}", path.display(), if read_only { "ro" } else { "rw" }),
+        Target::Server { url, .. } => url.clone(),
+    };
+    let mut c = sqlx::AnyConnection::connect(&url).await.with_context(|| format!("opening {}", target.describe()))?;
+    match target.dialect() {
+        Dialect::Sqlite => {
+            q!("PRAGMA busy_timeout = 10000").rows(&mut c).await?;
+        }
+        Dialect::Postgres if read_only => {
+            q!("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY").exec(&mut c).await?;
+        }
+        _ => {}
+    }
     Ok(c)
 }
 
@@ -186,25 +292,27 @@ pub fn blocking<T: Send + 'static>(f: impl Future<Output = anyhow::Result<T>> + 
         .map_err(|_| anyhow::anyhow!("the database thread panicked"))?
 }
 
-/// sqlx's pool on the SQLite database at `path`, connecting when first used. WAL is the file's
-/// own mode, set when `open` first ran.
-fn sqlite_pool(path: &Path) -> anyhow::Result<sqlx::AnyPool> {
+/// sqlx's pool on the database, connecting when first used. WAL is a SQLite file's own mode, set
+/// when `open` first ran.
+fn pool(target: &Target) -> anyhow::Result<sqlx::AnyPool> {
     sqlx::any::install_default_drivers();
-    let url = format!("sqlite://{}?mode=rwc", path.display());
-    let pool = sqlx::any::AnyPoolOptions::new()
-        .max_connections(POOL_SIZE)
-        .after_connect(|c, _| {
-            Box::pin(async move {
-                use sqlx::Executor as _;
-                c.execute(
-                    "PRAGMA busy_timeout = 10000; PRAGMA synchronous = NORMAL; \
-                     PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY;",
-                )
-                .await?;
-                Ok(())
+    let options = sqlx::any::AnyPoolOptions::new().max_connections(POOL_SIZE);
+    let pool = match target {
+        Target::Sqlite(path) => options
+            .after_connect(|c, _| {
+                Box::pin(async move {
+                    use sqlx::Executor as _;
+                    c.execute(
+                        "PRAGMA busy_timeout = 10000; PRAGMA synchronous = NORMAL; \
+                         PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY;",
+                    )
+                    .await?;
+                    Ok(())
+                })
             })
-        })
-        .connect_lazy(&url)?;
+            .connect_lazy(&format!("sqlite://{}?mode=rwc", path.display()))?,
+        Target::Server { url, .. } => options.connect_lazy(url)?,
+    };
     Ok(pool)
 }
 
@@ -230,17 +338,50 @@ async fn wal(c: &mut Conn) -> anyhow::Result<()> {
 }
 
 async fn schema_version(c: &mut Conn) -> anyhow::Result<usize> {
-    Ok(q!("PRAGMA user_version").one::<i64>(c).await? as usize)
+    let v: i64 = match Dialect::of(c) {
+        Dialect::Sqlite => q!("PRAGMA user_version").one(c).await?,
+        _ => q!("SELECT coalesce(max(version), 0) FROM schema_version").one(c).await?,
+    };
+    Ok(v as usize)
+}
+
+async fn set_schema_version(c: &mut Conn, v: usize) -> anyhow::Result<()> {
+    match Dialect::of(c) {
+        Dialect::Sqlite => {
+            sqlx::raw_sql(AssertSqlSafe(format!("PRAGMA user_version = {v}"))).execute(&mut *c).await?;
+        }
+        _ => {
+            q!("DELETE FROM schema_version").exec(c).await?;
+            q!("INSERT INTO schema_version (version) VALUES (?1)", v as i64).exec(c).await?;
+        }
+    }
+    Ok(())
+}
+
+/// The SQL that brings a database from `done` migrations to the next version, and that version.
+fn next_migration(d: Dialect, done: usize) -> anyhow::Result<Option<(&'static str, usize)>> {
+    if d == Dialect::Sqlite || done >= SERVER_BASELINE {
+        let sql = SERVER_MIGRATIONS.iter().find(|(n, _)| d != Dialect::Sqlite && *n == done + 1).map(|(_, s)| *s);
+        return Ok(MIGRATIONS.get(done).map(|m| (sql.unwrap_or(m), done + 1)));
+    }
+    match (d, done) {
+        (Dialect::Postgres, 0) => Ok(Some((POSTGRES_BASELINE, SERVER_BASELINE))),
+        _ => anyhow::bail!("schema {done} on {d:?}: a database server starts at {SERVER_BASELINE}"),
+    }
 }
 
 async fn migrate(c: &mut Conn) -> anyhow::Result<()> {
+    let d = Dialect::of(c);
+    if d != Dialect::Sqlite {
+        q!("CREATE TABLE IF NOT EXISTS schema_version (version BIGINT NOT NULL)").exec(c).await?;
+    }
     // Up to date (every start but the first after an update): no write lock needed.
     if schema_version(c).await? == MIGRATIONS.len() {
         return Ok(());
     }
     loop {
         // The version is read inside the transaction that runs the next migration, which holds
-        // the write lock: two processes opening an old database at once (the server and a CLI
+        // the write turn: two processes opening an old database at once (the server and a CLI
         // command during an install) take turns, and the second finds the work done instead of
         // running a migration again ("duplicate column name").
         let mut tx = crate::sql::tx(c).await?;
@@ -251,12 +392,9 @@ async fn migrate(c: &mut Conn) -> anyhow::Result<()> {
                 MIGRATIONS.len()
             );
         }
-        let Some(sql) = MIGRATIONS.get(done) else { return Ok(()) };
-        sqlx::raw_sql(AssertSqlSafe(*sql))
-            .execute(&mut *tx)
-            .await
-            .with_context(|| format!("migration {}", done + 1))?;
-        sqlx::raw_sql(AssertSqlSafe(format!("PRAGMA user_version = {}", done + 1))).execute(&mut *tx).await?;
+        let Some((sql, version)) = next_migration(d, done)? else { return Ok(()) };
+        sqlx::raw_sql(AssertSqlSafe(sql)).execute(&mut *tx).await.with_context(|| format!("migration {version}"))?;
+        set_schema_version(&mut tx, version).await?;
         tx.commit().await?;
     }
 }
@@ -268,6 +406,123 @@ fn restrict_permissions(path: &Path) {
         use std::os::unix::fs::PermissionsExt;
         let mode = if path.is_dir() { 0o700 } else { 0o600 };
         let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+    }
+}
+
+/// Tests' databases: SQLite files copied from one migrated once, or with
+/// `AGENTFLOW_TEST_DATABASE` set to a Postgres server (`postgres://user:pw@host/postgres`, a
+/// user that may create databases), a database per test made from a template database migrated
+/// once and kept for the next run while the migrations stay the same.
+#[cfg(test)]
+mod test_db {
+    use super::*;
+
+    pub enum Scratch {
+        Dir(#[allow(dead_code)] tempfile::TempDir),
+        Server { admin: String, name: String },
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            if let Scratch::Server { admin, name } = self {
+                let (admin, name) = (admin.clone(), name.clone());
+                let _ =
+                    blocking(
+                        async move { on_admin(&admin, &format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)")).await },
+                    );
+            }
+        }
+    }
+
+    async fn on_admin(admin: &str, sql: &str) -> anyhow::Result<()> {
+        use sqlx::Connection as _;
+        sqlx::any::install_default_drivers();
+        let mut c = sqlx::AnyConnection::connect(admin).await?;
+        sqlx::raw_sql(AssertSqlSafe(sql.to_owned())).execute(&mut c).await?;
+        c.close().await?;
+        Ok(())
+    }
+
+    fn with_db(admin: &str, name: &str) -> String {
+        let mut u = url::Url::parse(admin).expect("AGENTFLOW_TEST_DATABASE is a URL");
+        u.set_path(name);
+        u.into()
+    }
+
+    pub fn fresh() -> (Target, Scratch) {
+        match std::env::var("AGENTFLOW_TEST_DATABASE") {
+            Ok(admin) if !admin.is_empty() => server(admin),
+            _ => sqlite(),
+        }
+    }
+
+    fn sqlite() -> (Target, Scratch) {
+        static TEMPLATE: std::sync::OnceLock<(tempfile::TempDir, PathBuf)> = std::sync::OnceLock::new();
+        let (_, template) = TEMPLATE.get_or_init(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("template.db");
+            let p = path.clone();
+            blocking(async move {
+                let db = Db::open(&p).await?;
+                let mut c = db.conn().await?;
+                q!("PRAGMA wal_checkpoint(TRUNCATE)").rows(&mut c).await?;
+                drop(c);
+                db.close().await;
+                Ok(())
+            })
+            .unwrap();
+            (dir, path)
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("flow.db");
+        std::fs::copy(template, &path).unwrap();
+        (Target::Sqlite(path), Scratch::Dir(dir))
+    }
+
+    fn server(admin: String) -> (Target, Scratch) {
+        static TEMPLATE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let template = TEMPLATE.get_or_init(|| {
+            // Named after the schema it holds: a run with other migrations makes its own.
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            for m in MIGRATIONS.iter().chain([&POSTGRES_BASELINE]).chain(SERVER_MIGRATIONS.iter().map(|(_, s)| s)) {
+                for b in m.bytes() {
+                    h = (h ^ b as u64).wrapping_mul(0x100_0000_01b3);
+                }
+            }
+            let name = format!("af_test_{h:016x}");
+            let (admin, n) = (admin.clone(), name.clone());
+            blocking(async move {
+                use sqlx::Connection as _;
+                sqlx::any::install_default_drivers();
+                let mut c = sqlx::AnyConnection::connect(&admin).await?;
+                q!("SELECT pg_advisory_lock(?1)", 0x4146_0002_i64).exec(&mut c).await?;
+                let there: i64 = q!("SELECT count(*) FROM pg_database WHERE datname = ?1", &n).one(&mut c).await?;
+                if there == 0 {
+                    let making = format!("{n}_making");
+                    sqlx::raw_sql(AssertSqlSafe(format!("DROP DATABASE IF EXISTS {making} WITH (FORCE)")))
+                        .execute(&mut c)
+                        .await?;
+                    sqlx::raw_sql(AssertSqlSafe(format!("CREATE DATABASE {making}"))).execute(&mut c).await?;
+                    let db =
+                        Db::open(Target::Server { url: with_db(&admin, &making), dialect: Dialect::Postgres }).await?;
+                    db.close().await;
+                    drop(db);
+                    sqlx::raw_sql(AssertSqlSafe(format!("ALTER DATABASE {making} RENAME TO {n}")))
+                        .execute(&mut c)
+                        .await?;
+                }
+                c.close().await?;
+                Ok(())
+            })
+            .unwrap();
+            name
+        });
+        let name = format!("af_t_{}_{}", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        let (a, n, t) = (admin.clone(), name.clone(), template.clone());
+        blocking(async move { on_admin(&a, &format!("CREATE DATABASE {n} TEMPLATE {t}")).await }).unwrap();
+        let target = Target::Server { url: with_db(&admin, &name), dialect: Dialect::Postgres };
+        (target, Scratch::Server { admin, name })
     }
 }
 
@@ -352,7 +607,7 @@ mod tests {
     async fn upgrading_withdraws_old_merge_buttons_and_keeps_tags_with_their_repository() {
         let ours = MIGRATIONS.iter().position(|m| m.starts_with("-- Pull requests and tags")).unwrap();
         let dir = tempfile::tempdir().unwrap();
-        let db = Db::at(dir.path().join("flow.db"));
+        let db = Db::at(dir.path().join("flow.db").into());
         let mut c = db.conn().await.unwrap();
         for sql in &MIGRATIONS[..ours] {
             sqlx::raw_sql(AssertSqlSafe(*sql)).execute(&mut *c).await.unwrap();

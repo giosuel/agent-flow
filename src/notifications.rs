@@ -112,8 +112,8 @@ pub async fn list(c: &mut Conn, person: i64, limit: i64) -> anyhow::Result<Vec<I
 pub async fn mark_read(c: &mut Conn, person: i64, until: i64) -> anyhow::Result<usize> {
     let now = now_ms();
     let n = q!(
-        "INSERT OR IGNORE INTO notification_reads (notification_id, person_id, read_at)
-         SELECT id, ?1, ?2 FROM notifications WHERE at > ?3 AND at <= ?4",
+        "INSERT INTO notification_reads (notification_id, person_id, read_at)
+         SELECT id, ?1, ?2 FROM notifications WHERE at > ?3 AND at <= ?4 ON CONFLICT DO NOTHING",
         person,
         now,
         cutoff(),

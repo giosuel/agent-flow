@@ -401,9 +401,20 @@ async fn link_by_branch(conn: &mut Conn, project_id: i64, pr: &Record, head: &st
     if head.is_empty() {
         return Ok(());
     }
-    let ids: Vec<i64> =
-        q!("SELECT id FROM records WHERE project_id = ?1 AND kind = 'task' AND state != 'archived' AND json_extract(data, '$.branch') = ?2
-         AND id NOT IN (SELECT to_id FROM links WHERE from_id = ?3 AND relation = 'implements')", project_id, head, pr.id).col(conn).await.map(|v| v.into_iter().map(anyhow::Ok))?.collect::<Result<_, _>>()?;
+    let ids: Vec<i64> = q!(
+        format!(
+            "SELECT id FROM records WHERE project_id = ?1 AND kind = 'task' AND state != 'archived' AND {} = ?2
+         AND id NOT IN (SELECT to_id FROM links WHERE from_id = ?3 AND relation = 'implements')",
+            crate::sql::Dialect::of(conn).json_text("data", "branch")
+        ),
+        project_id,
+        head,
+        pr.id
+    )
+    .col(conn)
+    .await
+    .map(|v| v.into_iter().map(anyhow::Ok))?
+    .collect::<Result<_, _>>()?;
     for id in ids {
         let t = records::get(conn, id).await?;
         records::link(conn, pr, &t, "implements", author).await?;
@@ -560,7 +571,7 @@ pub async fn set_repo_tags(
     q!("DELETE FROM repo_tags WHERE project_id = ?1", project_id).exec(&mut tx).await?;
     for t in tags {
         q!(
-            "INSERT OR IGNORE INTO repo_tags (project_id, repo, name, at, title) VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO repo_tags (project_id, repo, name, at, title) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT DO NOTHING",
             project_id,
             repo.trim(),
             t.name,
@@ -590,12 +601,15 @@ pub async fn repo_tags(
     .one(c)
     .await?;
     let tags = q!(
-        "SELECT t.name, t.at, CASE WHEN t.title != '' AND t.title != t.name THEN t.title ELSE coalesce(
+        format!(
+            "SELECT t.name, t.at, CASE WHEN t.title != '' AND t.title != t.name THEN t.title ELSE coalesce(
              (SELECT r.title FROM records r WHERE r.project_id = t.project_id AND r.kind = 'release'
-               AND json_extract(r.data, '$.tag') = t.name ORDER BY r.id DESC LIMIT 1),
+               AND {} = t.name ORDER BY r.id DESC LIMIT 1),
              (SELECT m.title FROM milestones m WHERE m.project_id = t.project_id AND m.tag = t.name LIMIT 1), '') END
          FROM repo_tags t JOIN projects p ON p.id = t.project_id
          WHERE t.project_id = ?1 AND lower(t.repo) = lower(trim(p.repo)) ORDER BY t.at DESC, t.name DESC LIMIT ?2",
+            crate::sql::Dialect::of(c).json_text("r.data", "tag")
+        ),
         project_id,
         limit
     )

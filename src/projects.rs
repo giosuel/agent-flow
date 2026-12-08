@@ -249,9 +249,13 @@ pub async fn update(
         col: &'static str,
         value: String,
     ) -> anyhow::Result<()> {
-        let n = q!(format!("UPDATE projects SET {col} = ?1 WHERE id = ?2 AND {col} IS NOT ?1"), value, project_id)
-            .exec(c)
-            .await?;
+        let n = q!(
+            format!("UPDATE projects SET {col} = ?1 WHERE id = ?2 AND {col} IS DISTINCT FROM ?1"),
+            value,
+            project_id
+        )
+        .exec(c)
+        .await?;
         if n > 0 {
             changed.push(col);
         }
@@ -298,8 +302,11 @@ pub async fn update(
         // Waiting Merge buttons AgentFlow made follow the new method.
         let p = get_by_id(c, project_id).await?;
         let rows = q!(
-            "SELECT a.id, r.number, coalesce(json_extract(r.data, '$.head_sha'), '') FROM actions a JOIN records r ON r.id = a.record_id
+            format!(
+                "SELECT a.id, r.number, coalesce({}, '') FROM actions a JOIN records r ON r.id = a.record_id
              WHERE r.project_id = ?1 AND r.kind = 'pr' AND a.kind = 'merge' AND a.added_by = 'agentflow' AND a.state = 'waiting'",
+                crate::sql::Dialect::of(c).json_text("r.data", "head_sha")
+            ),
             project_id
         )
         .rows(c)

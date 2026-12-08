@@ -30,7 +30,7 @@ reqwest = { version = "0.13", default-features = false, features = ["json", "nat
 # Settings › Passkeys: the QR code of a link for another device.
 qrcodegen = "1.8"
 rmcp = { version = "=3.9.0", features = ["server", "macros", "transport-streamable-http-server"] }
-sqlx = { version = "0.9.1", default-features = false, features = ["any", "sqlite", "runtime-tokio"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["any", "sqlite", "postgres", "runtime-tokio"] }
 rustix = { version = "1", features = ["fs", "net", "process", "termios"] }
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
@@ -41,6 +41,7 @@ tempfile = "3"
 thiserror = "2"
 jiff = "0.2"
 time = { version = "0.3", features = ["formatting", "macros", "local-offset"] }
+url = "2"
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time", "process", "fs"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 tokio-util = { version = "0.7", features = ["io"] }

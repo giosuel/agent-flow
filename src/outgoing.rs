@@ -1240,30 +1240,44 @@ pub async fn send(
 /// What a second press of Send hears while the first one sends.
 pub const SENDING_ALREADY: &str = "it's being sent already";
 
-/// Marks the draft as being sent, if it still waits for the owner. The state is checked in the
-/// UPDATE itself, as in `actions::claim`: of two presses at once (a double tap, two tabs), each
-/// read "shown", and only one finds it so when it writes. Before, both went on to post it (NEW-1).
-/// A note that AgentFlow restarted during an earlier send goes with the claim.
+/// Marks the draft as being sent, if it still waits for the owner. The state is read again in
+/// the unit that writes it, which holds the write turn: of two presses at once (a double tap, two
+/// tabs), each saw "shown" on the page, and only the first still finds it so. Before, both went
+/// on to post it (NEW-1). A note that AgentFlow restarted during an earlier send goes with the
+/// claim.
 async fn claim(conn: &mut Conn, r: &Record) -> anyhow::Result<()> {
     let p = pending(r).context("there's no draft here")?;
-    let now = crate::util::now_ms();
-    let n = if p.kind.is_new() {
-        q!(
-            "UPDATE records SET state = 'approved', data = json_remove(data, '$.interrupted_at'), updated_at = ?2
-             WHERE id = ?1 AND state = 'shown'",
-            r.id,
-            now
-        )
-        .exec(conn)
-        .await?
+    let mut tx = crate::sql::tx(conn).await?;
+    let row = q!("SELECT state, data FROM records WHERE id = ?1", r.id).row(&mut tx).await?;
+    let (state, mut data): (String, Value) = (row.get(0)?, row.get(1)?);
+    let state = if p.kind.is_new() {
+        if state != "shown" {
+            bail!("{SENDING_ALREADY}");
+        }
+        if let Some(o) = data.as_object_mut() {
+            o.remove("interrupted_at");
+        }
+        "approved".to_owned()
     } else {
-        q!("UPDATE records
-             SET data = json_remove(json_set(data, '$.reply.state', 'sending'), '$.reply.interrupted_at'), updated_at = ?2
-             WHERE id = ?1 AND state = ?3 AND json_extract(data, '$.reply.state') = 'shown'", r.id, now, r.state).exec(conn).await?
+        match data.get_mut("reply").and_then(Value::as_object_mut) {
+            Some(reply) if state == r.state && reply.get("state").and_then(Value::as_str) == Some("shown") => {
+                reply.insert("state".into(), "sending".into());
+                reply.remove("interrupted_at");
+            }
+            _ => bail!("{SENDING_ALREADY}"),
+        }
+        state
     };
-    if n == 0 {
-        bail!("{SENDING_ALREADY}");
-    }
+    q!(
+        "UPDATE records SET state = ?1, data = ?2, updated_at = ?3 WHERE id = ?4",
+        state,
+        data.to_string(),
+        crate::util::now_ms(),
+        r.id
+    )
+    .exec(&mut tx)
+    .await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -1273,8 +1287,10 @@ async fn claim(conn: &mut Conn, r: &Record) -> anyhow::Result<()> {
 pub async fn recover_interrupted(conn: &mut Conn) -> anyhow::Result<usize> {
     let mut tx = crate::sql::tx(conn).await?;
     let ids: Vec<i64> = {
-        q!("SELECT id FROM records WHERE kind = 'contribution'
-               AND (state = 'approved' OR json_extract(data, '$.reply.state') = 'sending')")
+        let reply = crate::sql::Dialect::of(&tx).json_text("data", "reply.state");
+        q!(format!(
+            "SELECT id FROM records WHERE kind = 'contribution' AND (state = 'approved' OR {reply} = 'sending')"
+        ))
         .col(&mut tx)
         .await
         .map(|v| v.into_iter().map(anyhow::Ok))?

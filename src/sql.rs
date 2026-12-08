@@ -16,6 +16,8 @@
 use std::borrow::Cow;
 
 use anyhow::{Context, anyhow};
+
+use crate::q;
 use sqlx::any::{AnyArguments, AnyRow};
 use sqlx::{Arguments, AssertSqlSafe, Connection, Row as _, ValueRef as _};
 
@@ -45,6 +47,89 @@ impl Dialect {
     /// How a transaction starts. SQLite's takes the write lock at once (IMMEDIATE): a deferred one
     /// starts as a reader and fails outright ("database is locked") when another write lands
     /// before its own, which busy_timeout can't wait out in WAL mode (usage.rs, 2026-11-17).
+    /// Writers take turns, as SQLite's IMMEDIATE transactions make them: on Postgres, an advisory
+    /// lock the transaction holds until it ends. Code that reads and then writes (a record's
+    /// number is the highest so far plus one) is then right on every database.
+    pub(crate) async fn take_write_turn(self, c: &mut Conn) -> anyhow::Result<()> {
+        if self == Dialect::Postgres {
+            q!("SELECT pg_advisory_xact_lock(?1)", WRITE_TURN).exec(c).await?;
+        }
+        Ok(())
+    }
+
+    /// The value at `path` ("reply.state") in a column of JSON text, as text; NULL when it's
+    /// missing or JSON null.
+    pub fn json_text(self, col: &str, path: &str) -> String {
+        match self {
+            Dialect::Sqlite => format!("json_extract({col}, '$.{path}')"),
+            Dialect::Postgres => format!("({col}::jsonb #>> '{{{}}}')", path.replace('.', ",")),
+            Dialect::Mysql => format!("json_unquote(json_extract({col}, '$.{path}'))"),
+        }
+    }
+
+    /// The whole number at `path` in a column of JSON text; NULL when it's missing.
+    pub fn json_int(self, col: &str, path: &str) -> String {
+        match self {
+            Dialect::Sqlite => format!("json_extract({col}, '$.{path}')"),
+            Dialect::Postgres => format!("({col}::jsonb #>> '{{{}}}')::bigint", path.replace('.', ",")),
+            Dialect::Mysql => format!("CAST(json_extract({col}, '$.{path}') AS SIGNED)"),
+        }
+    }
+
+    /// A condition: the value at `path` in a column of JSON text is `true` (false when it's
+    /// missing or anything else).
+    pub fn json_true(self, col: &str, path: &str) -> String {
+        match self {
+            Dialect::Sqlite => format!("coalesce(json_type({col}, '$.{path}') = 'true', 0)"),
+            Dialect::Postgres => {
+                format!("coalesce(({col}::jsonb #> '{{{}}}') = 'true'::jsonb, false)", path.replace('.', ","))
+            }
+            Dialect::Mysql => format!("coalesce(json_extract({col}, '$.{path}') = true, false)"),
+        }
+    }
+
+    /// The larger of two values (SQLite's `max` with two arguments).
+    pub fn greatest(self, a: &str, b: &str) -> String {
+        match self {
+            Dialect::Sqlite => format!("max({a}, {b})"),
+            Dialect::Postgres | Dialect::Mysql => format!("greatest({a}, {b})"),
+        }
+    }
+
+    /// The smaller of two values (SQLite's `min` with two arguments).
+    pub fn least(self, a: &str, b: &str) -> String {
+        match self {
+            Dialect::Sqlite => format!("min({a}, {b})"),
+            Dialect::Postgres | Dialect::Mysql => format!("least({a}, {b})"),
+        }
+    }
+
+    /// `sum(expr)` of whole numbers, as a whole number (Postgres sums BIGINTs to NUMERIC).
+    pub fn sum_int(self, expr: &str) -> String {
+        match self {
+            Dialect::Sqlite => format!("sum({expr})"),
+            Dialect::Postgres => format!("CAST(sum({expr}) AS BIGINT)"),
+            Dialect::Mysql => format!("CAST(sum({expr}) AS SIGNED)"),
+        }
+    }
+
+    /// `expr` as a floating-point number.
+    pub fn real(self, expr: &str) -> String {
+        match self {
+            Dialect::Sqlite => format!("CAST({expr} AS REAL)"),
+            Dialect::Postgres => format!("CAST({expr} AS DOUBLE PRECISION)"),
+            Dialect::Mysql => format!("CAST({expr} AS DOUBLE)"),
+        }
+    }
+
+    /// The distinct values of `expr` in a group, joined with commas.
+    pub fn group_concat_distinct(self, expr: &str) -> String {
+        match self {
+            Dialect::Postgres => format!("string_agg(DISTINCT {expr}, ',')"),
+            Dialect::Sqlite | Dialect::Mysql => format!("group_concat(DISTINCT {expr})"),
+        }
+    }
+
     pub(crate) fn begin(self) -> &'static str {
         match self {
             Dialect::Sqlite => "BEGIN IMMEDIATE",
@@ -61,9 +146,14 @@ pub async fn tx(c: &mut Conn) -> anyhow::Result<Tx<'_>> {
     if c.is_in_transaction() {
         return Ok(c.begin().await?);
     }
-    let begin = Dialect::of(c).begin();
-    Ok(c.begin_with(begin).await?)
+    let d = Dialect::of(c);
+    let mut tx = c.begin_with(d.begin()).await?;
+    d.take_write_turn(&mut tx).await?;
+    Ok(tx)
 }
+
+/// The advisory lock Postgres writers take turns on ("AF" and 1).
+const WRITE_TURN: i64 = 0x4146_0001;
 
 /// A value for a placeholder.
 #[derive(Debug, Clone, PartialEq)]
@@ -233,7 +323,8 @@ impl Q {
 
     /// The statement as the database `d` wants it, and its values in the order they go.
     fn prepare(&self, d: Dialect) -> anyhow::Result<(String, AnyArguments)> {
-        let (text, order) = translate(&self.text, d, self.args.len())?;
+        let nulls: Vec<bool> = self.args.iter().map(|a| *a == Arg::Null).collect();
+        let (text, order) = translate(&self.text, d, &nulls)?;
         let mut args = AnyArguments::default();
         for i in order {
             let v = self.args.get(i).ok_or_else(|| anyhow!("?{} has no value in: {}", i + 1, self.text))?;
@@ -263,10 +354,16 @@ impl Q {
 
     /// Runs an INSERT and returns the new row's id.
     pub async fn insert(&self, c: &mut Conn) -> anyhow::Result<i64> {
+        self.insert_keyed(c, "id").await
+    }
+
+    /// Runs an INSERT into a table whose key column is called `key` (`seq`), and returns the new
+    /// row's key.
+    pub async fn insert_keyed(&self, c: &mut Conn, key: &str) -> anyhow::Result<i64> {
         let d = Dialect::of(c);
         if d == Dialect::Postgres {
             let with = Q {
-                text: format!("{} RETURNING id", self.text.trim_end().trim_end_matches(';')).into(),
+                text: format!("{} RETURNING {key}", self.text.trim_end().trim_end_matches(';')).into(),
                 args: self.args.clone(),
             };
             return with.one(c).await;
@@ -325,14 +422,23 @@ pub fn is_not_found(e: &anyhow::Error) -> bool {
     e.downcast_ref::<NotFound>().is_some()
 }
 
-/// `?1, ?2, …, ?n` from `from`: placeholders for an `IN (…)` list bound with `bind_all`.
+/// `?1, ?2, …, ?n` from `from`: placeholders for an `IN (…)` list bound with `bind_all`. An empty
+/// list is `NULL`, which `IN` matches nothing to on every database (`IN ()` is SQLite's alone).
 pub fn list(from: usize, n: usize) -> String {
+    if n == 0 {
+        return "NULL".into();
+    }
     (from..from + n).map(|i| format!("?{i}")).collect::<Vec<_>>().join(", ")
 }
 
 /// The statement for `d`, and which value (0-based) goes to each placeholder in order. Strings,
 /// quoted names and comments are left alone. A bare `?` takes the next number, as in SQLite.
-fn translate(sql: &str, d: Dialect, n_args: usize) -> anyhow::Result<(String, Vec<usize>)> {
+///
+/// On Postgres a NULL value is written into the statement as `NULL` instead of `$n`: a bound value
+/// carries a type (BIGINT for a NULL, here), and Postgres refuses it in a column of another type,
+/// where a literal NULL takes the type its place needs. `nulls` says which values are NULL.
+fn translate(sql: &str, d: Dialect, nulls: &[bool]) -> anyhow::Result<(String, Vec<usize>)> {
+    let n_args = nulls.len();
     let mut out = String::with_capacity(sql.len() + 8);
     let mut order = Vec::new();
     let mut next = 0usize; // the number a bare `?` gets
@@ -374,6 +480,7 @@ fn translate(sql: &str, d: Dialect, n_args: usize) -> anyhow::Result<(String, Ve
                         out.push('?');
                         out.push_str(&num.to_string());
                     }
+                    Dialect::Postgres if nulls.get(num - 1) == Some(&true) => out.push_str("NULL"),
                     Dialect::Postgres => {
                         out.push('$');
                         out.push_str(&num.to_string());
@@ -536,7 +643,7 @@ mod tests {
     use super::*;
 
     fn tr(sql: &str, d: Dialect, n: usize) -> (String, Vec<usize>) {
-        translate(sql, d, n).unwrap()
+        translate(sql, d, &vec![false; n]).unwrap()
     }
 
     #[test]
@@ -564,13 +671,21 @@ mod tests {
 
     #[test]
     fn a_missing_value_is_an_error() {
-        assert!(translate("x = ?3", Dialect::Sqlite, 2).is_err());
-        assert!(translate("x = ?0", Dialect::Sqlite, 2).is_err());
+        assert!(translate("x = ?3", Dialect::Sqlite, &[false, false]).is_err());
+        assert!(translate("x = ?0", Dialect::Sqlite, &[false, false]).is_err());
+    }
+
+    #[test]
+    fn a_null_is_written_into_the_statement_on_postgres() {
+        let sql = "INSERT INTO log (ip, detail, at) VALUES (?1, ?2, ?3)";
+        let (pg, _) = translate(sql, Dialect::Postgres, &[true, false, true]).unwrap();
+        assert_eq!(pg, "INSERT INTO log (ip, detail, at) VALUES (NULL, $2, NULL)");
+        assert_eq!(translate(sql, Dialect::Sqlite, &[true, false, true]).unwrap().0, sql);
     }
 
     #[test]
     fn in_lists() {
         assert_eq!(list(3, 3), "?3, ?4, ?5");
-        assert_eq!(list(1, 0), "");
+        assert_eq!(list(1, 0), "NULL");
     }
 }

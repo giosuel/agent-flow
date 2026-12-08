@@ -594,7 +594,7 @@ async fn job_output_is_one_file_kept_a_month() {
             let pid = crate::projects::get(c, "vinculum").await?.unwrap().id;
             let mut ids = Vec::new();
             for (state, ended) in [("done", Some(now - 40 * day)), ("failed", Some(now - day)), ("running", None)] {
-                let new_id = q!("INSERT INTO remote_jobs (server, project_id, actor, dir, command, state, reason, created_at, started_at, finished_at, name, lines)
+                let new_id = q!("INSERT INTO remote_jobs (server, project_id, actor, dir, command, state, reason, created_at, started_at, finished_at, name, output_lines)
                      VALUES ('hq-out', ?1, 'vinculum', '/w', '[\"cargo\",\"test\"]', ?2, '', ?3, ?3, ?4, 'Tests', 60000)", pid, state, now - 41 * day, ended).insert(c).await?;
                 ids.push(new_id);
             }

@@ -238,11 +238,10 @@ async fn settings_for_you_and_the_people() {
     let at = text.find("/invite/af_lnk_").expect("the invite link");
     let secret: String = text[at + 8..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
     assert!(text.contains("An invite, not used yet"), "{text}");
-    let id: i64 = s
-        .db
-        .run(async |c| q!("SELECT rowid FROM login_links WHERE purpose = 'invite' AND used_at IS NULL").one(c).await)
-        .await
-        .unwrap();
+    let id: i64 =
+        s.db.run(async |c| q!("SELECT id FROM login_links WHERE purpose = 'invite' AND used_at IS NULL").one(c).await)
+            .await
+            .unwrap();
 
     // Someone who isn't the admin sees the people, but can't invite or withdraw the admin's invite.
     let mira =
@@ -788,12 +787,12 @@ async fn links_made_on_the_server_arent_withdrawn_in_the_browser() {
             use crate::auth::create_login_link;
             use crate::auth::{LINK_MINUTES, purpose};
             create_login_link(c, purpose::SETUP, Some(admin), None, LINK_MINUTES).await?;
-            let setup = q!("SELECT max(rowid) FROM login_links").one::<i64>(c).await?;
+            let setup = q!("SELECT max(id) FROM login_links").one::<i64>(c).await?;
             create_login_link(c, purpose::DEVICE, Some(admin), None, LINK_MINUTES).await?;
-            let device = q!("SELECT max(rowid) FROM login_links").one::<i64>(c).await?;
+            let device = q!("SELECT max(id) FROM login_links").one::<i64>(c).await?;
             // One the admin made for mira in Settings: hers to withdraw.
             create_login_link(c, purpose::DEVICE, Some(mira), Some(admin), LINK_MINUTES).await?;
-            let mine = q!("SELECT max(rowid) FROM login_links").one::<i64>(c).await?;
+            let mine = q!("SELECT max(id) FROM login_links").one::<i64>(c).await?;
             Ok((setup, device, mine))
         })
         .await

@@ -405,7 +405,10 @@ pub async fn restore_milestone(c: &mut Conn, m: &Milestone, actor: &str) -> anyh
     .exec(c)
     .await?;
     let ids: Vec<i64> = q!(
-        "SELECT id FROM records WHERE state = 'archived' AND json_extract(data, '$.archived_with') = ?1 ORDER BY id",
+        format!(
+            "SELECT id FROM records WHERE state = 'archived' AND {} = ?1 ORDER BY id",
+            crate::sql::Dialect::of(c).json_int("data", "archived_with")
+        ),
         m.id
     )
     .col(c)

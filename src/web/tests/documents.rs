@@ -267,9 +267,14 @@ async fn refused_saves_come_back_in_the_editor_marked_unsaved() {
     // A save that fails after its first write (here the file's row refuses the update): given back
     // the same way, and rolled back, so no revision is kept without its file.
     s.db.run(async |c| {
-        q!("CREATE TRIGGER hb_fail BEFORE UPDATE ON handbook_files BEGIN SELECT RAISE(ABORT, 'disk trouble'); END;")
-            .exec(c)
-            .await?;
+        let fail = match crate::sql::Dialect::of(c) {
+            crate::sql::Dialect::Postgres => {
+                "CREATE FUNCTION hb_fail() RETURNS trigger LANGUAGE plpgsql AS $f$ BEGIN RAISE EXCEPTION 'disk trouble'; END $f$;
+                 CREATE TRIGGER hb_fail BEFORE UPDATE ON handbook_files FOR EACH ROW EXECUTE FUNCTION hb_fail();"
+            }
+            _ => "CREATE TRIGGER hb_fail BEFORE UPDATE ON handbook_files BEGIN SELECT RAISE(ABORT, 'disk trouble'); END;",
+        };
+        sqlx::raw_sql(sqlx::AssertSqlSafe(fail)).execute(&mut *c).await?;
         Ok(())
     })
     .await

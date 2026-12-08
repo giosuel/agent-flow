@@ -42,6 +42,14 @@ impl TestServer {
 
     /// With changes to the config (given the test's data folder).
     pub async fn start_with(tweak: impl FnOnce(&mut Config, &std::path::Path)) -> Self {
+        // `AGENTFLOW_TEST_LOG=warn` (or any filter) shows the server's log with a failing test's
+        // output: what a page answered "it's in the server log" for.
+        if let Ok(filter) = std::env::var("AGENTFLOW_TEST_LOG") {
+            let _ = tracing_subscriber::fmt()
+                .with_env_filter(tracing_subscriber::EnvFilter::new(filter))
+                .with_test_writer()
+                .try_init();
+        }
         let db = Db::open_memory();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

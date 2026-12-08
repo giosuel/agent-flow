@@ -849,7 +849,11 @@ async fn milestones_steps_and_tasks_are_edited_and_archived_freely() {
     let log: String = s
         .state
         .db
-        .run(async |c| q!("SELECT group_concat(summary, ' | ') FROM events WHERE kind LIKE 'milestone.%'").one(c).await)
+        .run(async |c| {
+            let all: Vec<String> =
+                q!("SELECT summary FROM events WHERE kind LIKE 'milestone.%' ORDER BY seq").col(c).await?;
+            Ok(all.join(" | "))
+        })
         .await
         .unwrap();
     assert!(log.contains("Step P9.3b archived (Batches): folded into P9.3; moved to P9.3: T-1, N-1"), "{log}");

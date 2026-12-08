@@ -381,10 +381,13 @@ fn current_milestone(ms: &[Milestone]) -> Option<&Milestone> {
 
 /// What waits on the owner per project, as the nav's count has it: open questions and builds to try.
 async fn waiting_counts(c: &mut Conn) -> anyhow::Result<HashMap<i64, (i64, i64)>> {
-    let rows = q!("SELECT project_id,
-                sum(kind = 'question' AND state = 'open'),
-                sum(kind = 'build' AND state = 'published' AND coalesce(json_extract(data, '$.ready_for_feedback'), 0))
-         FROM records WHERE kind IN ('question', 'build') GROUP BY project_id")
+    let rows = q!(format!(
+        "SELECT project_id,
+                sum(CASE WHEN kind = 'question' AND state = 'open' THEN 1 ELSE 0 END),
+                sum(CASE WHEN kind = 'build' AND state = 'published' AND {} THEN 1 ELSE 0 END)
+         FROM records WHERE kind IN ('question', 'build') GROUP BY project_id",
+        crate::sql::Dialect::of(c).json_true("data", "ready_for_feedback")
+    ))
     .rows(c)
     .await
     .map(|v| {

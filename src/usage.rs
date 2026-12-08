@@ -274,7 +274,7 @@ impl Read {
 
 /// Where the last round stopped in this file, and (for a subagent) the time of its first own call.
 pub async fn file_state(conn: &mut Conn, path: &Path) -> anyhow::Result<(u64, Option<i64>)> {
-    Ok(q!("SELECT offset, first_at FROM usage_files WHERE path = ?1", path.to_string_lossy())
+    Ok(q!("SELECT read_to, first_at FROM usage_files WHERE path = ?1", path.to_string_lossy())
         .opt(conn)
         .await
         .and_then(|o| {
@@ -433,12 +433,16 @@ pub fn splits(path: &Path) -> anyhow::Result<Vec<(String, i64, bool)>> {
 /// many it filled.
 pub async fn fill_split(conn: &mut Conn, project_id: i64, calls: &[(String, i64, bool)]) -> anyhow::Result<usize> {
     let mut tx = crate::sql::tx(conn).await?;
+    let d = crate::sql::Dialect::of(&tx);
     let mut n = 0;
     {
         for (id, w1, fast) in calls {
             n += q!(
-                "UPDATE usage SET cache_write_1h = min(max(?2, 0), cache_write), fast = ?3
+                format!(
+                    "UPDATE model_calls SET cache_write_1h = {}, fast = ?3
              WHERE message_id = ?1 AND project_id = ?4 AND cache_write_1h IS NULL",
+                    d.least(&d.greatest("?2", "0"), "cache_write")
+                ),
                 id,
                 w1,
                 fast,
@@ -475,7 +479,7 @@ pub async fn store_as(conn: &mut Conn, read: &Read, project: Option<i64>) -> any
         // carry the parent's older times.
         if read.subagent && first_at.is_none() {
             let repeated: bool =
-                q!("SELECT EXISTS (SELECT 1 FROM usage WHERE message_id = ?1)", &c.id).one(&mut tx).await?;
+                q!("SELECT EXISTS (SELECT 1 FROM model_calls WHERE message_id = ?1)", &c.id).one(&mut tx).await?;
             if !repeated {
                 first_at = Some(c.at);
             }
@@ -491,9 +495,9 @@ pub async fn store_as(conn: &mut Conn, read: &Read, project: Option<i64>) -> any
             None => None,
         };
         calls += q!(
-            "INSERT OR IGNORE INTO usage (message_id, at, folder, cwd, session, subagent, model, project_id, task_id,
+            "INSERT INTO model_calls (message_id, at, folder, cwd, session, subagent, model, project_id, task_id,
                                           input, output, cache_write, cache_read, cache_write_1h, fast)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15) ON CONFLICT DO NOTHING",
             c.id,
             c.at,
             read.folder,
@@ -524,8 +528,11 @@ pub async fn store_as(conn: &mut Conn, read: &Read, project: Option<i64>) -> any
     }
     for r in &read.remotes {
         q!(
-            "INSERT INTO remote_sessions (session, url, at, folder, cwd) VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT (session, url) DO UPDATE SET at = max(at, excluded.at)",
+            format!(
+                "INSERT INTO remote_sessions (session, url, at, folder, cwd) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (session, url) DO UPDATE SET at = {}",
+                crate::sql::Dialect::of(&tx).greatest("remote_sessions.at", "excluded.at")
+            ),
             r.session,
             r.url,
             r.at,
@@ -536,8 +543,8 @@ pub async fn store_as(conn: &mut Conn, read: &Read, project: Option<i64>) -> any
         .await?;
     }
     q!(
-        "INSERT INTO usage_files (path, offset, first_at) VALUES (?1, ?2, ?3)
-         ON CONFLICT (path) DO UPDATE SET offset = excluded.offset, first_at = coalesce(first_at, excluded.first_at)",
+        "INSERT INTO usage_files (path, read_to, first_at) VALUES (?1, ?2, ?3)
+         ON CONFLICT (path) DO UPDATE SET read_to = excluded.read_to, first_at = coalesce(usage_files.first_at, excluded.first_at)",
         read.path,
         read.offset as i64,
         first_at
@@ -591,7 +598,7 @@ pub async fn assign_projects(conn: &mut Conn) -> anyhow::Result<()> {
     for (dir, folder, id) in checkouts {
         let dir = dir.to_string_lossy().to_string();
         q!(
-            "UPDATE usage SET project_id = ?1 WHERE project_id IS NULL
+            "UPDATE model_calls SET project_id = ?1 WHERE project_id IS NULL
                AND (cwd = ?2 OR substr(cwd, 1, length(?2) + 1) = ?2 || '/' OR (cwd = '' AND folder = ?3))",
             id,
             dir,
@@ -603,9 +610,9 @@ pub async fn assign_projects(conn: &mut Conn) -> anyhow::Result<()> {
     // Sessions with calls both with and without a project: one grouped read, then an indexed
     // update per session (a correlated UPDATE over every row took seconds, holding the lock).
     let mut best: HashMap<String, (i64, i64)> = HashMap::new();
-    for row in q!("SELECT session, project_id, count(*) FROM usage
+    for row in q!("SELECT session, project_id, count(*) FROM model_calls
          WHERE project_id IS NOT NULL
-           AND session IN (SELECT DISTINCT session FROM usage WHERE project_id IS NULL AND session != '')
+           AND session IN (SELECT DISTINCT session FROM model_calls WHERE project_id IS NULL AND session != '')
          GROUP BY session, project_id")
     .rows(conn)
     .await
@@ -622,7 +629,7 @@ pub async fn assign_projects(conn: &mut Conn) -> anyhow::Result<()> {
         }
     }
     for (session, (project, _)) in best {
-        q!("UPDATE usage SET project_id = ?1 WHERE session = ?2 AND project_id IS NULL", project, session)
+        q!("UPDATE model_calls SET project_id = ?1 WHERE session = ?2 AND project_id IS NULL", project, session)
             .exec(conn)
             .await?;
     }
@@ -726,8 +733,17 @@ fn tokens_row(r: &Row, from: usize) -> anyhow::Result<Tokens> {
 /// [`BY_PRICE`]): a call's cost is linear in its tokens at one model's prices, so each group is
 /// priced once here, in Rust, instead of every row in SQL. Cache writes whose duration isn't known
 /// (`cache_write_1h` NULL) count at the hour's price.
-const SUMS: &str = "model, fast, count(*), sum(input), sum(cache_write), sum(output), sum(cache_read), \
-                    sum(coalesce(cache_write_1h, cache_write))";
+fn sums(d: crate::sql::Dialect) -> String {
+    let s = |e: &str| d.sum_int(e);
+    format!(
+        "model, fast, count(*), {}, {}, {}, {}, {}",
+        s("input"),
+        s("cache_write"),
+        s("output"),
+        s("cache_read"),
+        s("coalesce(cache_write_1h, cache_write)")
+    )
+}
 const BY_PRICE: &str = "model, fast";
 
 /// Counted in quarter hours, which every time zone's hours and days are made of.
@@ -737,9 +753,10 @@ const QUARTER: i64 = 15 * 60_000;
 /// hours or days, see [`crate::tz`]). Project None is everything not in a project.
 pub async fn buckets(conn: &mut Conn, bounds: &[i64]) -> anyhow::Result<Vec<(usize, Option<i64>, Tokens)>> {
     let (Some(&from), Some(&to)) = (bounds.first(), bounds.last()) else { return Ok(Vec::new()) };
+    let sums = sums(crate::sql::Dialect::of(conn));
     let rows = q!(
         format!(
-            "SELECT (at - ?1) / ?3, project_id, {SUMS} FROM usage WHERE at >= ?1 AND at < ?2 GROUP BY 1, 2, {BY_PRICE}"
+            "SELECT (at - ?1) / ?3, project_id, {sums} FROM model_calls WHERE at >= ?1 AND at < ?2 GROUP BY 1, 2, {BY_PRICE}"
         ),
         from,
         to,
@@ -765,32 +782,39 @@ pub async fn buckets(conn: &mut Conn, bounds: &[i64]) -> anyhow::Result<Vec<(usi
 
 /// One row per project (None: outside any project) for the window, with its session count.
 pub async fn per_project(conn: &mut Conn, from: i64, to: i64) -> anyhow::Result<Vec<(Option<i64>, i64, Tokens)>> {
-    let rows =
-        q!(format!("SELECT project_id, {SUMS} FROM usage WHERE at >= ?1 AND at < ?2 GROUP BY 1, {BY_PRICE}"), from, to)
-            .rows(conn)
-            .await
-            .map(|v| {
-                v.into_iter().map(|r| -> anyhow::Result<_> {
-                    let r = &r;
-                    Ok((r.get::<Option<i64>>(0)?, tokens_row(r, 1)?))
-                })
-            })?;
+    let sums = sums(crate::sql::Dialect::of(conn));
+    let rows = q!(
+        format!("SELECT project_id, {sums} FROM model_calls WHERE at >= ?1 AND at < ?2 GROUP BY 1, {BY_PRICE}"),
+        from,
+        to
+    )
+    .rows(conn)
+    .await
+    .map(|v| {
+        v.into_iter().map(|r| -> anyhow::Result<_> {
+            let r = &r;
+            Ok((r.get::<Option<i64>>(0)?, tokens_row(r, 1)?))
+        })
+    })?;
     let mut by: std::collections::BTreeMap<Option<i64>, Tokens> = Default::default();
     for row in rows {
         let (project, t) = row?;
         by.entry(project).or_default().add(&t);
     }
-    let sessions: std::collections::HashMap<Option<i64>, i64> =
-        q!("SELECT project_id, count(DISTINCT session) FROM usage WHERE at >= ?1 AND at < ?2 GROUP BY 1", from, to)
-            .rows(conn)
-            .await
-            .map(|v| {
-                v.into_iter().map(|r| -> anyhow::Result<_> {
-                    let r = &r;
-                    Ok((r.get(0)?, r.get(1)?))
-                })
-            })?
-            .collect::<Result<_, _>>()?;
+    let sessions: std::collections::HashMap<Option<i64>, i64> = q!(
+        "SELECT project_id, count(DISTINCT session) FROM model_calls WHERE at >= ?1 AND at < ?2 GROUP BY 1",
+        from,
+        to
+    )
+    .rows(conn)
+    .await
+    .map(|v| {
+        v.into_iter().map(|r| -> anyhow::Result<_> {
+            let r = &r;
+            Ok((r.get(0)?, r.get(1)?))
+        })
+    })?
+    .collect::<Result<_, _>>()?;
     Ok(by.into_iter().map(|(p, t)| (p, sessions.get(&p).copied().unwrap_or(0), t)).collect())
 }
 
@@ -814,9 +838,10 @@ impl TaskUsage {
 
 pub async fn per_task(conn: &mut Conn, from: i64, to: i64) -> anyhow::Result<Vec<TaskUsage>> {
     type Row = (Option<i64>, Option<i64>, bool, i64, i64, Tokens);
+    let sums = sums(crate::sql::Dialect::of(conn));
     let rows: Vec<Row> = q!(
         format!(
-            "SELECT task_id, project_id, subagent, min(at), max(at), {SUMS} FROM usage
+            "SELECT task_id, project_id, subagent, min(at), max(at), {sums} FROM model_calls
          WHERE at >= ?1 AND at < ?2 AND project_id IS NOT NULL GROUP BY 1, 2, 3, {BY_PRICE}"
         ),
         from,
@@ -865,8 +890,10 @@ pub async fn project_days(conn: &mut Conn, project_id: i64, bounds: &[i64]) -> a
     let (Some(&from), Some(&to)) = (bounds.first(), bounds.last()) else { return Ok(Vec::new()) };
     let mut out = vec![0; bounds.len() - 1];
     for row in q!(
-        "SELECT (at - ?2) / ?4, sum(input + cache_write + output) FROM usage
-         WHERE project_id = ?1 AND at >= ?2 AND at < ?3 GROUP BY 1",
+        format!(
+            "SELECT (at - ?2) / ?4, {} FROM model_calls WHERE project_id = ?1 AND at >= ?2 AND at < ?3 GROUP BY 1",
+            crate::sql::Dialect::of(conn).sum_int("input + cache_write + output")
+        ),
         project_id,
         from,
         to,
@@ -961,7 +988,7 @@ mod tests {
             }
             let (url, _) = super::session_link(c, p.id).await?.unwrap();
             assert_eq!(url, "https://claude.ai/code/session_01New");
-            let calls: i64 = q!("SELECT count(*) FROM usage").one(c).await?;
+            let calls: i64 = q!("SELECT count(*) FROM model_calls").one(c).await?;
             assert_eq!(calls, 1, "the call that mentions the words still counts");
             Ok(())
         })
@@ -991,7 +1018,7 @@ mod tests {
                 }
             }
             async fn row(c: &mut crate::sql::Conn, id: &str) -> (Option<i64>, bool) {
-                q!("SELECT cache_write_1h, fast FROM usage WHERE message_id = ?1", id)
+                q!("SELECT cache_write_1h, fast FROM model_calls WHERE message_id = ?1", id)
                     .row(c)
                     .await
                     .and_then(|r| -> anyhow::Result<_> {
@@ -1008,7 +1035,7 @@ mod tests {
             assert_eq!((t.cost_micro, t.unpriced, t.calls), (9800 + 5200, 1, 3));
             // flow fills in what older rows lack, once, and only for its own project's calls.
             let p = crate::projects::create(c, "office", "Office", "t").await?;
-            q!("UPDATE usage SET project_id = ?1", p.id).exec(c).await?;
+            q!("UPDATE model_calls SET project_id = ?1", p.id).exec(c).await?;
             let found = splits(&root.path().join("-home-viber-office/s1.jsonl"))?;
             assert_eq!(found, vec![("m1".to_owned(), 0, true)]);
             assert_eq!(super::fill_split(c, p.id + 1, &[("m2".into(), 40, false)]).await?, 0, "not another project's");
@@ -1082,7 +1109,7 @@ mod tests {
             assert_eq!(super::ingest(c, root.path()).await?.calls, 1);
 
             let task_of = async |c: &mut crate::sql::Conn, id: &str| -> Option<i64> {
-                q!("SELECT task_id FROM usage WHERE message_id = ?1", id).one(c).await.unwrap()
+                q!("SELECT task_id FROM model_calls WHERE message_id = ?1", id).one(c).await.unwrap()
             };
             assert_eq!(task_of(c, "m1").await, Some(t1.id));
             assert_eq!(task_of(c, "m3").await, Some(t2.id), "the session moved on to T-2");
@@ -1134,7 +1161,7 @@ mod tests {
             )?;
             super::ingest(c, root.path()).await?;
             let project_of = async |c: &mut crate::sql::Conn, id: &str| -> Option<i64> {
-                q!("SELECT project_id FROM usage WHERE message_id = ?1", id).one(c).await.unwrap()
+                q!("SELECT project_id FROM model_calls WHERE message_id = ?1", id).one(c).await.unwrap()
             };
             assert_eq!(
                 (project_of(c, "m4").await, project_of(c, "m5").await, project_of(c, "m6").await),

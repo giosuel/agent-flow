@@ -325,11 +325,16 @@ pub async fn tag_subagent_notes(conn: &mut Conn) -> anyhow::Result<usize> {
             .collect::<Result<_, _>>()?;
     let mut n = 0;
     for (agent, at, file, project) in calls {
+        let d = crate::sql::Dialect::of(conn);
         let note: Option<i64> = q!(
-            "SELECT id FROM records WHERE kind = 'note' AND json_extract(data, '$.filename') = ?1
-                   AND json_extract(data, '$.subagent') IS NULL AND created_at BETWEEN ?2 - 60000 AND ?2 + 600000
+            format!(
+                "SELECT id FROM records WHERE kind = 'note' AND {} = ?1
+                   AND {} IS NULL AND created_at BETWEEN ?2 - 60000 AND ?2 + 600000
                    AND (?3 IS NULL OR project_id = ?3)
                  ORDER BY abs(created_at - ?2) LIMIT 1",
+                d.json_text("data", "filename"),
+                d.json_text("data", "subagent")
+            ),
             file,
             at,
             project
@@ -363,9 +368,12 @@ pub async fn tag_subagent_notes(conn: &mut Conn) -> anyhow::Result<usize> {
                 })?;
         let (kind, description, model) = who.unwrap_or_default();
         let tag = serde_json::json!({"id": agent, "type": kind, "description": description, "model": model});
-        q!("UPDATE records SET data = json_set(data, '$.subagent', json(?1)) WHERE id = ?2", tag.to_string(), note)
-            .exec(conn)
-            .await?;
+        // The note's data with its subagent added, written over what was read in one unit.
+        let mut tx = crate::sql::tx(conn).await?;
+        let mut data: serde_json::Value = q!("SELECT data FROM records WHERE id = ?1", note).one(&mut tx).await?;
+        data["subagent"] = tag;
+        q!("UPDATE records SET data = ?1 WHERE id = ?2", data.to_string(), note).exec(&mut tx).await?;
+        tx.commit().await?;
         q!(
             "UPDATE subagent_note_calls SET done = 1 WHERE agent_id = ?1 AND at = ?2 AND filename = ?3",
             agent,
@@ -396,7 +404,7 @@ pub async fn backfill_models(conn: &mut Conn) -> anyhow::Result<usize> {
             .collect::<Result<_, _>>()?;
     let mut n = 0;
     for (agent, session, from, to) in runs {
-        let models: Vec<String> = q!("SELECT DISTINCT model FROM usage WHERE session = ?1 AND subagent = 1 AND at BETWEEN ?2 - 60000 AND ?3 + 60000
+        let models: Vec<String> = q!("SELECT DISTINCT model FROM model_calls WHERE session = ?1 AND subagent = 1 AND at BETWEEN ?2 - 60000 AND ?3 + 60000
                    AND model LIKE 'claude%'", session, from, to).col(conn).await.map(|v| v.into_iter().map(anyhow::Ok))?
             .collect::<Result<_, _>>()?;
         if let [m] = models.as_slice() {
@@ -424,7 +432,7 @@ pub fn model_label(id: &str) -> String {
 /// A session's model, from its newest call of its own (not a subagent's).
 pub async fn session_model(conn: &mut Conn, session: &str) -> anyhow::Result<String> {
     Ok(q!(
-        "SELECT model FROM usage WHERE session = ?1 AND subagent = 0 AND model LIKE 'claude%' ORDER BY at DESC LIMIT 1",
+        "SELECT model FROM model_calls WHERE session = ?1 AND subagent = 0 AND model LIKE 'claude%' ORDER BY at DESC LIMIT 1",
         session
     )
     .opt_one(conn)
@@ -516,14 +524,15 @@ pub async fn repair_names(conn: &mut Conn) -> anyhow::Result<usize> {
             };
             let k = key(&[&thread, &norm(&from), body.trim()]);
             // Seen from the other side already: keep that one.
-            let dup: bool =
-                q!("SELECT count(*) FROM session_messages WHERE key = ?1 AND id != ?2", k, id).one::<i64>(conn).await?
-                    > 0;
+            let dup: bool = q!("SELECT count(*) FROM session_messages WHERE fingerprint = ?1 AND id != ?2", k, id)
+                .one::<i64>(conn)
+                .await?
+                > 0;
             if dup {
                 q!("DELETE FROM session_messages WHERE id = ?1", id).exec(conn).await?;
             } else {
                 q!(
-                    "UPDATE session_messages SET key = ?1, thread = ?2, from_name = ?3, to_name = ?4 WHERE id = ?5",
+                    "UPDATE session_messages SET fingerprint = ?1, thread = ?2, from_name = ?3, to_name = ?4 WHERE id = ?5",
                     k,
                     thread,
                     from,
@@ -616,17 +625,18 @@ pub async fn store(
     }
     if let Some(s) = &found.subagent {
         let at = found.first_at.unwrap_or(now);
-        q!("INSERT INTO subagent_threads (agent_id, session, folder, cwd, description, agent_type, project_id, started_at, last_at)
+        let earliest = crate::sql::Dialect::of(conn).least("subagent_threads.started_at", "excluded.started_at");
+        q!(format!("INSERT INTO subagent_threads (agent_id, session, folder, cwd, description, agent_type, project_id, started_at, last_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)
              ON CONFLICT (agent_id) DO UPDATE SET
-               description = CASE WHEN excluded.description != '' THEN excluded.description ELSE description END,
-               agent_type = CASE WHEN excluded.agent_type != '' THEN excluded.agent_type ELSE agent_type END,
-               project_id = coalesce(project_id, excluded.project_id), started_at = min(started_at, excluded.started_at)", s.id, s.parent_session, folder, cwd, s.description, s.agent_type, project_id, at).exec(conn).await?;
+               description = CASE WHEN excluded.description != '' THEN excluded.description ELSE subagent_threads.description END,
+               agent_type = CASE WHEN excluded.agent_type != '' THEN excluded.agent_type ELSE subagent_threads.agent_type END,
+               project_id = coalesce(subagent_threads.project_id, excluded.project_id), started_at = {earliest}"), s.id, s.parent_session, folder, cwd, s.description, s.agent_type, project_id, at).exec(conn).await?;
         if let Some(m) = &found.model {
             q!("UPDATE subagent_threads SET model = ?1 WHERE agent_id = ?2 AND model = ''", m, s.id).exec(conn).await?;
         }
         for (at, file) in &found.note_calls {
-            q!("INSERT OR IGNORE INTO subagent_note_calls (agent_id, at, filename, project_id) VALUES (?1, ?2, ?3, ?4)", s.id, at, file, project_id).exec(conn).await?;
+            q!("INSERT INTO subagent_note_calls (agent_id, at, filename, project_id) VALUES (?1, ?2, ?3, ?4) ON CONFLICT DO NOTHING", s.id, at, file, project_id).exec(conn).await?;
         }
         if !found.note_calls.is_empty() {
             tag_subagent_notes(conn).await?;
@@ -668,8 +678,8 @@ pub async fn store(
             }
         };
         let k = key(&[&thread, &norm(&from), m.body.trim()]);
-        let added = q!("INSERT OR IGNORE INTO session_messages (key, at, thread, from_name, to_name, body, folder, cwd, session, project_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)", k, m.at, thread, from, to, m.body, folder, cwd, own_session, project_id).exec(conn).await?;
+        let added = q!("INSERT INTO session_messages (fingerprint, at, thread, from_name, to_name, body, folder, cwd, session, project_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) ON CONFLICT DO NOTHING", k, m.at, thread, from, to, m.body, folder, cwd, own_session, project_id).exec(conn).await?;
         n += added;
         // In the Log too, under Conversations (the owner, 2026-11-17), once.
         if added == 1 {
@@ -692,9 +702,16 @@ pub async fn store(
             .await?;
         }
         if let Some(id) = thread.strip_prefix("sub:") {
-            q!("UPDATE subagent_threads SET last_at = max(last_at, ?1) WHERE agent_id = ?2", m.at, id)
-                .exec(conn)
-                .await?;
+            q!(
+                format!(
+                    "UPDATE subagent_threads SET last_at = {} WHERE agent_id = ?2",
+                    crate::sql::Dialect::of(conn).greatest("last_at", "?1")
+                ),
+                m.at,
+                id
+            )
+            .exec(conn)
+            .await?;
         }
     }
     Ok(n as usize)
@@ -885,7 +902,7 @@ pub async fn search(
     conn: &mut Conn,
     terms: &[(String, String)],
 ) -> anyhow::Result<std::collections::HashMap<String, i64>> {
-    let mut sql = String::from("SELECT thread, max(at) FROM session_messages WHERE 1");
+    let mut sql = String::from("SELECT thread, max(at) FROM session_messages WHERE 1 = 1");
     let mut args: Vec<String> = Vec::new();
     for (k, v) in terms {
         let col = match k.as_str() {
@@ -893,9 +910,10 @@ pub async fn search(
             "to" => "to_name",
             _ => "body",
         };
-        let like = format!("%{}%", v.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
+        // Without case on every database, as SQLite's LIKE was.
+        let like = format!("%{}%", v.to_lowercase().replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
         args.push(like);
-        sql += &format!(" AND {col} LIKE ?{} ESCAPE '\\'", args.len());
+        sql += &format!(" AND lower({col}) LIKE ?{} ESCAPE '\\'", args.len());
     }
     sql += " GROUP BY thread";
     let rows = q!(sql).bind_all(args.iter()).rows(conn).await.map(|v| {
@@ -980,7 +998,7 @@ mod tests {
         let db = crate::db::Db::open_memory();
         db.run(async |c| {
             let ins = async |c: &mut crate::sql::Conn, k: &str, thread: &str, from: &str, to: &str, body: &str, session: &str| {
-                q!("INSERT INTO session_messages (key, at, thread, from_name, to_name, body, session) VALUES (?1, 1, ?2, ?3, ?4, ?5, ?6)", k, thread, from, to, body, session).exec(c).await
+                q!("INSERT INTO session_messages (fingerprint, at, thread, from_name, to_name, body, session) VALUES (?1, 1, ?2, ?3, ?4, ?5, ?6)", k, thread, from, to, body, session).exec(c).await
                 .unwrap();
             };
             // Imaginarium's own transcript, before and after the stray title; agent-flow's has one of them too.
@@ -1039,7 +1057,7 @@ mod tests {
                 q!("INSERT INTO subagent_threads (agent_id, session, folder, started_at, last_at) VALUES (?1, 's1', 'f', ?2, ?3)", id, from, to).exec(c).await?;
             }
             let call = async |c: &mut crate::sql::Conn, id: &str, at: i64, model: &str, sub: bool| {
-                q!("INSERT INTO usage (message_id, at, folder, session, subagent, model, input, output, cache_write, cache_read)
+                q!("INSERT INTO model_calls (message_id, at, folder, session, subagent, model, input, output, cache_write, cache_read)
                      VALUES (?1, ?2, 'f', 's1', ?3, ?4, 1, 1, 0, 0)", id, at, sub, model).exec(c).await
                 .unwrap();
             };
@@ -1061,7 +1079,7 @@ mod tests {
         let db = crate::db::Db::open_memory();
         db.run(async |c| {
             for (k, at, from, to) in [("k1", 10, "zeta", "alpha"), ("k2", 20, "alpha", "zeta")] {
-                q!("INSERT INTO session_messages (key, at, thread, from_name, to_name, body) VALUES (?1, ?2, 'pair:alpha|zeta', ?3, ?4, 'hi')", k, at, from, to).exec(c).await?;
+                q!("INSERT INTO session_messages (fingerprint, at, thread, from_name, to_name, body) VALUES (?1, ?2, 'pair:alpha|zeta', ?3, ?4, 'hi')", k, at, from, to).exec(c).await?;
             }
             let t = super::session_threads(c, 10).await?;
             assert_eq!(t[0].parties, ["zeta", "alpha"], "zeta started it, though the key sorts alpha first");
