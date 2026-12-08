@@ -862,7 +862,7 @@ async fn link_in(c: &mut Conn, from: &Record, to: &Record, relation: &str, autho
         bail!("\"{relation}\" links stay inside one project; {} belongs to {}", to.ref_id, to.project);
     }
     let n = q!(
-        "INSERT OR IGNORE INTO links (from_id, to_id, relation, author, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+        "INSERT INTO links (from_id, to_id, relation, author, created_at) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT DO NOTHING",
         from.id,
         to.id,
         relation,
@@ -972,10 +972,12 @@ pub async fn query(c: &mut Conn, q: &Query) -> anyhow::Result<Vec<Record>> {
         push(&mut sql, " AND r.tags LIKE ?", format!("%,{},%", t.trim().to_lowercase()).into());
     }
     if let Some(t) = q.text.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
-        let like = format!("%{}%", t.replace('%', "\\%").replace('_', "\\_"));
-        push(&mut sql, " AND (r.title LIKE ? ESCAPE '\\'", like.clone().into());
-        push(&mut sql, " OR r.body LIKE ? ESCAPE '\\'", like.clone().into());
-        push(&mut sql, " OR r.data LIKE ? ESCAPE '\\')", like.into());
+        // Without case on every database (SQLite's LIKE ignores it, Postgres's doesn't); the escape
+        // character first, or a backslash in the words would escape what follows it.
+        let like = format!("%{}%", t.to_lowercase().replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
+        push(&mut sql, " AND (lower(r.title) LIKE ? ESCAPE '\\'", like.clone().into());
+        push(&mut sql, " OR lower(r.body) LIKE ? ESCAPE '\\'", like.clone().into());
+        push(&mut sql, " OR lower(r.data) LIKE ? ESCAPE '\\')", like.into());
     }
     if let Some(s) = q.since {
         push(&mut sql, " AND r.updated_at >= ?", s.into());
@@ -1021,7 +1023,7 @@ pub async fn event(
         summary,
         actor
     )
-    .insert(c)
+    .insert_keyed(c, "seq")
     .await
 }
 

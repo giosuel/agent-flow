@@ -262,7 +262,7 @@ pub async fn save_subscription(conn: &mut Conn, sub: &Subscription, device: &str
     // (the security review).
     let n = q!("INSERT INTO push_subscriptions (endpoint, p256dh, auth, device, created_at, person_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
          ON CONFLICT (endpoint) DO UPDATE SET p256dh = excluded.p256dh, auth = excluded.auth, device = excluded.device
-         WHERE push_subscriptions.person_id IS excluded.person_id", sub.endpoint, sub.keys.p256dh, sub.keys.auth, device, now_ms(), person).exec(conn).await?;
+         WHERE push_subscriptions.person_id IS NOT DISTINCT FROM excluded.person_id", sub.endpoint, sub.keys.p256dh, sub.keys.auth, device, now_ms(), person).exec(conn).await?;
     if n == 0 {
         bail!("this browser gets someone else's notifications; they turn them off first");
     }
@@ -297,13 +297,13 @@ pub async fn is_enabled(conn: &mut Conn, person: Option<i64>, kind: Kind) -> any
         Some(p) => format!("person.{p}.notify.{}", kind.key()),
         None => format!("notify.{}", kind.key()),
     };
-    let v: Option<String> = q!("SELECT value FROM settings WHERE key = ?1", key).opt_one(conn).await?;
+    let v: Option<String> = q!("SELECT value FROM settings WHERE name = ?1", key).opt_one(conn).await?;
     Ok(v.as_deref() != Some("off"))
 }
 
 pub async fn set_enabled(conn: &mut Conn, person: i64, kind: Kind, on: bool) -> anyhow::Result<()> {
     q!(
-        "INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        "INSERT INTO settings (name, value) VALUES (?1, ?2) ON CONFLICT (name) DO UPDATE SET value = excluded.value",
         format!("person.{person}.notify.{}", kind.key()),
         if on { "on" } else { "off" }
     )

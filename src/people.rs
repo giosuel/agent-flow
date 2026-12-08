@@ -65,13 +65,10 @@ pub async fn get(conn: &mut Conn, id: i64) -> anyhow::Result<Option<Person>> {
 }
 
 pub async fn by_username(conn: &mut Conn, username: &str) -> anyhow::Result<Option<Person>> {
-    q!(
-        format!("SELECT {COLUMNS} FROM people WHERE username = ?1 COLLATE NOCASE AND removed_at IS NULL"),
-        username.trim()
-    )
-    .opt(conn)
-    .await
-    .and_then(|o| o.map(|r| row(&r)).transpose())
+    q!(format!("SELECT {COLUMNS} FROM people WHERE username = ?1 AND removed_at IS NULL"), username.trim())
+        .opt(conn)
+        .await
+        .and_then(|o| o.map(|r| row(&r)).transpose())
 }
 
 /// Everyone on this AgentFlow, the admin first.
@@ -239,7 +236,7 @@ pub async fn counts(conn: &mut Conn, id: i64) -> anyhow::Result<(i64, i64)> {
 pub async fn name_owner(c: &mut Conn, name: &str) -> anyhow::Result<Option<i64>> {
     q!(
         "SELECT person_id FROM people_names WHERE name = ?1
-         UNION SELECT id FROM people WHERE username = ?1 COLLATE NOCASE LIMIT 1",
+         UNION SELECT id FROM people WHERE username = ?1 LIMIT 1",
         name.trim()
     )
     .opt_one(c)
@@ -373,7 +370,7 @@ pub async fn set_profile(conn: &mut Conn, id: i64, username: &str, email: &str, 
     // A project's agent signs with the project's slug: a person of the same name would be mistaken
     // for it.
     let project: Option<i64> =
-        q!("SELECT id FROM projects WHERE slug = ?1 COLLATE NOCASE", &username).opt_one(conn).await?;
+        q!("SELECT id FROM projects WHERE lower(slug) = lower(?1)", &username).opt_one(conn).await?;
     if renamed && project.is_some() {
         bail!("{username:?} is a project's name; pick another");
     }
@@ -389,7 +386,7 @@ pub async fn set_profile(conn: &mut Conn, id: i64, username: &str, email: &str, 
     // wrote keeps it after the token is revoked: a revoked token's name isn't free either.
     let token: bool = q!(
         "SELECT EXISTS (SELECT 1 FROM tokens WHERE kind IN ('device', 'admin', 'builder')
-                        AND name = ?1 COLLATE NOCASE)",
+                        AND lower(name) = lower(?1))",
         &username
     )
     .one(conn)
@@ -407,7 +404,9 @@ pub async fn set_profile(conn: &mut Conn, id: i64, username: &str, email: &str, 
     .exec(conn)
     .await?;
     if n == 1 {
-        q!("INSERT OR IGNORE INTO people_names (name, person_id) VALUES (?1, ?2)", username, id).exec(conn).await?;
+        q!("INSERT INTO people_names (name, person_id) VALUES (?1, ?2) ON CONFLICT DO NOTHING", username, id)
+            .exec(conn)
+            .await?;
     }
     Ok(())
 }

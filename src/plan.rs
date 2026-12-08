@@ -154,7 +154,7 @@ pub async fn past(conn: &mut Conn, five: bool, now: i64, n: usize) -> anyhow::Re
         format!(
             "SELECT {reset} / 60000 * 60000 AS r, max({pct}), min(CASE WHEN {pct} >= 100 THEN at END)
          FROM plan_samples WHERE {reset} IS NOT NULL AND {pct} IS NOT NULL
-         GROUP BY r HAVING r <= ?1 ORDER BY r DESC LIMIT ?2"
+         GROUP BY r HAVING {reset} / 60000 * 60000 <= ?1 ORDER BY r DESC LIMIT ?2"
         ),
         now,
         n as i64

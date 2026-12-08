@@ -282,7 +282,7 @@ async fn archived_reads_take_their_place_among_older_entries() {
     log_entry(&s, Action::Write, "probe last").await;
     let data = s.state.config.data_dir();
     s.db.run(async move |c| {
-        q!("UPDATE log SET at = at - 100 * 86400000 WHERE summary LIKE 'probe %'").exec(c).await?;
+        q!("UPDATE log SET at = at - 8640000000 WHERE summary LIKE 'probe %'").exec(c).await?;
         crate::logview::archive_old_reads(c, &data, crate::util::now_ms()).await
     })
     .await

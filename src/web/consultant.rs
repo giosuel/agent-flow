@@ -42,7 +42,7 @@ pub async fn view(state: &AppState) -> View {
         .db
         .run(async move |c| {
             let error: Option<String> =
-                q!("SELECT value FROM settings WHERE key = 'consultant.error'").one(c).await.ok();
+                q!("SELECT value FROM settings WHERE name = 'consultant.error'").one(c).await.ok();
             Ok((consultant::is_on(c).await?, consultant::session_link(c, &f2).await?, error.filter(|e| !e.is_empty())))
         })
         .await
@@ -64,7 +64,7 @@ async fn note_error(state: &AppState, e: &str) {
     let _ = state
         .db
         .run(async move |c| {
-            q!("INSERT INTO settings (key, value) VALUES ('consultant.error', ?1) ON CONFLICT (key) DO UPDATE SET value = excluded.value", e).exec(c).await?;
+            q!("INSERT INTO settings (name, value) VALUES ('consultant.error', ?1) ON CONFLICT (name) DO UPDATE SET value = excluded.value", e).exec(c).await?;
             Ok(())
         })
         .await;
@@ -94,7 +94,7 @@ async fn bring_up(state: &AppState) -> anyhow::Result<()> {
         state
             .db
             .run(async |c| {
-                q!("DELETE FROM settings WHERE key = 'consultant.resume'").exec(c).await?;
+                q!("DELETE FROM settings WHERE name = 'consultant.resume'").exec(c).await?;
                 Ok(())
             })
             .await?;

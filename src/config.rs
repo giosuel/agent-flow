@@ -77,6 +77,21 @@ pub struct Config {
     /// SSH build servers, from before builders connected themselves: no longer used (the owner,
     /// 2026-11-17), still accepted so an old config starts; the server warns about them.
     pub build_servers: Vec<toml::Value>,
+    /// Where the data lives: SQLite in the data folder unless `[database]` names another.
+    pub database: Database,
+}
+
+/// `[database]`: SQLite at `<data_dir>/flow.db` by default (nothing to set up), or Postgres or
+/// MySQL/MariaDB at a URL (the owner, 2026-12-07: "lets also allow other databases like postgres
+/// and add a config file where the user can change this. we still ship sqlite as default").
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Database {
+    /// `postgres://agentflow@localhost/agentflow`, `mysql://…`, or a SQLite file as
+    /// `sqlite:///path/flow.db`. Empty: SQLite at `<data_dir>/flow.db`.
+    pub url: String,
+    /// A file holding the database password, so it needn't be in the URL or the config.
+    pub password_file: String,
 }
 
 /// A builder: a machine that connects itself to the server (`flow builder add`).
@@ -135,6 +150,7 @@ impl Default for Config {
             local_transcripts: false,
             agents_home: String::new(),
             hands_socket: String::new(),
+            database: Database::default(),
             external_token_file: String::new(),
             git_host: "https://github.com".into(),
             build_servers: Vec::new(),
@@ -215,6 +231,25 @@ impl Config {
 
     pub fn db_path(&self) -> PathBuf {
         self.data_dir().join("flow.db")
+    }
+
+    /// The database to open: `[database]`, or SQLite in the data folder.
+    pub fn database(&self) -> anyhow::Result<crate::db::Target> {
+        let d = &self.database;
+        if d.url.is_empty() {
+            if !d.password_file.is_empty() {
+                bail!("[database] password_file needs a url");
+            }
+            return Ok(crate::db::Target::Sqlite(self.db_path()));
+        }
+        let password = if d.password_file.is_empty() {
+            None
+        } else {
+            let path = expand_home(&d.password_file);
+            let text = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+            Some(text.trim_end_matches(['\n', '\r']).to_owned())
+        };
+        crate::db::Target::parse(&d.url, password.as_deref())
     }
 
     pub fn is_https(&self) -> bool {

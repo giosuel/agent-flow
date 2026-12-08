@@ -80,12 +80,12 @@ pub fn claude_program() -> PathBuf {
 }
 
 async fn setting(c: &mut Conn, key: &str) -> anyhow::Result<Option<String>> {
-    q!("SELECT value FROM settings WHERE key = ?1", key).opt_one(c).await
+    q!("SELECT value FROM settings WHERE name = ?1", key).opt_one(c).await
 }
 
 async fn set_setting(c: &mut Conn, key: &str, value: &str) -> anyhow::Result<()> {
     q!(
-        "INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        "INSERT INTO settings (name, value) VALUES (?1, ?2) ON CONFLICT (name) DO UPDATE SET value = excluded.value",
         key,
         value
     )

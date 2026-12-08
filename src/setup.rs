@@ -173,7 +173,7 @@ fn import(from: &Path, to: &Path) -> anyhow::Result<()> {
     std::fs::create_dir_all(to)?;
     let into = to.join("flow.db").to_string_lossy().into_owned();
     crate::db::blocking(async move {
-        let mut src = crate::db::connect(&db, false).await?;
+        let mut src = crate::db::connect(&db.as_path().into(), false).await?;
         q!("VACUUM INTO ?1", into).exec(&mut src).await?;
         anyhow::Ok(())
     })?;
@@ -337,7 +337,7 @@ mod tests {
         std::fs::write(from.path().join("builds/vinculum/b.tar.zst"), "b").unwrap();
         let to = tempfile::tempdir().unwrap();
         import(from.path(), to.path()).unwrap();
-        let mut copy = crate::db::connect(&to.path().join("flow.db"), true).await.unwrap();
+        let mut copy = crate::db::connect(&to.path().join("flow.db").into(), true).await.unwrap();
         let n: i64 = q!("SELECT count(*) FROM projects").one(&mut copy).await.unwrap();
         assert_eq!(n, 1);
         assert_eq!(std::fs::read_to_string(to.path().join("vapid.key")).unwrap(), "k");

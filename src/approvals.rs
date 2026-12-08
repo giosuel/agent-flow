@@ -213,7 +213,7 @@ pub async fn create(
             >= MAX_PENDING
             || count(
                 c,
-                "SELECT count(*) FROM approvals WHERE state = 'pending' AND requested_by = '' AND ip IS ?1",
+                "SELECT count(*) FROM approvals WHERE state = 'pending' AND requested_by = '' AND ip IS NOT DISTINCT FROM ?1",
                 ip.into(),
             )
             .await?
@@ -237,8 +237,21 @@ pub async fn create(
     // A clash of six characters is unlikely but possible: try a few.
     for _ in 0..5 {
         let code = new_code();
-        let done = q!("INSERT OR IGNORE INTO approvals (code, poll_hash, action, args, machine, requested_by, ip, created_at, expires_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)", code, hash_secret(&poll), action, args.to_string(), machine, requested_by, ip, now, now + MINUTES * 60_000).exec(c).await?;
+        let done = q!(
+            "INSERT INTO approvals (code, poll_hash, action, args, machine, requested_by, ip, created_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) ON CONFLICT DO NOTHING",
+            code,
+            hash_secret(&poll),
+            action,
+            args.to_string(),
+            machine,
+            requested_by,
+            ip,
+            now,
+            now + MINUTES * 60_000
+        )
+        .exec(c)
+        .await?;
         if done == 1 {
             return Ok((code, poll));
         }

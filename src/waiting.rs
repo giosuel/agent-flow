@@ -111,17 +111,25 @@ const LIVE: &str = "AND project_id NOT IN (SELECT id FROM projects WHERE status 
 
 /// Just the badge number, for every page's navigation.
 pub async fn count(conn: &mut Conn) -> anyhow::Result<usize> {
+    let d = crate::sql::Dialect::of(conn);
     let questions: i64 = q!(format!(
         "SELECT count(*) FROM records WHERE kind = 'question' AND state = 'open'
-               AND NOT coalesce(json_extract(data, '$.going_ahead'), 0)
-               AND NOT coalesce(json_extract(data, '$.in_chat'), 0) {LIVE}"
+               AND NOT {} AND NOT {} {LIVE}",
+        d.json_true("data", "going_ahead"),
+        d.json_true("data", "in_chat"),
     ))
     .one(conn)
     .await?;
-    let builds: i64 = q!(format!("SELECT count(*) FROM records WHERE kind = 'build' AND state = 'published' AND json_extract(data, '$.ready_for_feedback') {LIVE}")).one(conn).await?;
+    let builds: i64 = q!(format!(
+        "SELECT count(*) FROM records WHERE kind = 'build' AND state = 'published' AND {} {LIVE}",
+        d.json_true("data", "ready_for_feedback")
+    ))
+    .one(conn)
+    .await?;
     let drafts: i64 = q!(format!(
         "SELECT count(*) FROM records WHERE kind = 'contribution'
-               AND (state = 'shown' OR (state = 'sent' AND json_extract(data, '$.reply.state') = 'shown')) {LIVE}"
+               AND (state = 'shown' OR (state = 'sent' AND {} = 'shown')) {LIVE}",
+        d.json_text("data", "reply.state")
     ))
     .one(conn)
     .await?;
@@ -222,8 +230,11 @@ pub async fn cursor(c: &mut Conn, project_id: i64) -> anyhow::Result<i64> {
 
 pub async fn set_cursor(c: &mut Conn, project_id: i64, seq: i64) -> anyhow::Result<()> {
     q!(
-        "INSERT INTO cursors (project_id, last_seq, updated_at) VALUES (?1, ?2, ?3)
-         ON CONFLICT (project_id) DO UPDATE SET last_seq = max(last_seq, excluded.last_seq), updated_at = excluded.updated_at",
+        format!(
+            "INSERT INTO cursors (project_id, last_seq, updated_at) VALUES (?1, ?2, ?3)
+         ON CONFLICT (project_id) DO UPDATE SET last_seq = {}, updated_at = excluded.updated_at",
+            crate::sql::Dialect::of(c).greatest("cursors.last_seq", "excluded.last_seq")
+        ),
         project_id,
         seq,
         now_ms()

@@ -317,7 +317,7 @@ pub async fn list_tokens(conn: &mut Conn) -> anyhow::Result<Vec<TokenInfo>> {
     let rows =
         q!("SELECT t.id, t.kind, t.name, p.slug, t.created_at, t.last_used_at, t.last_used_from, t.revoked_at, t.hint,
                 CASE WHEN a.id IS NULL THEN NULL
-                     ELSE COALESCE(a.username, CASE WHEN a.admin THEN 'the admin' ELSE 'person ' || a.id END) END
+                     ELSE COALESCE(a.username, CASE WHEN a.admin = 1 THEN 'the admin' ELSE 'person ' || a.id END) END
          FROM tokens t LEFT JOIN projects p ON p.id = t.project_id LEFT JOIN people a ON a.id = t.approved_by
          ORDER BY t.id")
         .rows(conn)
@@ -524,7 +524,7 @@ pub async fn session_actor(conn: &mut Conn, secret: &str, limits: &SessionLimits
     let now = now_ms();
     let row = q!(
         "SELECT s.id, s.method, s.last_seen_at, p.id, p.admin, p.username IS NOT NULL AND p.icon != '',
-                    COALESCE(p.username, CASE WHEN p.admin THEN 'the admin' ELSE 'person ' || p.id END)
+                    COALESCE(p.username, CASE WHEN p.admin = 1 THEN 'the admin' ELSE 'person ' || p.id END)
              FROM web_sessions s
              JOIN people p ON p.id = s.person_id AND p.removed_at IS NULL
              WHERE s.hash = ?1 AND s.revoked_at IS NULL AND s.expires_at > ?2",
@@ -587,11 +587,9 @@ pub async fn create_login_link_as(
     minutes: i64,
 ) -> anyhow::Result<(String, i64)> {
     let secret = create_login_link(conn, purpose, person, by.person(), minutes).await?;
-    // SQLite's rowid: login_links is keyed by its hash (an id column comes with Postgres, M25.3).
-    let id: i64 = q!("SELECT rowid FROM login_links WHERE hash = ?1", hash_secret(&secret)).one(conn).await?;
+    let id: i64 = q!("SELECT id FROM login_links WHERE hash = ?1", hash_secret(&secret)).one(conn).await?;
     if let Err(e) = require_standing(conn, by).await {
-        // The table's key is the hash: the row id is its rowid.
-        q!("DELETE FROM login_links WHERE rowid = ?1", id).exec(conn).await?;
+        q!("DELETE FROM login_links WHERE id = ?1", id).exec(conn).await?;
         return Err(e);
     }
     Ok((secret, id))

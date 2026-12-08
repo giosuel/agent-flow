@@ -88,6 +88,7 @@ dependencies = [
  "tower-http 0.7.1",
  "tracing",
  "tracing-subscriber",
+ "url",
  "webauthn-rs",
  "zstd",
 ]
@@ -3114,6 +3115,9 @@ name = "smallvec"
 version = "1.16.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "149309498a5f7334b12ddae0cad8aba81ce785fe91755068867e017cf98fee46"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "socket2"
@@ -3183,6 +3187,7 @@ dependencies = [
  "memchr",
  "percent-encoding",
  "serde",
+ "serde_json",
  "sha2",
  "smallvec",
  "thiserror 2.0.21",
@@ -3222,6 +3227,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "sqlx-core",
+ "sqlx-postgres",
  "sqlx-sqlite",
  "syn 2.0.119",
  "tokio",
@@ -3262,6 +3268,7 @@ dependencies = [
  "base64 0.22.1",
  "bitflags",
  "byteorder",
+ "crc",
  "dotenvy",
  "etcetera",
  "futures-channel",
@@ -3275,6 +3282,8 @@ dependencies = [
  "md-5",
  "memchr",
  "rand 0.10.3",
+ "serde",
+ "serde_json",
  "sha2",
  "smallvec",
  "sqlx-core",

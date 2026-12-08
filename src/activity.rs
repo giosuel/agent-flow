@@ -142,7 +142,7 @@ impl Entry {
 
 pub async fn write_conn(conn: &mut Conn, e: &Entry) -> anyhow::Result<i64> {
     let new_id = q!("INSERT INTO log (at, actor_kind, actor, project, via, action, summary, target, status, duration_ms, ip, detail, severity)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)", now_ms(), e.actor_kind, e.actor, e.project, e.via.as_str(), e.action.as_str(), e.summary, e.target, e.status, e.duration_ms, e.ip, e.detail.as_ref().map(|d| d.to_string()), e.severity).insert(conn).await?;
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)", now_ms(), e.actor_kind, e.actor, e.project, e.via.as_str(), e.action.as_str(), e.summary, e.target, e.status, e.duration_ms, e.ip, e.detail.as_ref().map(|d| d.to_string()), e.severity).insert_keyed(conn, "seq").await?;
     Ok(new_id)
 }
 

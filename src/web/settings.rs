@@ -402,22 +402,19 @@ async fn link_withdraw(
             // for when a browser of yours is in someone else's hands, who must not be able to
             // void each one before it's used (the second review).
             let link: Option<(String, Option<i64>)> = q!(
-                "UPDATE login_links SET used_at = ?1 WHERE rowid = ?2 AND used_at IS NULL
+                "UPDATE login_links SET used_at = ?1 WHERE id = ?2 AND used_at IS NULL
                        AND purpose != 'setup'
-                       AND (made_by = ?3 OR (person_id = ?3 AND made_by IS NOT NULL) OR (?4 AND purpose = 'invite'))
+                       AND (made_by = ?3 OR (person_id = ?3 AND made_by IS NOT NULL) OR (?4 = 1 AND purpose = 'invite'))
                      RETURNING purpose, person_id",
                 now_ms(),
                 id,
                 me,
                 admin
             )
-            .row(c)
-            .await
-            .and_then(|r| -> anyhow::Result<_> {
-                let r = &r;
-                Ok((r.get(0)?, r.get(1)?))
-            })
-            .ok();
+            .opt(c)
+            .await?
+            .map(|r| -> anyhow::Result<_> { Ok((r.get(0)?, r.get(1)?)) })
+            .transpose()?;
             Ok(link)
         })
         .await?;
@@ -526,7 +523,7 @@ async fn render_page(
                 rows.push((p, keys, cut));
             }
             let invites = q!(
-                "SELECT rowid, created_at, expires_at FROM login_links
+                "SELECT id, created_at, expires_at FROM login_links
                  WHERE purpose = 'invite' AND used_at IS NULL AND expires_at > ?1 ORDER BY created_at DESC",
                 now
             )
@@ -642,7 +639,7 @@ async fn render_page(
                 state
                     .db
                     .run(async move |c| {
-                        Ok(q!("SELECT value FROM settings WHERE key = ?1", k).one::<String>(c).await.ok())
+                        Ok(q!("SELECT value FROM settings WHERE name = ?1", k).one::<String>(c).await.ok())
                     })
                     .await
                     .ok()
@@ -893,7 +890,7 @@ async fn github_save(
         .db
         .run(async move |c| {
             crate::secrets::store(c, &data, which, &t).await?;
-            q!("INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = excluded.value", format!("github.login.{w}"), l).exec(c).await?;
+            q!("INSERT INTO settings (name, value) VALUES (?1, ?2) ON CONFLICT (name) DO UPDATE SET value = excluded.value", format!("github.login.{w}"), l).exec(c).await?;
             Ok(())
         })
         .await?;

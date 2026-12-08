@@ -304,7 +304,9 @@ pub async fn totals_now() -> Totals {
 }
 
 pub async fn store_totals(c: &mut Conn, t: &Totals) -> anyhow::Result<()> {
-    q!("INSERT OR REPLACE INTO machine_totals (at, cpu, mem_gb, disk_free_gb, tmp_free_gb, load1) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", t.at, t.cpu, t.mem_gb, t.disk_free_gb, t.tmp_free_gb, t.load1).exec(c).await?;
+    q!("INSERT INTO machine_totals (at, cpu, mem_gb, disk_free_gb, tmp_free_gb, load1) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT (at) DO UPDATE SET cpu = excluded.cpu, mem_gb = excluded.mem_gb, disk_free_gb = excluded.disk_free_gb,
+           tmp_free_gb = excluded.tmp_free_gb, load1 = excluded.load1", t.at, t.cpu, t.mem_gb, t.disk_free_gb, t.tmp_free_gb, t.load1).exec(c).await?;
     q!("DELETE FROM machine_totals WHERE at < ?1", t.at - KEEP_MS).exec(c).await?;
     Ok(())
 }
@@ -355,10 +357,13 @@ pub async fn store(c: &mut Conn, at: i64, shares: &[(String, Share)]) -> anyhow:
 /// an agent busy for one minute of fifteen counts a fifteenth.
 pub async fn history(c: &mut Conn, from: i64, step: i64) -> anyhow::Result<Vec<(i64, String, f64, f64)>> {
     let rows = q!(
-        "WITH s AS (SELECT (at - ?1) / ?2 AS b, at, grp, cores, mem_kb FROM machine_samples WHERE at >= ?1),
+        format!(
+            "WITH s AS (SELECT (at - ?1) / ?2 AS b, at, grp, cores, mem_kb FROM machine_samples WHERE at >= ?1),
               n AS (SELECT b, count(DISTINCT at) AS k FROM s GROUP BY b)
-         SELECT s.b, s.grp, sum(s.cores) / n.k, sum(s.mem_kb) * 1.0 / n.k FROM s JOIN n USING (b)
-         GROUP BY s.b, s.grp ORDER BY s.b",
+         SELECT s.b, s.grp, sum(s.cores) / n.k, {} / n.k FROM s JOIN n USING (b)
+         GROUP BY s.b, s.grp, n.k ORDER BY s.b",
+            crate::sql::Dialect::of(c).real("sum(s.mem_kb)")
+        ),
         from,
         step
     )

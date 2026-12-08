@@ -459,7 +459,7 @@ async fn page(
             let per_project = usage::per_project(c, bounds_q[0], bounds_q[bounds_q.len() - 1]).await?;
             let today_total = usage::per_project(c, today, end).await?;
             let fortnight = usage::per_project(c, fortnight_from, end).await?;
-            let newest: Option<i64> = q!("SELECT max(at) FROM usage").one(c).await?;
+            let newest: Option<i64> = q!("SELECT max(at) FROM model_calls").one(c).await?;
             let week = usage::per_project(c, fortnight_days[7], end).await?;
             let plan = plan_data(c, now, bounds_q[0], bounds_q[bounds_q.len() - 1]).await?;
             Ok((projects, buckets, per_project, today_total, fortnight, newest, week, plan))

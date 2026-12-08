@@ -507,17 +507,18 @@ async fn flow_sync_sends_each_call_once_for_its_project() {
     assert_eq!(send(token.clone(), file.clone(), s.base.clone()).await.unwrap(), 1);
     let rows: Vec<(String, Option<String>)> =
         s.db.run(async |c| {
-            let v =
-                q!("SELECT u.message_id, p.slug FROM usage u LEFT JOIN projects p ON p.id = u.project_id ORDER BY 1")
-                    .rows(c)
-                    .await
-                    .map(|v| {
-                        v.into_iter().map(|r| -> anyhow::Result<_> {
-                            let r = &r;
-                            Ok((r.get(0)?, r.get(1)?))
-                        })
-                    })?
-                    .collect::<Result<Vec<_>, _>>()?;
+            let v = q!(
+                "SELECT u.message_id, p.slug FROM model_calls u LEFT JOIN projects p ON p.id = u.project_id ORDER BY 1"
+            )
+            .rows(c)
+            .await
+            .map(|v| {
+                v.into_iter().map(|r| -> anyhow::Result<_> {
+                    let r = &r;
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
             Ok(v)
         })
         .await
@@ -1100,7 +1101,7 @@ async fn every_route_refuses_who_it_should() {
         s.db.run(async |c| {
             let mine = crate::projects::require(c, "mine").await?;
             let new_id = q!(
-                "INSERT INTO remote_jobs (server, project_id, actor, dir, subdir, command, fetch, gpu, state, reason,
+                "INSERT INTO remote_jobs (server, project_id, actor, dir, subdir, command, fetch_paths, gpu, state, reason,
                                           created_at, manifest, bundle, setup, name, finished_at)
                  VALUES ('hq', ?1, 'mine', '/x', '', '[\"true\"]', '[]', 0, 'done', '', 1, '', '', 0, 'Matrix', 2)",
                 mine.id

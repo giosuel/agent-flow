@@ -102,7 +102,7 @@ pub fn check_token(token: &str) -> anyhow::Result<()> {
 pub async fn store(c: &mut Conn, data_dir: &Path, which: GitHub, token: &str) -> anyhow::Result<()> {
     check_token(token)?;
     q!(
-        "INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        "INSERT INTO settings (name, value) VALUES (?1, ?2) ON CONFLICT (name) DO UPDATE SET value = excluded.value",
         which.key(),
         seal(data_dir, token)?
     )
@@ -113,13 +113,13 @@ pub async fn store(c: &mut Conn, data_dir: &Path, which: GitHub, token: &str) ->
 }
 
 pub async fn remove(c: &mut Conn, which: GitHub) -> anyhow::Result<()> {
-    q!("DELETE FROM settings WHERE key = ?1", which.key()).exec(c).await?;
+    q!("DELETE FROM settings WHERE name = ?1", which.key()).exec(c).await?;
     set_cached(which, None);
     Ok(())
 }
 
 pub async fn load(c: &mut Conn, data_dir: &Path, which: GitHub) -> anyhow::Result<Option<String>> {
-    let sealed: Option<String> = q!("SELECT value FROM settings WHERE key = ?1", which.key()).opt_one(c).await?;
+    let sealed: Option<String> = q!("SELECT value FROM settings WHERE name = ?1", which.key()).opt_one(c).await?;
     sealed.map(|s| open(data_dir, &s)).transpose()
 }
 
@@ -175,7 +175,7 @@ mod tests {
         db.run(async move |c| {
             let t = "github_pat_11ABCDEFG0123456789_abcdefghijklmnop";
             store(c, &data, GitHub::External, t).await?;
-            let raw: String = q!("SELECT value FROM settings WHERE key = 'github.token.external'").one(c).await?;
+            let raw: String = q!("SELECT value FROM settings WHERE name = 'github.token.external'").one(c).await?;
             assert!(!raw.contains("abcdefghijklmnop"), "stored sealed");
             assert_eq!(load(c, &data, GitHub::External).await?.as_deref(), Some(t));
             assert_eq!(token(GitHub::External).as_deref(), Some(t));

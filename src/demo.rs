@@ -364,9 +364,9 @@ pub async fn create(c: &mut Conn, data_dir: &Path) -> anyhow::Result<String> {
     let now = now_ms();
     for i in 0..300i64 {
         let at = now - (i * 7 * DAY / 300) - (i % 7) * 60_000;
-        q!("INSERT OR IGNORE INTO usage (message_id, at, folder, cwd, session, subagent, model, project_id, task_id,
+        q!("INSERT INTO model_calls (message_id, at, folder, cwd, session, subagent, model, project_id, task_id,
                input, output, cache_write, cache_read)
-             VALUES (?1, ?2, '-home-viber-lumen-demo', '', 'lumen-demo-session', ?3, 'claude-opus-5-5', ?4, ?5, ?6, ?7, ?8, ?9)", format!("demo-{i}"), at, i % 4 == 0, p.id, tasks[(i as usize) % tasks.len()].id, 40 + i % 90, 600 + (i * 37) % 2400, (i * 911) % 12_000, 40_000 + (i * 1_733) % 90_000).exec(c).await?;
+             VALUES (?1, ?2, '-home-viber-lumen-demo', '', 'lumen-demo-session', ?3, 'claude-opus-5-5', ?4, ?5, ?6, ?7, ?8, ?9) ON CONFLICT DO NOTHING", format!("demo-{i}"), at, i % 4 == 0, p.id, tasks[(i as usize) % tasks.len()].id, 40 + i % 90, 600 + (i * 37) % 2400, (i * 911) % 12_000, 40_000 + (i * 1_733) % 90_000).exec(c).await?;
     }
     Ok(format!("Created {NAME} at /p/{SLUG}: archive it from its page when you're done."))
 }

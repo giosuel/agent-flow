@@ -455,15 +455,14 @@ async fn make_build(
 
 /// Every name a build of this product has had, withdrawn ones included.
 async fn names_of(c: &mut Conn, product: &str) -> anyhow::Result<std::collections::HashSet<String>> {
-    let names = q!(
-        "SELECT json_extract(data, '$.name') FROM records
-         WHERE kind = 'build' AND json_extract(data, '$.product') = ?1 AND json_extract(data, '$.name') IS NOT NULL",
-        product
-    )
-    .col::<String>(c)
-    .await
-    .map(|v| v.into_iter().map(anyhow::Ok))?
-    .collect::<Result<_, _>>()?;
+    let d = crate::sql::Dialect::of(c);
+    let (name, of) = (d.json_text("data", "name"), d.json_text("data", "product"));
+    let names =
+        q!(format!("SELECT {name} FROM records WHERE kind = 'build' AND {of} = ?1 AND {name} IS NOT NULL"), product)
+            .col::<String>(c)
+            .await
+            .map(|v| v.into_iter().map(anyhow::Ok))?
+            .collect::<Result<_, _>>()?;
     Ok(names)
 }
 

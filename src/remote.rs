@@ -287,8 +287,8 @@ impl Job {
 }
 
 const JOB_COLUMNS: &str =
-    "j.id, j.server, j.project_id, p.slug, j.actor, j.dir, j.subdir, j.command, j.fetch, j.gpu, j.state,
-     j.reason, j.exit_code, j.commit_sha, j.dirty, j.threads, j.sent_bytes, j.lines, j.warnings, j.errors, j.created_at,
+    "j.id, j.server, j.project_id, p.slug, j.actor, j.dir, j.subdir, j.command, j.fetch_paths, j.gpu, j.state,
+     j.reason, j.exit_code, j.commit_sha, j.dirty, j.threads, j.sent_bytes, j.output_lines, j.warnings, j.errors, j.created_at,
      j.started_at, j.finished_at, j.manifest, j.bundle, j.setup, j.artifacts, j.slot, j.name";
 
 fn job_from_row(r: &Row) -> anyhow::Result<Job> {
@@ -353,11 +353,12 @@ pub async fn in_state(conn: &mut Conn, server: &str, states: &[&str]) -> anyhow:
     let rows = q!(
         format!(
             "SELECT {JOB_COLUMNS} FROM remote_jobs j JOIN projects p ON p.id = j.project_id
-         WHERE j.server = ?1 AND j.state IN (SELECT value FROM json_each(?2)) ORDER BY j.id"
+         WHERE j.server = ?1 AND j.state IN ({}) ORDER BY j.id",
+            crate::sql::list(2, states.len())
         ),
-        server,
-        serde_json::to_string(states)?
+        server
     )
+    .bind_all(states.iter().copied())
     .rows(conn)
     .await
     .map(|v| v.into_iter().map(|r| job_from_row(&r)))?;
@@ -393,7 +394,7 @@ impl Show {
 
     fn sql(self) -> &'static str {
         match self {
-            Show::All => "1",
+            Show::All => "1 = 1",
             Show::Failed => "j.state = 'failed'",
             Show::Running => "j.state IN ('running', 'paused', 'queued')",
         }
@@ -425,8 +426,8 @@ impl Counts {
 }
 
 pub async fn counts(conn: &mut Conn, server: &str, today: i64) -> anyhow::Result<Counts> {
-    q!("SELECT count(*), coalesce(sum(state = 'failed'), 0), coalesce(sum(state IN ('running', 'paused', 'queued')), 0),
-                min(created_at), coalesce(sum(created_at >= ?2), 0), coalesce(sum(created_at >= ?2 AND state = 'failed'), 0),
+    q!("SELECT count(*), count(CASE WHEN state = 'failed' THEN 1 END), count(CASE WHEN state IN ('running', 'paused', 'queued') THEN 1 END),
+                min(created_at), count(CASE WHEN created_at >= ?2 THEN 1 END), count(CASE WHEN created_at >= ?2 AND state = 'failed' THEN 1 END),
                 max(finished_at)
          FROM remote_jobs WHERE server = ?1", server, today).row(conn).await.and_then(|r| -> anyhow::Result<_> { let r = &r; Ok(Counts {
                 all: r.get(0)?,
@@ -473,11 +474,12 @@ async fn held(conn: &mut Conn, server: &str, alive: &[i64]) -> anyhow::Result<Ve
         format!(
             "SELECT {JOB_COLUMNS} FROM remote_jobs j JOIN projects p ON p.id = j.project_id
          WHERE j.server = ?1 AND j.state IN ('done', 'failed', 'cancelled')
-           AND (j.stop_pending = 1 OR j.id IN (SELECT value FROM json_each(?2))) ORDER BY j.id"
+           AND (j.stop_pending = 1 OR j.id IN ({})) ORDER BY j.id",
+            crate::sql::list(2, alive.len())
         ),
-        server,
-        serde_json::to_string(alive)?
+        server
     )
+    .bind_all(alive.iter().copied())
     .rows(conn)
     .await
     .map(|v| v.into_iter().map(|r| job_from_row(&r)))?;
@@ -542,7 +544,7 @@ pub async fn create(conn: &mut Conn, j: &NewJob) -> anyhow::Result<i64> {
     for f in &j.fetch {
         check_fetch(f)?;
     }
-    let new_id = q!("INSERT INTO remote_jobs (server, project_id, actor, dir, subdir, command, fetch, gpu, state, reason, created_at,
+    let new_id = q!("INSERT INTO remote_jobs (server, project_id, actor, dir, subdir, command, fetch_paths, gpu, state, reason, created_at,
                                   manifest, bundle, setup, name, on_record, on_milestone)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'queued', 'waiting for its turn', ?9, ?10, ?11, ?12, ?13, ?14, ?15)", j.server, j.project_id, j.actor, j.dir, j.subdir, serde_json::to_string(&j.command)?, serde_json::to_string(&j.fetch)?, j.gpu, now_ms(), j.manifest, j.bundle, j.setup, name, j.on_record, j.on_milestone).insert(conn).await?;
     Ok(new_id)
@@ -735,8 +737,8 @@ pub async fn has_token(conn: &mut Conn, name: &str) -> anyhow::Result<bool> {
 /// builder) is taken over: its projects and job history stay.
 pub async fn add_daemon(conn: &mut Conn, b: &BuildServer) -> anyhow::Result<()> {
     check_server(b)?;
-    let n = q!("INSERT OR IGNORE INTO build_servers (name, ssh, key_file, root, min_threads, min_memory_gb, reserve_memory_gb, keep_days, created_at, kind)
-         VALUES (?1, '', '', ?2, ?3, ?4, ?5, ?6, ?7, 'daemon')", b.name, b.root, b.min_threads, b.min_memory_gb, b.reserve_memory_gb, b.keep_days, now_ms()).exec(conn).await?;
+    let n = q!("INSERT INTO build_servers (name, ssh, key_file, root, min_threads, min_memory_gb, reserve_memory_gb, keep_days, created_at, kind)
+         VALUES (?1, '', '', ?2, ?3, ?4, ?5, ?6, ?7, 'daemon') ON CONFLICT DO NOTHING", b.name, b.root, b.min_threads, b.min_memory_gb, b.reserve_memory_gb, b.keep_days, now_ms()).exec(conn).await?;
     if n == 0 && has_token(conn, &b.name).await? {
         bail!("a builder called {} exists already; flow builder edit or remove it", b.name);
     }
@@ -1325,7 +1327,7 @@ async fn flush(state: &crate::web::AppState, job: &Job, out: &mut Out) {
         .db
         .run(async move |c| {
             q!(
-                "UPDATE remote_jobs SET lines = ?1, warnings = ?2, errors = ?3 WHERE id = ?4",
+                "UPDATE remote_jobs SET output_lines = ?1, warnings = ?2, errors = ?3 WHERE id = ?4",
                 counts.0,
                 counts.1,
                 counts.2,

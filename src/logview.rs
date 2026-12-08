@@ -649,7 +649,7 @@ mod tests {
 
             // Pretend the reads are old: they move to the archive, nothing else does, and a
             // search still finds them.
-            q!("UPDATE log SET at = at - 100 * 86400000 WHERE action = 'read'").exec(c).await?;
+            q!("UPDATE log SET at = at - 8640000000 WHERE action = 'read'").exec(c).await?;
             let moved = super::archive_old_reads(c, dir.path(), now).await?;
             assert_eq!(moved, 20);
             assert_eq!(super::page(c, &Filter::default(), None, 100).await?.len(), 10, "writes stay");
@@ -659,7 +659,7 @@ mod tests {
             assert_eq!(archive_months(dir.path()).iter().map(|(_, n)| n).sum::<u64>(), 20);
             // A second run appends another frame; both are read.
             write_conn(c, &Entry::new(&owner, Via::Page, Action::Read, "GET /late")).await?;
-            q!("UPDATE log SET at = at - 100 * 86400000 WHERE summary = 'GET /late'").exec(c).await?;
+            q!("UPDATE log SET at = at - 8640000000 WHERE summary = 'GET /late'").exec(c).await?;
             super::archive_old_reads(c, dir.path(), now).await?;
             assert_eq!(search_archive(dir.path(), &Filter::default(), None, 100)?.len(), 21);
             Ok(())
@@ -728,7 +728,7 @@ mod tests {
             for i in 0..5 {
                 write_conn(c, &Entry::new(&owner, Via::Page, Action::Read, format!("GET /p/{i}"))).await?;
             }
-            q!("UPDATE log SET at = at - 100 * 86400000").exec(c).await?;
+            q!("UPDATE log SET at = at - 8640000000").exec(c).await?;
             assert_eq!(super::archive_old_reads(c, dir.path(), crate::util::now_ms()).await?, 5);
             Ok(())
         })
