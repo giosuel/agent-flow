@@ -227,23 +227,20 @@ pub async fn redeem_setup_code(c: &mut Conn, code: &str, machine: &str) -> anyho
     let code = code.trim().to_uppercase();
     let mut tx = crate::sql::tx(c).await?;
     let now = crate::util::now_ms();
-    let found: Option<(i64, Option<i64>)> = q!(
-        "UPDATE setup_codes SET used_at = ?1, used_by = ?2 WHERE hash = ?3 AND used_at IS NULL AND expires_at > ?1
-             RETURNING project_id, made_by",
-        now,
-        machine,
-        crate::util::hash_secret(&code)
+    // Read, then marked used, in this transaction's write turn: a code is traded once.
+    let found: Option<(i64, i64, Option<i64>)> = q!(
+        "SELECT id, project_id, made_by FROM setup_codes WHERE hash = ?1 AND used_at IS NULL AND expires_at > ?2",
+        crate::util::hash_secret(&code),
+        now
     )
     .opt(&mut tx)
-    .await
-    .and_then(|o| {
-        o.map(|r| -> anyhow::Result<_> {
-            let r = &r;
-            Ok((r.get(0)?, r.get(1)?))
-        })
-        .transpose()
-    })?;
-    let Some((project_id, made_by)) = found else {
+    .await?
+    .map(|r| -> anyhow::Result<_> { Ok((r.get(0)?, r.get(1)?, r.get(2)?)) })
+    .transpose()?;
+    if let Some((id, _, _)) = found {
+        q!("UPDATE setup_codes SET used_at = ?1, used_by = ?2 WHERE id = ?3", now, machine, id).exec(&mut tx).await?;
+    }
+    let Some((_, project_id, made_by)) = found else {
         bail!("that setup code is unknown, used or expired; make a new one on the project's page")
     };
     let p = projects::get_by_id(&mut tx, project_id).await?;

@@ -298,11 +298,9 @@ pub async fn histogram(conn: &mut Conn, f: &Filter, from: i64, to: i64, buckets:
     args.push(crate::sql::Arg::Int(width));
     let n = args.len();
     let mut out = vec![0; buckets as usize];
-    let rows = q!(format!("SELECT (at - ?{}) / ?{n}, count(*) FROM log{sql} GROUP BY 1", n - 1))
-        .bind_all(args)
-        .rows(conn)
-        .await
-        .map(|v| {
+    let bucket = crate::sql::Dialect::of(conn).idiv(&format!("at - ?{}", n - 1), &format!("?{n}"));
+    let rows =
+        q!(format!("SELECT {bucket}, count(*) FROM log{sql} GROUP BY 1")).bind_all(args).rows(conn).await.map(|v| {
             v.into_iter().map(|r| -> anyhow::Result<_> {
                 let r = &r;
                 Ok((r.get::<i64>(0)?, r.get::<i64>(1)?))

@@ -397,16 +397,14 @@ async fn link_withdraw(
     let admin = matches!(actor, Actor::Owner { admin: true, .. });
     let link = state
         .db
-        .run(async move |c| {
+        .run_write(async move |c| {
             // Not the links made on the server (`flow server setup` again, `add-device`): those are
             // for when a browser of yours is in someone else's hands, who must not be able to
             // void each one before it's used (the second review).
             let link: Option<(String, Option<i64>)> = q!(
-                "UPDATE login_links SET used_at = ?1 WHERE id = ?2 AND used_at IS NULL
+                "SELECT purpose, person_id FROM login_links WHERE id = ?1 AND used_at IS NULL
                        AND purpose != 'setup'
-                       AND (made_by = ?3 OR (person_id = ?3 AND made_by IS NOT NULL) OR (?4 = 1 AND purpose = 'invite'))
-                     RETURNING purpose, person_id",
-                now_ms(),
+                       AND (made_by = ?2 OR (person_id = ?2 AND made_by IS NOT NULL) OR (?3 = 1 AND purpose = 'invite'))",
                 id,
                 me,
                 admin
@@ -415,6 +413,9 @@ async fn link_withdraw(
             .await?
             .map(|r| -> anyhow::Result<_> { Ok((r.get(0)?, r.get(1)?)) })
             .transpose()?;
+            if link.is_some() {
+                q!("UPDATE login_links SET used_at = ?1 WHERE id = ?2", now_ms(), id).exec(c).await?;
+            }
             Ok(link)
         })
         .await?;

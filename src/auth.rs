@@ -473,18 +473,26 @@ pub async fn peek_login_link(conn: &mut Conn, secret: &str) -> anyhow::Result<Op
     .and_then(|o| o.map(|r| link_row(&r)).transpose())
 }
 
-/// Uses up a link. None if it's unknown, expired or already used.
+/// Uses up a link. None if it's unknown, expired or already used. Read and then marked in one
+/// write turn, so a link is used once however many ask at the same moment.
 pub async fn consume_login_link(conn: &mut Conn, secret: &str) -> anyhow::Result<Option<Link>> {
     let now = now_ms();
-    q!(
-        "UPDATE login_links SET used_at = ?1 WHERE hash = ?2 AND used_at IS NULL AND expires_at > ?1
-             RETURNING purpose, person_id, made_by, expires_at",
-        now,
-        hash_secret(secret)
+    let mut tx = crate::sql::tx(conn).await?;
+    let Some(r) = q!(
+        "SELECT purpose, person_id, made_by, expires_at, id FROM login_links
+             WHERE hash = ?1 AND used_at IS NULL AND expires_at > ?2",
+        hash_secret(secret),
+        now
     )
-    .opt(conn)
-    .await
-    .and_then(|o| o.map(|r| link_row(&r)).transpose())
+    .opt(&mut tx)
+    .await?
+    else {
+        return Ok(None);
+    };
+    let id: i64 = r.get(4)?;
+    q!("UPDATE login_links SET used_at = ?1 WHERE id = ?2", now, id).exec(&mut tx).await?;
+    tx.commit().await?;
+    link_row(&r).map(Some)
 }
 
 pub struct SessionLimits {

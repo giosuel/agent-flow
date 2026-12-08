@@ -565,9 +565,12 @@ pub async fn session_link(conn: &mut Conn, project_id: i64) -> anyhow::Result<Op
     };
     let dir = dir.to_string_lossy().to_string();
     let rows = q!(
-        "SELECT url, at, cwd, folder FROM remote_sessions
-         WHERE cwd = ?1 OR substr(cwd, 1, length(?1) + 1) = ?1 || '/' OR folder = ?2
+        format!(
+            "SELECT url, at, cwd, folder FROM remote_sessions
+         WHERE cwd = ?1 OR substr(cwd, 1, {} + 1) = ?1 || '/' OR folder = ?2
          ORDER BY at DESC LIMIT 50",
+            crate::sql::Dialect::of(conn).char_length("?1")
+        ),
         dir,
         folder
     )
@@ -598,8 +601,11 @@ pub async fn assign_projects(conn: &mut Conn) -> anyhow::Result<()> {
     for (dir, folder, id) in checkouts {
         let dir = dir.to_string_lossy().to_string();
         q!(
-            "UPDATE model_calls SET project_id = ?1 WHERE project_id IS NULL
-               AND (cwd = ?2 OR substr(cwd, 1, length(?2) + 1) = ?2 || '/' OR (cwd = '' AND folder = ?3))",
+            format!(
+                "UPDATE model_calls SET project_id = ?1 WHERE project_id IS NULL
+               AND (cwd = ?2 OR substr(cwd, 1, {} + 1) = ?2 || '/' OR (cwd = '' AND folder = ?3))",
+                crate::sql::Dialect::of(conn).char_length("?2")
+            ),
             id,
             dir,
             folder
@@ -754,9 +760,10 @@ const QUARTER: i64 = 15 * 60_000;
 pub async fn buckets(conn: &mut Conn, bounds: &[i64]) -> anyhow::Result<Vec<(usize, Option<i64>, Tokens)>> {
     let (Some(&from), Some(&to)) = (bounds.first(), bounds.last()) else { return Ok(Vec::new()) };
     let sums = sums(crate::sql::Dialect::of(conn));
+    let bucket = crate::sql::Dialect::of(conn).idiv("at - ?1", "?3");
     let rows = q!(
         format!(
-            "SELECT (at - ?1) / ?3, project_id, {sums} FROM model_calls WHERE at >= ?1 AND at < ?2 GROUP BY 1, 2, {BY_PRICE}"
+            "SELECT {bucket}, project_id, {sums} FROM model_calls WHERE at >= ?1 AND at < ?2 GROUP BY 1, 2, {BY_PRICE}"
         ),
         from,
         to,
@@ -891,7 +898,8 @@ pub async fn project_days(conn: &mut Conn, project_id: i64, bounds: &[i64]) -> a
     let mut out = vec![0; bounds.len() - 1];
     for row in q!(
         format!(
-            "SELECT (at - ?2) / ?4, {} FROM model_calls WHERE project_id = ?1 AND at >= ?2 AND at < ?3 GROUP BY 1",
+            "SELECT {}, {} FROM model_calls WHERE project_id = ?1 AND at >= ?2 AND at < ?3 GROUP BY 1",
+            crate::sql::Dialect::of(conn).idiv("at - ?2", "?4"),
             crate::sql::Dialect::of(conn).sum_int("input + cache_write + output")
         ),
         project_id,

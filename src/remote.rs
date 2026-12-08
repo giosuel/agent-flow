@@ -2209,13 +2209,13 @@ pub async fn remove_old_output(conn: &mut Conn, data_dir: &Path, now: i64) -> an
         }
     }
     // A batch at a time, so the database isn't held long; what's left goes next time.
+    // MySQL takes neither a LIMIT nor the table itself in the subquery, and has DELETE … LIMIT.
+    let batch = match crate::sql::Dialect::of(conn) {
+        crate::sql::Dialect::Mysql => "DELETE FROM log WHERE action = 'output' AND at < ?1 ORDER BY seq LIMIT 50000",
+        _ => "DELETE FROM log WHERE seq IN (SELECT seq FROM log WHERE action = 'output' AND at < ?1 LIMIT 50000)",
+    };
     for _ in 0..20 {
-        let n = q!(
-            "DELETE FROM log WHERE seq IN (SELECT seq FROM log WHERE action = 'output' AND at < ?1 LIMIT 50000)",
-            cutoff
-        )
-        .exec(conn)
-        .await?;
+        let n = q!(batch, cutoff).exec(conn).await?;
         if n < 50000 {
             break;
         }

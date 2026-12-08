@@ -272,7 +272,12 @@ async fn refused_saves_come_back_in_the_editor_marked_unsaved() {
                 "CREATE FUNCTION hb_fail() RETURNS trigger LANGUAGE plpgsql AS $f$ BEGIN RAISE EXCEPTION 'disk trouble'; END $f$;
                  CREATE TRIGGER hb_fail BEFORE UPDATE ON handbook_files FOR EACH ROW EXECUTE FUNCTION hb_fail();"
             }
-            _ => "CREATE TRIGGER hb_fail BEFORE UPDATE ON handbook_files BEGIN SELECT RAISE(ABORT, 'disk trouble'); END;",
+            crate::sql::Dialect::Mysql => {
+                "CREATE TRIGGER hb_fail BEFORE UPDATE ON handbook_files FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'disk trouble'"
+            }
+            crate::sql::Dialect::Sqlite => {
+                "CREATE TRIGGER hb_fail BEFORE UPDATE ON handbook_files BEGIN SELECT RAISE(ABORT, 'disk trouble'); END;"
+            }
         };
         sqlx::raw_sql(sqlx::AssertSqlSafe(fail)).execute(&mut *c).await?;
         Ok(())

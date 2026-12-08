@@ -383,8 +383,8 @@ fn current_milestone(ms: &[Milestone]) -> Option<&Milestone> {
 async fn waiting_counts(c: &mut Conn) -> anyhow::Result<HashMap<i64, (i64, i64)>> {
     let rows = q!(format!(
         "SELECT project_id,
-                sum(CASE WHEN kind = 'question' AND state = 'open' THEN 1 ELSE 0 END),
-                sum(CASE WHEN kind = 'build' AND state = 'published' AND {} THEN 1 ELSE 0 END)
+                count(CASE WHEN kind = 'question' AND state = 'open' THEN 1 END),
+                count(CASE WHEN kind = 'build' AND state = 'published' AND {} THEN 1 END)
          FROM records WHERE kind IN ('question', 'build') GROUP BY project_id",
         crate::sql::Dialect::of(c).json_true("data", "ready_for_feedback")
     ))

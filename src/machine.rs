@@ -358,10 +358,11 @@ pub async fn store(c: &mut Conn, at: i64, shares: &[(String, Share)]) -> anyhow:
 pub async fn history(c: &mut Conn, from: i64, step: i64) -> anyhow::Result<Vec<(i64, String, f64, f64)>> {
     let rows = q!(
         format!(
-            "WITH s AS (SELECT (at - ?1) / ?2 AS b, at, grp, cores, mem_kb FROM machine_samples WHERE at >= ?1),
+            "WITH s AS (SELECT {} AS b, at, grp, cores, mem_kb FROM machine_samples WHERE at >= ?1),
               n AS (SELECT b, count(DISTINCT at) AS k FROM s GROUP BY b)
          SELECT s.b, s.grp, sum(s.cores) / n.k, {} / n.k FROM s JOIN n USING (b)
          GROUP BY s.b, s.grp, n.k ORDER BY s.b",
+            crate::sql::Dialect::of(c).idiv("at - ?1", "?2"),
             crate::sql::Dialect::of(c).real("sum(s.mem_kb)")
         ),
         from,

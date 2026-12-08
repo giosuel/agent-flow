@@ -150,11 +150,12 @@ pub async fn past(conn: &mut Conn, five: bool, now: i64, n: usize) -> anyhow::Re
     let (pct, reset, len) =
         if five { ("five_pct", "five_reset", FIVE_HOURS) } else { ("week_pct", "week_reset", WEEK) };
     // Resets can come a second apart between samples of one window: grouped by the minute.
+    let minute = format!("{} * 60000", crate::sql::Dialect::of(conn).idiv(reset, "60000"));
     let rows = q!(
         format!(
-            "SELECT {reset} / 60000 * 60000 AS r, max({pct}), min(CASE WHEN {pct} >= 100 THEN at END)
-         FROM plan_samples WHERE {reset} IS NOT NULL AND {pct} IS NOT NULL
-         GROUP BY r HAVING {reset} / 60000 * 60000 <= ?1 ORDER BY r DESC LIMIT ?2"
+            "SELECT {minute} AS r, max({pct}), min(CASE WHEN {pct} >= 100 THEN at END)
+         FROM plan_samples WHERE {reset} IS NOT NULL AND {pct} IS NOT NULL AND {minute} <= ?1
+         GROUP BY r ORDER BY r DESC LIMIT ?2"
         ),
         now,
         n as i64

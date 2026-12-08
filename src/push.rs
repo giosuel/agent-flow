@@ -260,12 +260,32 @@ pub async fn save_subscription(conn: &mut Conn, sub: &Subscription, device: &str
     }
     // A browser's endpoint stays with the person who subscribed it: another can't take it over
     // (the security review).
-    let n = q!("INSERT INTO push_subscriptions (endpoint, p256dh, auth, device, created_at, person_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-         ON CONFLICT (endpoint) DO UPDATE SET p256dh = excluded.p256dh, auth = excluded.auth, device = excluded.device
-         WHERE push_subscriptions.person_id IS NOT DISTINCT FROM excluded.person_id", sub.endpoint, sub.keys.p256dh, sub.keys.auth, device, now_ms(), person).exec(conn).await?;
-    if n == 0 {
-        bail!("this browser gets someone else's notifications; they turn them off first");
+    let mut tx = crate::sql::tx(conn).await?;
+    let holder: Option<Option<i64>> =
+        q!("SELECT person_id FROM push_subscriptions WHERE endpoint = ?1", sub.endpoint).opt_one(&mut tx).await?;
+    match holder {
+        Some(h) if h != Some(person) => {
+            bail!("this browser gets someone else's notifications; they turn them off first")
+        }
+        Some(_) => {
+            q!(
+                "UPDATE push_subscriptions SET p256dh = ?2, auth = ?3, device = ?4 WHERE endpoint = ?1",
+                sub.endpoint,
+                sub.keys.p256dh,
+                sub.keys.auth,
+                device
+            )
+            .exec(&mut tx)
+            .await?;
+        }
+        None => {
+            q!("INSERT INTO push_subscriptions (endpoint, p256dh, auth, device, created_at, person_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                sub.endpoint, sub.keys.p256dh, sub.keys.auth, device, now_ms(), person)
+            .exec(&mut tx)
+            .await?;
+        }
     }
+    tx.commit().await?;
     Ok(())
 }
 
