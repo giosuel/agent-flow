@@ -15,7 +15,7 @@ requests on GitHub. Every call, page view and button press is logged.
 
 | Program | What it does |
 | --- | --- |
-| `agentflow` | The server. A web app for the owner, the MCP endpoint for agents (`/mcp`, streamable HTTP), a JSON API for `flow`, and a SQLite database. Runs under systemd. |
+| `agentflow` | The server. A web app for the owner, the MCP endpoint for agents (`/mcp`, streamable HTTP), a JSON API for `flow`, and one database (SQLite, Postgres, MySQL or MariaDB). Runs under systemd. |
 | `flow` | The command people and agents type: connect a machine, set up a project, publish and run test builds, upload screenshots and notes, run builds on a build server, draft contributions, wait for news. |
 | `agentflow-builder` | A build machine's background program. It connects out to the server and runs the builds and tests agents send with `flow remote`. |
 

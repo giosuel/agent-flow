@@ -83,16 +83,55 @@ script and the `flow` download are public.
   (changes anything), a machine (reads) or a builder (builds). Only the owner's browser presses
   buttons such as Push tag. Settings lists the tokens and rotates them.
 
+## The database
+
+AgentFlow keeps everything in SQLite by default, in `flow.db` in its data folder, and needs no
+database server. It also runs on **PostgreSQL**, **MySQL 8** and **MariaDB**: make an empty
+database and a user that owns it, and give its URL in the config's `[database]`
+([Configuration](/docs/reference/configuration/#the-database)). AgentFlow makes its tables as it
+first starts and brings them up to date after each update.
+
+For PostgreSQL:
+
+```sh
+sudo -u postgres createuser --pwprompt agentflow
+sudo -u postgres createdb --owner agentflow agentflow
+```
+
+For MySQL or MariaDB:
+
+```sql
+CREATE DATABASE agentflow;
+CREATE USER 'agentflow'@'localhost' IDENTIFIED BY '…';
+GRANT ALL ON agentflow.* TO 'agentflow'@'localhost';
+```
+
+Then, in the config:
+
+```toml
+[database]
+url = "postgres://agentflow@localhost/agentflow"   # or mysql://… / mariadb://…
+password_file = "/etc/agentflow/db-password"        # mode 600, owned by the server's user
+```
+
+Each table sets its own character set (utf8mb4) on MySQL and MariaDB, so the server's defaults
+don't matter. An instance keeps the database it started with: there's no way yet to move its data
+from one database to another.
+
 ## Backups
 
 AgentFlow doesn't back itself up: that's the server admin's job, with the tools you already use.
 Everything it keeps is in its data folder (`/var/lib/agentflow`, or `~/.local/state/agentflow` for
-a single-user install). Back up:
+a single-user install), and in its database when that's a database server. Back up:
 
-- **The database, `flow.db`.** Copy it while AgentFlow runs with SQLite's online backup, for
-  example `sqlite3 flow.db ".backup '/backups/flow.db'"` or Python's `sqlite3.Connection.backup()`, or stop
-  AgentFlow and copy `flow.db` together with `flow.db-wal` if there is one. A plain `cp` of a
-  running database can give a damaged copy.
+- **The database.**
+  - SQLite, `flow.db`: copy it while AgentFlow runs with SQLite's online backup, for example
+    `sqlite3 flow.db ".backup '/backups/flow.db'"` or Python's `sqlite3.Connection.backup()`, or
+    stop AgentFlow and copy `flow.db` together with `flow.db-wal` if there is one. A plain `cp` of
+    a running database can give a damaged copy.
+  - PostgreSQL: `pg_dump --format=custom agentflow > /backups/agentflow.dump`, while it runs.
+  - MySQL, MariaDB: `mysqldump --single-transaction agentflow > /backups/agentflow.sql`
+    (`mariadb-dump` on MariaDB), while it runs.
 - **`notes/` and `screenshots/`**: the files the notes and screenshots in the database point at.
   A stored file is never rewritten, only replaced, so `rsync -aH` or hard-linked snapshots keep
   every day's state cheaply.
@@ -106,8 +145,9 @@ a single-user install). Back up:
 `builds/` and `log-archive/` can be left out: builds are large and each names the commit it can be
 built from again.
 
-To restore, stop AgentFlow, put the files back in the data folder, owned by the server's user, and
-start it again. An older database is brought up to date as it starts.
+To restore, stop AgentFlow, put the files back in the data folder, owned by the server's user,
+load the dump into an empty database if you use a database server (`pg_restore -d agentflow`,
+`mysql agentflow < agentflow.sql`), and start it again. An older database is brought up to date as it starts.
 
 `agentflow export` writes every project as Markdown to `<data_dir>/export/<slug>.md` (or
 `--to <folder>`), readable without AgentFlow. It opens the database read-only, so it can run while

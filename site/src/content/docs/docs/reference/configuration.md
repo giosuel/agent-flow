@@ -29,6 +29,10 @@ admin_socket = ""                      # for `flow server setup`, `invite`, `add
 # When AgentFlow runs as its own user (agentflow setup writes these):
 agents_home = "/home/agents"           # where ~/ points: the agents' home
 hands_socket = "/run/agentflow-hands/hands.sock"  # the agents' helper
+
+[database]                             # leave it out for SQLite in the data folder
+url = ""                               # postgres://, mysql://, mariadb:// or sqlite:///path/flow.db
+password_file = ""                     # the database password, kept out of the URL and the config
 ```
 
 | Field | Notes |
@@ -43,6 +47,23 @@ hands_socket = "/run/agentflow-hands/hands.sock"  # the agents' helper
 Still accepted so older configs load, and no longer used: `handbook_repo`, `git_author`,
 `github_writes`, `build_servers`.
 
+### The database
+
+Without `[database]`, AgentFlow keeps everything in SQLite, in `flow.db` in the data folder, and
+needs nothing else. To use a database server instead, give its URL:
+
+| Database | `url` |
+| --- | --- |
+| SQLite, somewhere else | `sqlite:///srv/agentflow/flow.db` (the whole path) |
+| PostgreSQL | `postgres://agentflow@localhost/agentflow` |
+| MySQL 8 | `mysql://agentflow@localhost/agentflow` |
+| MariaDB | `mariadb://agentflow@localhost/agentflow` (the same as `mysql://`) |
+
+`password_file` names a file holding the password (one line, readable only by the server's user),
+so it needn't be written in the URL. The connection uses TLS whenever the server offers it; add
+`?sslmode=require` (Postgres) or `?ssl-mode=REQUIRED` (MySQL, MariaDB) to insist on it.
+[Self-hosting](/docs/self-hosting/#the-database) says how to set one up.
+
 ### GitHub tokens
 
 **Settings › GitHub** holds two tokens: one for your own repositories (Push tag, reading PRs and
@@ -54,7 +75,7 @@ reveal them. Without them, `gh` uses the login of the user it runs as.
 
 | Path | What's in it |
 | --- | --- |
-| `flow.db` | The SQLite database (WAL mode). |
+| `flow.db` | The SQLite database (WAL mode), unless `[database]` names another. |
 | `export/<slug>.md` | Every project as Markdown, readable without AgentFlow, when `agentflow export` was run. |
 | `log-archive/` | Reads older than 90 days, one zstd file per month. |
 | `builds/` | Test builds, as they were published. |

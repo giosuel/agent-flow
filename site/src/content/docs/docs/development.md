@@ -17,6 +17,18 @@ cargo test --locked
 The tests include end-to-end tests of the HTTP layer: a real server on a random local port, real
 requests (`src/web/tests/`).
 
+They run on SQLite. To run them on a database server, set `AGENTFLOW_TEST_DATABASE` to a user that
+may create databases; each test gets a database of its own and drops it afterwards:
+
+```sh
+AGENTFLOW_TEST_DATABASE=postgres://user:pw@localhost/postgres cargo test
+AGENTFLOW_TEST_DATABASE=mysql://root:pw@localhost/mysql cargo test   # MySQL or MariaDB
+```
+
+SQL is written once, in SQLite's form with `?1` parameters, through the `q!` macro in `src/sql.rs`.
+It turns the parameters into each database's own and rewrites the few forms MySQL lacks; where the
+databases really differ, a `Dialect` helper writes each one's SQL.
+
 ## Layout
 
 | Path | What's there |
@@ -28,7 +40,7 @@ requests (`src/web/tests/`).
 | `src/web/` | The HTTP server: pages, the JSON API, the MCP endpoint. |
 | `templates/` | The pages (askama). |
 | `static/` | Styles, scripts, fonts, icons, compiled into the binary. |
-| `migrations/` | The SQLite schema. |
+| `migrations/` | The schema, one file per migration. `postgres/` and `mysql/` hold the schema a new Postgres or MySQL/MariaDB database starts from (migration 41); later migrations run on all three. |
 | `packaging/`, `scripts/` | systemd units, the AUR `PKGBUILD`, `install.sh`, `deb.sh`, `version.sh`. |
 | `site/` | This website. |
 
