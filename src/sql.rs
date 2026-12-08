@@ -6,6 +6,11 @@
 //! MySQL, each value bound again where a number repeats. Values go in with `q!` or `Q::bind` and
 //! come out of a `Row` by column; booleans are integers (0 or 1) in every database.
 //!
+//! The SQL is the part SQLite and Postgres share. For MySQL and MariaDB three forms of it are
+//! rewritten as they're sent ([`for_mysql`]): `INSERT … ON CONFLICT DO NOTHING` as `INSERT IGNORE`,
+//! `ON CONFLICT (…) DO UPDATE SET x = excluded.x` as `ON DUPLICATE KEY UPDATE x = VALUES(x)`, and
+//! `IS NOT DISTINCT FROM` as `<=>`. What differs beyond that goes through a `Dialect` helper.
+//!
 //! ```ignore
 //! let n: i64 = q!("SELECT count(*) FROM records WHERE project_id = ?1", pid).one(&mut c).await?;
 //! for r in q!("SELECT id, title FROM records WHERE kind = ?1", kind).rows(&mut c).await? {
@@ -50,11 +55,28 @@ impl Dialect {
     /// Writers take turns, as SQLite's IMMEDIATE transactions make them: on Postgres, an advisory
     /// lock the transaction holds until it ends. Code that reads and then writes (a record's
     /// number is the highest so far plus one) is then right on every database.
+    /// On MySQL, the lock on the one row of `write_turn`, which InnoDB holds until the
+    /// transaction ends (its named locks, GET_LOCK, outlive the transaction).
     pub(crate) async fn take_write_turn(self, c: &mut Conn) -> anyhow::Result<()> {
-        if self == Dialect::Postgres {
-            q!("SELECT pg_advisory_xact_lock(?1)", WRITE_TURN).exec(c).await?;
+        match self {
+            Dialect::Postgres => {
+                q!("SELECT pg_advisory_xact_lock(?1)", WRITE_TURN).exec(c).await?;
+            }
+            Dialect::Mysql => {
+                q!("SELECT id FROM write_turn WHERE id = 1 FOR UPDATE").rows(c).await?;
+            }
+            Dialect::Sqlite => {}
         }
         Ok(())
+    }
+
+    /// `a / b` of whole numbers, rounded toward zero as SQLite and Postgres divide them (MySQL's `/`
+    /// gives a decimal; its `DIV` divides whole).
+    pub fn idiv(self, a: &str, b: &str) -> String {
+        match self {
+            Dialect::Mysql => format!("(({a}) DIV ({b}))"),
+            _ => format!("(({a}) / ({b}))"),
+        }
     }
 
     /// The value at `path` ("reply.state") in a column of JSON text, as text; NULL when it's
@@ -63,7 +85,8 @@ impl Dialect {
         match self {
             Dialect::Sqlite => format!("json_extract({col}, '$.{path}')"),
             Dialect::Postgres => format!("({col}::jsonb #>> '{{{}}}')", path.replace('.', ",")),
-            Dialect::Mysql => format!("json_unquote(json_extract({col}, '$.{path}'))"),
+            // JSON null is the text 'null' there.
+            Dialect::Mysql => format!("nullif(json_unquote(json_extract({col}, '$.{path}')), 'null')"),
         }
     }
 
@@ -72,7 +95,7 @@ impl Dialect {
         match self {
             Dialect::Sqlite => format!("json_extract({col}, '$.{path}')"),
             Dialect::Postgres => format!("({col}::jsonb #>> '{{{}}}')::bigint", path.replace('.', ",")),
-            Dialect::Mysql => format!("CAST(json_extract({col}, '$.{path}') AS SIGNED)"),
+            Dialect::Mysql => format!("CAST(nullif(json_unquote(json_extract({col}, '$.{path}')), 'null') AS SIGNED)"),
         }
     }
 
@@ -84,7 +107,8 @@ impl Dialect {
             Dialect::Postgres => {
                 format!("coalesce(({col}::jsonb #> '{{{}}}') = 'true'::jsonb, false)", path.replace('.', ","))
             }
-            Dialect::Mysql => format!("coalesce(json_extract({col}, '$.{path}') = true, false)"),
+            // MariaDB's json_extract gives text, MySQL's JSON: both unquote `true` to 'true'.
+            Dialect::Mysql => format!("coalesce(json_unquote(json_extract({col}, '$.{path}')) = 'true', false)"),
         }
     }
 
@@ -101,6 +125,14 @@ impl Dialect {
         match self {
             Dialect::Sqlite => format!("min({a}, {b})"),
             Dialect::Postgres | Dialect::Mysql => format!("least({a}, {b})"),
+        }
+    }
+
+    /// How many characters `expr` has (MySQL's `length` counts bytes).
+    pub fn char_length(self, expr: &str) -> String {
+        match self {
+            Dialect::Mysql => format!("char_length({expr})"),
+            _ => format!("length({expr})"),
         }
     }
 
@@ -325,6 +357,7 @@ impl Q {
     fn prepare(&self, d: Dialect) -> anyhow::Result<(String, AnyArguments)> {
         let nulls: Vec<bool> = self.args.iter().map(|a| *a == Arg::Null).collect();
         let (text, order) = translate(&self.text, d, &nulls)?;
+        let text = if d == Dialect::Mysql { for_mysql(&text) } else { text };
         let mut args = AnyArguments::default();
         for i in order {
             let v = self.args.get(i).ok_or_else(|| anyhow!("?{} has no value in: {}", i + 1, self.text))?;
@@ -510,6 +543,38 @@ fn translate(sql: &str, d: Dialect, nulls: &[bool]) -> anyhow::Result<(String, V
     Ok((out, order))
 }
 
+/// The statement as MySQL and MariaDB take it: the forms of SQLite's and Postgres's SQL they
+/// don't know, rewritten (see the module's documentation). Upserts' assignments may refer to the
+/// row's own columns and to `excluded.`; MySQL makes them in order, so none may read a column an
+/// earlier one set.
+pub(crate) fn for_mysql(sql: &str) -> String {
+    let mut s = sql.replace(" IS NOT DISTINCT FROM ", " <=> ");
+    let Some(at) = s.find("ON CONFLICT") else { return s };
+    let rest = &s[at + "ON CONFLICT".len()..];
+    let rest = rest.trim_start();
+    // The conflict's columns, if named: MySQL's upsert is on any unique key.
+    let rest =
+        if let Some(r) = rest.strip_prefix('(') { r.split_once(')').map_or(r, |(_, r)| r).trim_start() } else { rest };
+    let head = s[..at].trim_end().to_owned();
+    if let Some(after) = rest.strip_prefix("DO NOTHING") {
+        s = format!("{}{after}", head.replacen("INSERT INTO", "INSERT IGNORE INTO", 1));
+    } else if let Some(set) = rest.strip_prefix("DO UPDATE SET") {
+        let mut out = String::with_capacity(set.len() + 16);
+        let mut rest = set;
+        while let Some(i) = rest.find("excluded.") {
+            let name_end = rest[i + 9..]
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .map_or(rest.len(), |j| i + 9 + j);
+            out.push_str(&rest[..i]);
+            out.push_str(&format!("VALUES({})", &rest[i + 9..name_end]));
+            rest = &rest[name_end..];
+        }
+        out.push_str(rest);
+        s = format!("{head} ON DUPLICATE KEY UPDATE{out}");
+    }
+    s
+}
+
 /// A row of a result.
 pub struct Row(AnyRow);
 
@@ -667,6 +732,26 @@ mod tests {
             "SELECT '?1', \"a?\" FROM t -- why ?2\nWHERE x = $1 /* ?3 */ AND y LIKE 'é?%'"
         );
         assert_eq!(tr("x = 'it''s' AND y = ?1", Dialect::Postgres, 1).0, "x = 'it''s' AND y = $1");
+    }
+
+    #[test]
+    fn upserts_and_comparisons_are_rewritten_for_mysql() {
+        assert_eq!(
+            for_mysql("INSERT INTO t (a, b) VALUES (?, ?) ON CONFLICT DO NOTHING"),
+            "INSERT IGNORE INTO t (a, b) VALUES (?, ?)"
+        );
+        assert_eq!(
+            for_mysql("INSERT INTO t (a) SELECT a FROM u\n ON CONFLICT (a) DO NOTHING"),
+            "INSERT IGNORE INTO t (a) SELECT a FROM u"
+        );
+        assert_eq!(
+            for_mysql(
+                "INSERT INTO settings (name, value) VALUES (?, ?)\n ON CONFLICT (name) DO UPDATE SET value = excluded.value, n = greatest(settings.n, excluded.n)"
+            ),
+            "INSERT INTO settings (name, value) VALUES (?, ?) ON DUPLICATE KEY UPDATE value = VALUES(value), n = greatest(settings.n, VALUES(n))"
+        );
+        assert_eq!(for_mysql("SELECT 1 WHERE ip IS NOT DISTINCT FROM ?"), "SELECT 1 WHERE ip <=> ?");
+        assert_eq!(for_mysql("SELECT a FROM t"), "SELECT a FROM t");
     }
 
     #[test]

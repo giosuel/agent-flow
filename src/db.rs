@@ -1,6 +1,7 @@
-//! The database, through sqlx (M25, D-316): SQLite in WAL mode by default, or Postgres at a URL
-//! (`[database]` in the config, D-312). Writers take turns on every database: SQLite's own write
-//! lock (busy timeout, transactions IMMEDIATE), an advisory lock on Postgres. That is plenty for
+//! The database, through sqlx (M25, D-316): SQLite in WAL mode by default, or Postgres, MySQL or
+//! MariaDB at a URL (`[database]` in the config, D-312). Writers take turns on every database:
+//! SQLite's own write lock (busy timeout, transactions IMMEDIATE), an advisory lock on Postgres, a
+//! row lock on MySQL (`crate::sql::Dialect::take_write_turn`). That is plenty for
 //! about 15 agents and one owner, and code that reads before it writes needn't care which
 //! database it runs on. Queries go through `crate::sql`; `run` hands a closure a connection from
 //! the pool, `run_write` one in a transaction.
@@ -41,10 +42,15 @@ impl Target {
                 return Ok(Target::Sqlite(path));
             }
             "postgres" | "postgresql" => Dialect::Postgres,
-            "mysql" | "mariadb" => anyhow::bail!("[database] url: MySQL and MariaDB aren't supported yet"),
-            other => {
-                anyhow::bail!("[database] url: {other}:// isn't a database AgentFlow knows (postgres:// or sqlite://)")
+            "mysql" => Dialect::Mysql,
+            "mariadb" => {
+                // The same protocol; sqlx knows it as mysql://.
+                u = url::Url::parse(&format!("mysql{}", &url["mariadb".len()..])).context("[database] url")?;
+                Dialect::Mysql
             }
+            other => anyhow::bail!(
+                "[database] url: {other}:// isn't a database AgentFlow knows (postgres://, mysql://, mariadb:// or sqlite://)"
+            ),
         };
         if let Some(p) = password {
             u.set_password(Some(p)).map_err(|()| anyhow::anyhow!("[database] url can't take a password"))?;
@@ -147,6 +153,15 @@ pub(crate) const MIGRATIONS: &[&str] = &[
 /// migrations, made in one go from its baseline; later migrations run on it as on SQLite.
 const SERVER_BASELINE: usize = 41;
 const POSTGRES_BASELINE: &str = include_str!("../migrations/postgres/041_baseline.sql");
+const MYSQL_BASELINE: &str = include_str!("../migrations/mysql/041_baseline.sql");
+
+/// What every MySQL connection sets first: names in double quotes (as SQLite and Postgres write
+/// them), a backslash that is only a backslash (the searches' `ESCAPE '\'`), and reads that see
+/// what was committed before each statement, as on Postgres, and group_concat as long as SQLite's
+/// (MySQL cuts it at 1024 bytes). sqlx adds `||` as concatenation.
+const MYSQL_SESSION: &str = "SET SESSION sql_mode = CONCAT(@@sql_mode, ',ANSI_QUOTES,NO_BACKSLASH_ESCAPES'); \
+                             SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED; \
+                             SET SESSION group_concat_max_len = 16777216;";
 /// Later migrations whose SQLite SQL doesn't fit a database server, by number: their variant
 /// for it.
 const SERVER_MIGRATIONS: &[(usize, &str)] = &[];
@@ -279,7 +294,13 @@ pub async fn connect(target: &Target, read_only: bool) -> anyhow::Result<sqlx::A
         Dialect::Postgres if read_only => {
             q!("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY").exec(&mut c).await?;
         }
-        _ => {}
+        Dialect::Postgres => {}
+        Dialect::Mysql => {
+            sqlx::raw_sql(MYSQL_SESSION).execute(&mut c).await?;
+            if read_only {
+                q!("SET SESSION TRANSACTION READ ONLY").exec(&mut c).await?;
+            }
+        }
     }
     Ok(c)
 }
@@ -311,6 +332,15 @@ fn pool(target: &Target) -> anyhow::Result<sqlx::AnyPool> {
                 })
             })
             .connect_lazy(&format!("sqlite://{}?mode=rwc", path.display()))?,
+        Target::Server { url, dialect: Dialect::Mysql } => options
+            .after_connect(|c, _| {
+                Box::pin(async move {
+                    use sqlx::Executor as _;
+                    c.execute(MYSQL_SESSION).await?;
+                    Ok(())
+                })
+            })
+            .connect_lazy(url)?,
         Target::Server { url, .. } => options.connect_lazy(url)?,
     };
     Ok(pool)
@@ -366,6 +396,7 @@ fn next_migration(d: Dialect, done: usize) -> anyhow::Result<Option<(&'static st
     }
     match (d, done) {
         (Dialect::Postgres, 0) => Ok(Some((POSTGRES_BASELINE, SERVER_BASELINE))),
+        (Dialect::Mysql, 0) => Ok(Some((MYSQL_BASELINE, SERVER_BASELINE))),
         _ => anyhow::bail!("schema {done} on {d:?}: a database server starts at {SERVER_BASELINE}"),
     }
 }
@@ -375,10 +406,28 @@ async fn migrate(c: &mut Conn) -> anyhow::Result<()> {
     if d != Dialect::Sqlite {
         q!("CREATE TABLE IF NOT EXISTS schema_version (version BIGINT NOT NULL)").exec(c).await?;
     }
+    if d == Dialect::Mysql {
+        // The row writers lock to take turns (`Dialect::take_write_turn`).
+        q!("CREATE TABLE IF NOT EXISTS write_turn (id BIGINT NOT NULL PRIMARY KEY)").exec(c).await?;
+        q!("INSERT INTO write_turn (id) VALUES (1) ON CONFLICT DO NOTHING").exec(c).await?;
+    }
     // Up to date (every start but the first after an update): no write lock needed.
     if schema_version(c).await? == MIGRATIONS.len() {
         return Ok(());
     }
+    if d == Dialect::Mysql {
+        // MySQL commits before every change to the schema, which ends the transaction and its
+        // write turn: migrations take turns on a lock of the connection's instead.
+        let got: Option<i64> = q!("SELECT GET_LOCK('agentflow_migrate', 600)").one(c).await?;
+        anyhow::ensure!(got == Some(1), "waited 10 minutes for another process's migration");
+        let out = migrate_steps(c, d).await;
+        q!("SELECT RELEASE_LOCK('agentflow_migrate')").rows(c).await?;
+        return out;
+    }
+    migrate_steps(c, d).await
+}
+
+async fn migrate_steps(c: &mut Conn, d: Dialect) -> anyhow::Result<()> {
     loop {
         // The version is read inside the transaction that runs the next migration, which holds
         // the write turn: two processes opening an old database at once (the server and a CLI
@@ -410,9 +459,11 @@ fn restrict_permissions(path: &Path) {
 }
 
 /// Tests' databases: SQLite files copied from one migrated once, or with
-/// `AGENTFLOW_TEST_DATABASE` set to a Postgres server (`postgres://user:pw@host/postgres`, a
-/// user that may create databases), a database per test made from a template database migrated
-/// once and kept for the next run while the migrations stay the same.
+/// `AGENTFLOW_TEST_DATABASE` set to a database server, a database per test on it, for a user
+/// that may create databases. On Postgres (`postgres://user:pw@host/postgres`) each is made from a
+/// template database migrated once and kept for the next run while the migrations stay the same;
+/// MySQL and MariaDB (`mysql://root:pw@host/mysql`) have no templates, and each starts from the
+/// baseline.
 #[cfg(test)]
 mod test_db {
     use super::*;
@@ -426,10 +477,29 @@ mod test_db {
         fn drop(&mut self) {
             if let Scratch::Server { admin, name } = self {
                 let (admin, name) = (admin.clone(), name.clone());
-                let _ =
-                    blocking(
-                        async move { on_admin(&admin, &format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)")).await },
-                    );
+                let _ = blocking(async move {
+                    if admin.starts_with("postgres") {
+                        return on_admin(&admin, &format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)")).await;
+                    }
+                    // MySQL: the pool's connections first, as Postgres's FORCE ends them. One whose
+                    // transaction was dropped keeps its locks until it's used again, and DROP
+                    // DATABASE would wait for them.
+                    use sqlx::Connection as _;
+                    sqlx::any::install_default_drivers();
+                    let mut c = sqlx::AnyConnection::connect(&admin).await?;
+                    let ids: Vec<i64> = q!(
+                        "SELECT CAST(id AS SIGNED) FROM information_schema.processlist WHERE db = ?1 AND id != CONNECTION_ID()",
+                        &name
+                    )
+                    .col(&mut c)
+                    .await?;
+                    for id in ids {
+                        let _ = sqlx::raw_sql(AssertSqlSafe(format!("KILL {id}"))).execute(&mut c).await;
+                    }
+                    sqlx::raw_sql(AssertSqlSafe(format!("DROP DATABASE IF EXISTS {name}"))).execute(&mut c).await?;
+                    c.close().await?;
+                    Ok(())
+                });
             }
         }
     }
@@ -451,9 +521,29 @@ mod test_db {
 
     pub fn fresh() -> (Target, Scratch) {
         match std::env::var("AGENTFLOW_TEST_DATABASE") {
+            Ok(admin) if admin.starts_with("mysql") || admin.starts_with("mariadb") => mysql(admin),
             Ok(admin) if !admin.is_empty() => server(admin),
             _ => sqlite(),
         }
+    }
+
+    fn mysql(admin: String) -> (Target, Scratch) {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let name = format!("af_t_{}_{}", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        let (a, n) = (admin.clone(), name.clone());
+        blocking(async move { on_admin(&a, &format!("CREATE DATABASE {n}")).await }).unwrap();
+        let Ok(Target::Server { url, dialect }) = Target::parse(&with_db(&admin, &name), None) else {
+            panic!("AGENTFLOW_TEST_DATABASE isn't a MySQL URL")
+        };
+        let target = Target::Server { url, dialect };
+        let t = target.clone();
+        blocking(async move {
+            let db = Db::open(t).await?;
+            db.close().await;
+            Ok(())
+        })
+        .unwrap();
+        (target, Scratch::Server { admin, name })
     }
 
     fn sqlite() -> (Target, Scratch) {

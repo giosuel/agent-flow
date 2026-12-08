@@ -462,7 +462,7 @@ pub async fn repair_names(conn: &mut Conn) -> anyhow::Result<usize> {
         // The name in most of this session's own messages, from before the stray title.
         let names: Vec<String> = q!(
             "SELECT name, count(*) AS n FROM (SELECT from_name AS name FROM session_messages WHERE session = ?1
-               UNION ALL SELECT to_name FROM session_messages WHERE session = ?1)
+               UNION ALL SELECT to_name FROM session_messages WHERE session = ?1) AS names
              WHERE name != ?2 GROUP BY name ORDER BY n DESC",
             session,
             bad_name
@@ -762,7 +762,7 @@ pub async fn session_threads(conn: &mut Conn, limit: i64) -> anyhow::Result<Vec<
         async fn last_name(conn: &mut Conn, key: &str, n: &str) -> String {
             let newest: Option<String> = q!(
                 "SELECT name FROM (SELECT from_name AS name, at FROM session_messages WHERE thread = ?1
-                   UNION ALL SELECT to_name, at FROM session_messages WHERE thread = ?1)
+                   UNION ALL SELECT to_name, at FROM session_messages WHERE thread = ?1) AS names
                  ORDER BY at DESC",
                 key
             )

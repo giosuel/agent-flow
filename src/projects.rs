@@ -250,7 +250,7 @@ pub async fn update(
         value: String,
     ) -> anyhow::Result<()> {
         let n = q!(
-            format!("UPDATE projects SET {col} = ?1 WHERE id = ?2 AND {col} IS DISTINCT FROM ?1"),
+            format!("UPDATE projects SET {col} = ?1 WHERE id = ?2 AND NOT ({col} IS NOT DISTINCT FROM ?1)"),
             value,
             project_id
         )

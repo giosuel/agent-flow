@@ -313,13 +313,12 @@ pub async fn find_many(c: &mut Conn, ids: &[(String, Kind, i64)]) -> anyhow::Res
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    let values: Vec<String> =
-        (0..ids.len()).map(|i| format!("(?{}, ?{}, ?{})", 3 * i + 1, 3 * i + 2, 3 * i + 3)).collect();
-    let sql = format!(
-        "WITH want(slug, kind, number) AS (VALUES {}) {RECORD_SELECT}
-         JOIN want w ON w.slug = p.slug AND w.kind = r.kind AND w.number = r.number",
-        values.join(", ")
-    );
+    // One condition per id (a page mentions a few): a list of VALUES is written differently on
+    // each database.
+    let any: Vec<String> = (0..ids.len())
+        .map(|i| format!("(p.slug = ?{} AND r.kind = ?{} AND r.number = ?{})", 3 * i + 1, 3 * i + 2, 3 * i + 3))
+        .collect();
+    let sql = format!("{RECORD_SELECT} WHERE {}", any.join(" OR "));
     let mut query = Q::new(sql);
     for (project, kind, number) in ids {
         query = query.bind(project).bind(kind.as_str()).bind(*number);
