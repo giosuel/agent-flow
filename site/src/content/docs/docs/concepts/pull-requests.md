@@ -1,6 +1,6 @@
 ---
 title: Pull requests
-description: PRs in merge order, merged on GitHub, with the next release and the repository's tags beside them.
+description: PRs in merge order, merged on GitHub, with the releases and the milestone tags beside them.
 ---
 
 Agents open pull requests on GitHub as usual. AgentFlow picks them up from the project's
@@ -19,7 +19,7 @@ what to try and merge before it stacks more.
 
 ## Merge order
 
-The **Pull requests** tab lists a project's open PRs in merge order, worked out from their bases,
+The **Releases** tab lists a project's open PRs in merge order, worked out from their bases,
 numbered from the top. A PR based on another PR is **stacked** and says which one goes first
 ("after #51"). Each line shows whether the PR is ready, or why not: CI running, CI failing or
 conflicts (the agent is told about the last two). Drafts fold away below the list.
@@ -34,7 +34,9 @@ and the tab to the repository's pull requests. The next sync sees the merge, and
 of it.
 
 Beside the list, **Releases** shows the next release with its **Push tag** button, and below it
-the repository's newest tags, with a link to all of them on GitHub.
+the earlier releases: the repository's tags that read as a version (`v1.3.0`, `0.4.1`,
+`v0.4.0-m3`) or that a release in AgentFlow made. Tags that only mark a milestone (`m20`, `p11`)
+are listed apart under **Milestone tags**, each with its milestone.
 
 ## Buttons for anything else
 

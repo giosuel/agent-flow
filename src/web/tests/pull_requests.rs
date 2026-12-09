@@ -20,6 +20,9 @@ async fn prs_are_listed_read_only_and_merged_on_github() {
     call("update_project", json!({"repo": "giosuel/vinculum"})).await;
     assert!(call("add_milestone", json!({"name": "M3", "title": "Network"})).await.0);
     assert!(call("update_milestone", json!({"milestone": "M3", "state": "closed", "tag": "v0.0.4-m3"})).await.0);
+    // A milestone tagged without a version (as AgentFlow's own m20, p11).
+    assert!(call("add_milestone", json!({"name": "M2", "title": "Bindings"})).await.0);
+    assert!(call("update_milestone", json!({"milestone": "M2", "state": "closed", "tag": "m2"})).await.0);
     let mut draft = pr(50, "main", "b50");
     draft.draft = true;
     let mut conflicting = pr(51, "main", "b51");
@@ -32,6 +35,7 @@ async fn prs_are_listed_read_only_and_merged_on_github() {
         vec![
             RepoTag { name: "v0.0.5-m4".into(), at: 1_795_000_000_000, title: "M4: Keybinds".into() },
             RepoTag { name: "v0.0.4-m3".into(), at: 1_794_000_000_000, title: String::new() },
+            RepoTag { name: "m2".into(), at: 1_793_000_000_000, title: String::new() },
         ],
     );
     crate::poller::poll_once(&s.state).await.unwrap();
@@ -75,10 +79,19 @@ async fn prs_are_listed_read_only_and_merged_on_github() {
     assert!(html.contains("Push tag v0.0.6-m5"));
     assert!(html.contains(r#"href="https://github.com/giosuel/vinculum/releases/tag/v0.0.5-m4">v0.0.5-m4</a><span class="ttl"><span>M4: Keybinds</span>"#));
     assert!(html.contains(r#">v0.0.4-m3</a><span class="ttl"><span>Network</span>"#), "{html}");
-    assert!(!html.contains("All 2 tags"), "all of them are shown");
+    assert!(!html.contains("releases</a>"), "all of them are shown");
+    // A tag that isn't a version goes under Milestone tags, with its milestone (D-319); the
+    // versions stay under Releases.
+    let (rel, ms) = html.split_once(r#"<h2 id="mstag-h">Milestone tags</h2>"#).expect("a Milestone tags card");
+    assert!(rel.contains(">v0.0.4-m3</a>") && !rel.contains(">m2</a>"), "{rel}");
+    assert!(
+        ms.contains(r#"<a class="mono rel-tag" href="https://github.com/giosuel/vinculum/tree/m2">m2</a><span class="ttl"><a href="/p/vinculum/plan/M2">Bindings</a>"#),
+        "{ms}"
+    );
+    assert!(!ms.contains("v0.0."), "{ms}");
     // The overview counts them on the tab; the old route is gone.
     let overview = owner_page(&s, &cookie, "/p/vinculum").await;
-    assert!(overview.contains(r#"<span class="only-phone">PRs</span> <span class="count">4</span>"#), "the count");
+    assert!(overview.contains(r#"?tab=prs">Releases <span class="count">4</span>"#), "the tab, its count: {overview}");
     let res = s
         .http
         .post(s.url("/p/vinculum/merge-up-to/49"))
@@ -365,7 +378,7 @@ async fn a_new_repository_doesnt_take_over_the_old_ones_prs() {
 
     assert!(mcp_tool(&s, &token, &sess, "update_project", json!({"repo": "giosuel/lituus"})).await.0);
     let html = owner_page(&s, &cookie, "/p/vinculum?tab=prs").await;
-    assert!(!html.contains("v0.1.0") && html.contains("No tags in giosuel/lituus yet."), "{html}");
+    assert!(!html.contains("v0.1.0") && html.contains("No releases yet."), "{html}");
     let mut other = pr(12, "main", "redo");
     other.title = "Redo".into();
     s.github.set("giosuel/lituus", other);

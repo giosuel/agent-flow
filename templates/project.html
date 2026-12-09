@@ -12,7 +12,7 @@
 </div>
 <nav class="tabs proj-tabs" aria-label="Project">
   {% for (key, name) in tabs %}
-  <a href="/p/{{ slug }}{% if *key == "settings" %}/settings" data-dlg{% else if *key == "plan" %}/plan"{% else %}{% if *key != "overview" %}?tab={{ key }}{% endif %}"{% endif %}{% if tab == *key %} class="on" aria-current="page"{% endif %}>{% if *key == "prs" %}<span class="hide-phone">{{ name }}</span><span class="only-phone">PRs</span>{% else if *key == "screenshots" %}<span class="hide-phone">{{ name }}</span><span class="only-phone">Shots</span>{% else %}{{ name }}{% endif %}{% if *key == "questions" && !open_questions.is_empty() %} <span class="count warn">{{ open_questions.len() }}</span>{% endif %}{% if *key == "prs" && prs_total > 0 %} <span class="count">{{ prs_total }}</span>{% endif %}{% if *key == "builds" && to_test_open > 0 %} <span class="count warn">{{ to_test_open }}</span>{% endif %}</a>
+  <a href="/p/{{ slug }}{% if *key == "settings" %}/settings" data-dlg{% else if *key == "plan" %}/plan"{% else %}{% if *key != "overview" %}?tab={{ key }}{% endif %}"{% endif %}{% if tab == *key %} class="on" aria-current="page"{% endif %}>{% if *key == "screenshots" %}<span class="hide-phone">{{ name }}</span><span class="only-phone">Shots</span>{% else %}{{ name }}{% endif %}{% if *key == "questions" && !open_questions.is_empty() %} <span class="count warn">{{ open_questions.len() }}</span>{% endif %}{% if *key == "prs" && prs_total > 0 %} <span class="count">{{ prs_total }}</span>{% endif %}{% if *key == "builds" && to_test_open > 0 %} <span class="count warn">{{ to_test_open }}</span>{% endif %}</a>
   {% endfor %}
 </nav>
 {% if let Some(n) = notice %}{% call ui::toast(crate::web::tone::outcome(!notice_bad), n, "ran ok tried answered") %}{% endcall %}{% endif %}
@@ -168,18 +168,19 @@
 {% endif %}
 
 {% if tab == "prs" %}
-{# Pull requests merged on GitHub (Q-37, D-294), as drawn (PrsSameHeight on the canvas): the open PRs in
-   merge order, read-only, and beside them the next release with its Push tag and the repository's
-   earlier tags; both cards end level (D-292). #}
+{# The Releases tab (D-318; it was Pull requests), as drawn (PrsTagsApart on the canvas): the open PRs in
+   merge order, read-only, merged on GitHub (Q-37, D-294); beside them the next release with its Push
+   tag and the earlier releases, and under it the tags that only mark milestones (D-319). The columns
+   end level (D-292): the last card of the side grows. #}
 <div class="npage pr-page level">
 <section class="card" aria-labelledby="prl-h">
   <div class="card-head"><h2 id="prl-h">Open pull requests</h2><span class="sub">{{ prs_total - prs_drafts }}{% if prs_ready > 0 && prs_ready + prs_drafts == prs_total %} · merge them on GitHub, from the top{% else if prs_ready > 0 %} · {{ prs_ready }} can be merged on GitHub, from the top{% endif %}</span><span class="grow"></span>{% if !repo.is_empty() %}<a class="act ilink" href="https://github.com/{{ repo }}/pulls">All on GitHub{{ crate::web::icons::icon("out")|safe }}</a>{% endif %}</div>
   {% if !prs_unfollowed.is_empty() %}<div class="card-body stack">{% for line in prs_unfollowed %}<p class="notice warn" role="status">{{ crate::web::icons::icon("alert")|safe }}<span>{{ line }}</span></p>{% endfor %}</div>{% endif %}
   {% if prs.is_empty() %}<p class="empty-in">No open pull requests.</p>{% else %}{% include "pr_list.html" %}{% endif %}
 </section>
-<aside class="nside" aria-label="Releases">
+<aside class="nside" aria-label="Releases and tags">
 <section class="card" aria-labelledby="rel-h">
-  <div class="card-head"><h2 id="rel-h">Releases</h2><span class="grow"></span>{% if !repo.is_empty() %}<a class="act ilink" href="https://github.com/{{ repo }}/tags">Tags on GitHub{{ crate::web::icons::icon("out")|safe }}</a>{% endif %}</div>
+  <div class="card-head"><h2 id="rel-h">Releases</h2><span class="grow"></span>{% if !repo.is_empty() %}<a class="act ilink" href="https://github.com/{{ repo }}/releases">Releases on GitHub{{ crate::web::icons::icon("out")|safe }}</a>{% endif %}</div>
   {% for rel in releases %}
   <div class="card-body stack rel-next" aria-label="Release {{ rel.tag }}">
     <span class="label">Next</span>
@@ -192,11 +193,22 @@
   {% endfor %}
   <div class="card-body stack rel-past">
     {% if !releases.is_empty() %}<span class="label">Earlier</span>{% endif %}
-    {% if tags.is_empty() %}<p class="sub">{% if repo.is_empty() %}No repository yet.{% else %}No tags in {{ repo }} yet.{% endif %}</p>
-    {% else %}<ul class="rows rel-tags">{% for t in tags %}<li class="item-row dense"><a class="mono rel-tag" href="{{ t.url }}">{{ t.name }}</a><span class="ttl"><span>{{ t.title }}</span></span><span class="sub">{{ t.when }}</span></li>{% endfor %}</ul>{% endif %}
+    {% if repo.is_empty() %}<p class="sub">No repository yet.</p>
+    {% else if tags.releases.is_empty() %}<p class="sub">No releases yet. Version tags, like v1.2.0, show here.</p>
+    {% else %}<ul class="rows rel-tags">{% for t in tags.releases %}<li class="item-row dense"><a class="mono rel-tag" href="{{ t.url }}">{{ t.name }}</a><span class="ttl"><span>{{ t.title }}</span></span><span class="sub">{{ t.when }}</span></li>{% endfor %}</ul>{% endif %}
   </div>
-  {% if tags_total > tags.len() as i64 %}<div class="card-foot"><a class="act" href="https://github.com/{{ repo }}/tags">All {{ tags_total }}{% if tags_total >= crate::github::TAGS_READ %}+{% endif %} tags</a></div>{% endif %}
+  {% if tags.releases_total > tags.releases.len() %}<div class="card-foot"><a class="act" href="https://github.com/{{ repo }}/releases">All {{ tags.releases_total }}{% if tags.releases_total + tags.milestones_total >= crate::github::TAGS_READ as usize %}+{% endif %} releases</a></div>{% endif %}
 </section>
+{% if !tags.milestones.is_empty() %}
+<section class="card" aria-labelledby="mstag-h">
+  <div class="card-head"><h2 id="mstag-h">Milestone tags</h2><span class="grow"></span><a class="act ilink" href="https://github.com/{{ repo }}/tags">Tags on GitHub{{ crate::web::icons::icon("out")|safe }}</a></div>
+  <div class="card-body stack rel-past">
+    <p class="sub">Where a milestone was merged, without a version.</p>
+    <ul class="rows rel-tags ms-tags">{% for t in tags.milestones %}<li class="item-row dense"><a class="mono rel-tag" href="{{ t.url }}">{{ t.name }}</a><span class="ttl">{% if let Some(u) = t.milestone_url %}<a href="{{ u }}">{{ t.title }}</a>{% else %}<span>{{ t.title }}</span>{% endif %}</span><span class="sub">{{ t.when }}</span></li>{% endfor %}</ul>
+  </div>
+  {% if tags.milestones_total > tags.milestones.len() %}<div class="card-foot"><a class="act" href="https://github.com/{{ repo }}/tags">All {{ tags.milestones_total }}{% if tags.releases_total + tags.milestones_total >= crate::github::TAGS_READ as usize %}+{% endif %} milestone tags</a></div>{% endif %}
+</section>
+{% endif %}
 </aside>
 </div>
 {% endif %}

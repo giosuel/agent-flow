@@ -254,7 +254,11 @@ ol.history { padding-left: 0; list-style: none; font-size: var(--fs-sm); color: 
 .rel-next p { margin: 0; }
 .rel-next .rel-tag { font-size: var(--fs-h3); color: var(--ink); text-decoration: none; }
 .rel-tags .rel-tag { flex: none; width: 128px; color: var(--accent-ink); text-decoration: none; font-size: var(--fs-sub); }
-.rel-tags .ttl span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--ink2); }
+.rel-tags .ttl span, .rel-tags .ttl a { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--ink2); }
+.rel-tags .ttl a { text-decoration: none; }
+.rel-tags .ttl a:hover { color: var(--ink); text-decoration: underline; }
+/* Milestone tags are short (m20, p11): a narrower tag column (D-319). */
+.ms-tags .rel-tag { width: auto; min-width: 56px; }
 @media (max-width: 1100px) { .pr-page { grid-template-columns: minmax(0, 1fr); } }
 @media (max-width: 700px) {
   /* The number on the left, the title on two lines at most with the state under it, ↗ on the right. */
