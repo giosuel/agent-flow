@@ -184,31 +184,55 @@ pub struct TagLine {
     pub when: String,
     /// Its page on GitHub.
     pub url: String,
+    /// The milestone it marks, on Plan.
+    pub milestone_url: Option<String>,
 }
 
-/// Tags the Releases card lists, newest first.
-pub const TAGS_SHOWN: i64 = 8;
+/// Tags each card lists, newest first.
+pub const TAGS_SHOWN: usize = 8;
 
-/// The repository's newest tags for the Releases card, and how many it has in all.
-pub async fn tag_lines(
+/// The repository's tags, apart (D-319): releases, and the tags that mark milestones; the newest
+/// of each, and how many there are.
+#[derive(Default)]
+pub struct TagLists {
+    pub releases: Vec<TagLine>,
+    pub releases_total: usize,
+    pub milestones: Vec<TagLine>,
+    pub milestones_total: usize,
+}
+
+pub async fn tag_lists(
     c: &mut Conn,
     project_id: i64,
+    slug: &str,
     repo: &str,
     tz: &crate::tz::Tz,
-) -> anyhow::Result<(Vec<TagLine>, i64)> {
-    let (tags, total) = prs::repo_tags(c, project_id, TAGS_SHOWN).await?;
+) -> anyhow::Result<TagLists> {
     let repo = repo.trim();
-    Ok((
-        tags.into_iter()
-            .map(|t| TagLine {
-                url: format!("https://github.com/{repo}/releases/tag/{}", t.name),
-                when: if t.at > 0 { tz.day(t.at) } else { String::new() },
-                name: t.name,
-                title: t.title,
-            })
-            .collect(),
-        total,
-    ))
+    let mut out = TagLists::default();
+    for t in prs::project_tags(c, project_id).await? {
+        let (list, total) = if t.release {
+            (&mut out.releases, &mut out.releases_total)
+        } else {
+            (&mut out.milestones, &mut out.milestones_total)
+        };
+        *total += 1;
+        if list.len() < TAGS_SHOWN {
+            list.push(TagLine {
+                // A release's page, or the tagged tree when the tag has none.
+                url: if t.release {
+                    format!("https://github.com/{repo}/releases/tag/{}", t.tag.name)
+                } else {
+                    format!("https://github.com/{repo}/tree/{}", t.tag.name)
+                },
+                milestone_url: t.milestone.as_deref().map(|m| super::projects::plan_href(slug, m, None)),
+                when: if t.tag.at > 0 { tz.day(t.tag.at) } else { String::new() },
+                name: t.tag.name,
+                title: t.tag.title,
+            });
+        }
+    }
+    Ok(out)
 }
 
 /// A release card.

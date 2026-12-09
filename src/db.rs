@@ -719,9 +719,9 @@ mod tests {
         migrate(&mut c).await.unwrap();
         let states: Vec<String> = q!("SELECT state FROM actions ORDER BY id").col(&mut c).await.unwrap();
         assert_eq!(states, ["withdrawn", "done", "waiting"], "only the old Merge that could still be pressed");
-        assert_eq!(crate::prs::repo_tags(&mut c, 1, 8).await.unwrap().1, 1, "o/a's tag");
+        assert_eq!(crate::prs::project_tags(&mut c, 1).await.unwrap().len(), 1, "o/a's tag");
         q!("UPDATE projects SET repo = 'o/b' WHERE id = 1").exec(&mut c).await.unwrap();
-        assert_eq!(crate::prs::repo_tags(&mut c, 1, 8).await.unwrap().1, 0, "o/a's tag isn't o/b's");
+        assert_eq!(crate::prs::project_tags(&mut c, 1).await.unwrap().len(), 0, "o/a's tag isn't o/b's");
     }
 
     /// Two writers at once: a transaction that reads before it writes waits for the other one.

@@ -35,6 +35,6 @@ and effort, ports and the product name for test builds. A project is active, pau
 ## The pages
 
 A project's page has the tabs **Overview** (what's waiting on you, the project, its milestones,
-the next release, the latest decisions), **Plan**, **Questions**, **Pull requests**, **Builds**,
+the next release, the latest decisions), **Plan**, **Questions**, **Releases**, **Builds**,
 **Screenshots**, **Notes** and **Settings**. The **Dashboard** gathers what waits on you across
 every project; on a phone it's the home-screen app's start page.

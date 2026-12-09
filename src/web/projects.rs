@@ -928,9 +928,8 @@ struct ProjectPage {
     prs_unfollowed: Vec<String>,
     tabs: &'static [(&'static str, &'static str)],
     releases: Vec<super::buttons::ReleaseRow>,
-    /// The repository's newest tags beside them, and how many it has.
-    tags: Vec<super::buttons::TagLine>,
-    tags_total: i64,
+    /// The repository's tags beside them: releases, and the tags that mark milestones (D-319).
+    tags: super::buttons::TagLists,
     notice: Option<String>,
     notice_bad: bool,
     /// Where a pressed button returns to.
@@ -1071,7 +1070,8 @@ pub(super) const TABS: &[(&str, &str)] = &[
     ("overview", "Overview"),
     ("plan", "Plan"),
     ("questions", "Questions"),
-    ("prs", "Pull requests"),
+    // The tab keeps its key, so ?tab=prs links still open it (D-318).
+    ("prs", "Releases"),
     ("builds", "Builds"),
     ("screenshots", "Screenshots"),
     ("notes", "Notes"),
@@ -1820,8 +1820,11 @@ async fn build_project_page(
         } else {
             Vec::new()
         },
-        tags: if tab == "prs" { super::buttons::tag_lines(c, p.id, &p.repo, tz).await?.0 } else { Vec::new() },
-        tags_total: if tab == "prs" { crate::prs::repo_tags(c, p.id, 0).await?.1 } else { 0 },
+        tags: if tab == "prs" {
+            super::buttons::tag_lists(c, p.id, &p.slug, &p.repo, tz).await?
+        } else {
+            Default::default()
+        },
         notice: None,
         notice_bad: false,
         next: String::new(),

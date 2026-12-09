@@ -585,44 +585,59 @@ pub async fn set_repo_tags(
     Ok(())
 }
 
-/// The project repository's newest tags (at most `limit`), and how many it has in all (up to
-/// [`crate::github::TAGS_READ`]). A tag without a message of its own takes the title of the
-/// release or milestone it closed. Tags of a repository the project had before aren't its own.
-pub async fn repo_tags(
-    c: &mut Conn,
-    project_id: i64,
-    limit: i64,
-) -> anyhow::Result<(Vec<crate::github::RepoTag>, i64)> {
-    let total: i64 = q!(
-        "SELECT count(*) FROM repo_tags t JOIN projects p ON p.id = t.project_id
-         WHERE t.project_id = ?1 AND lower(t.repo) = lower(trim(p.repo))",
-        project_id
-    )
-    .one(c)
-    .await?;
-    let tags = q!(
+/// A tag of the project's repository and what it marks (D-319): a release, or a milestone.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProjectTag {
+    pub tag: crate::github::RepoTag,
+    /// Reads as a version (`v1.2.3`, `0.4.1`, `v0.0.12-m10`), or a release in AgentFlow has it.
+    pub release: bool,
+    /// The milestone whose tag it is.
+    pub milestone: Option<String>,
+}
+
+/// Whether a tag reads as a version: an optional `v`, then numbers joined by dots (at least two),
+/// then nothing or a suffix after `-` or `+` (`v0.0.12-m10`, `1.0.0+build`).
+pub fn is_version(tag: &str) -> bool {
+    let t = tag.strip_prefix(['v', 'V']).unwrap_or(tag);
+    let core = t.split(['-', '+']).next().unwrap_or("");
+    let parts: Vec<&str> = core.split('.').collect();
+    parts.len() >= 2 && parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Every tag of the project's repository that AgentFlow read (up to
+/// [`crate::github::TAGS_READ`]), newest first, each with what it marks.
+pub async fn project_tags(c: &mut Conn, project_id: i64) -> anyhow::Result<Vec<ProjectTag>> {
+    let d = crate::sql::Dialect::of(c);
+    let release_tag = d.json_text("r.data", "tag");
+    let rows = q!(
         format!(
             "SELECT t.name, t.at, CASE WHEN t.title != '' AND t.title != t.name THEN t.title ELSE coalesce(
              (SELECT r.title FROM records r WHERE r.project_id = t.project_id AND r.kind = 'release'
-               AND {} = t.name ORDER BY r.id DESC LIMIT 1),
-             (SELECT m.title FROM milestones m WHERE m.project_id = t.project_id AND m.tag = t.name LIMIT 1), '') END
+               AND {release_tag} = t.name ORDER BY r.id DESC LIMIT 1),
+             (SELECT m.title FROM milestones m WHERE m.project_id = t.project_id AND m.tag = t.name LIMIT 1), '') END,
+             CASE WHEN EXISTS (SELECT 1 FROM records r WHERE r.project_id = t.project_id AND r.kind = 'release'
+               AND {release_tag} = t.name) THEN 1 ELSE 0 END,
+             (SELECT m.name FROM milestones m WHERE m.project_id = t.project_id AND m.tag = t.name
+               ORDER BY m.id LIMIT 1)
          FROM repo_tags t JOIN projects p ON p.id = t.project_id
-         WHERE t.project_id = ?1 AND lower(t.repo) = lower(trim(p.repo)) ORDER BY t.at DESC, t.name DESC LIMIT ?2",
-            crate::sql::Dialect::of(c).json_text("r.data", "tag")
+         WHERE t.project_id = ?1 AND lower(t.repo) = lower(trim(p.repo)) ORDER BY t.at DESC, t.name DESC LIMIT ?2"
         ),
         project_id,
-        limit
+        crate::github::TAGS_READ
     )
     .rows(c)
-    .await
-    .map(|v| {
-        v.into_iter().map(|r| -> anyhow::Result<_> {
-            let r = &r;
-            Ok(crate::github::RepoTag { name: r.get(0)?, at: r.get(1)?, title: r.get(2)? })
+    .await?;
+    rows.iter()
+        .map(|r| -> anyhow::Result<ProjectTag> {
+            let name: String = r.get(0)?;
+            let made_by_release: bool = r.get(3)?;
+            Ok(ProjectTag {
+                release: made_by_release || is_version(&name),
+                tag: crate::github::RepoTag { name, at: r.get(1)?, title: r.get(2)? },
+                milestone: r.get(4)?,
+            })
         })
-    })?
-    .collect::<Result<_, _>>()?;
-    Ok((tags, total))
+        .collect()
 }
 
 /// Every PR the release waits for is merged.
@@ -707,6 +722,16 @@ pub async fn import(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn versions_are_releases_and_milestone_tags_are_not() {
+        for v in ["v0.1.0", "0.4.1", "v0.0.12-m10", "V2.0", "1.0.0+build.5", "v0.0.11-p9-ui.1"] {
+            assert!(is_version(v), "{v}");
+        }
+        for t in ["m20", "p11", "a9", "v1", "release-1.0", "v1.x", "1.", "v.1.2", ""] {
+            assert!(!is_version(t), "{t}");
+        }
+    }
     use crate::db::Db;
 
     #[test]
