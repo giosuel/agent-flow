@@ -404,7 +404,8 @@ impl FlowMcp {
     }
 
     #[tool(description = "What happened in your project since you last checked that you didn't do yourself: \
-        the owner's answers (and the decisions they made), button presses, messages, feedback. Marks them read; the \
+        the owner's answers (and the decisions they made), button presses, messages, feedback, and handbook changes \
+        with the sections they changed (the owner's rules: follow them from then on). Marks them read; the \
         replies of your other write calls carry the same news as it comes. again: \"1h\" shows what came in the last \
         hour once more, read or not. Also see `flow wait` to block until something happens.")]
     async fn since_last_check(
@@ -428,11 +429,10 @@ impl FlowMcp {
                     None => crate::waiting::read_news(c, project.id, &project.slug).await?,
                 };
                 let more = events.len() as i64 == crate::waiting::UNREAD_PAGE;
-                let list: Vec<Value> = events
-                    .iter()
-                    .map(|e| json!({"at": crate::util::fmt_utc(e.at), "record": e.record, "what": e.summary, "by": e.actor}))
-                    .collect();
-                Ok(Outcome::new(json!({"events": list, "more": more})).summary(format!("since_last_check: {} events", events.len())).project(project.slug))
+                let list = crate::waiting::news_list(c, &events).await?;
+                Ok(Outcome::new(json!({"events": list, "more": more}))
+                    .summary(format!("since_last_check: {} events", events.len()))
+                    .project(project.slug))
             })
             .await;
         self.finish(&actor, "since_last_check", Action::Read, outcome).await

@@ -135,7 +135,7 @@ impl FlowMcp {
                     crate::projects::seen(c, *project_id).await?;
                     if carry {
                         let news = crate::waiting::read_news(c, *project_id, slug).await?;
-                        Ok((0, news.iter().map(crate::waiting::news_json).collect::<Vec<_>>()))
+                        Ok((0, crate::waiting::news_list(c, &news).await?))
                     } else {
                         Ok((crate::waiting::unread_count(c, *project_id, slug).await?, Vec::new()))
                     }

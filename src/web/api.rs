@@ -106,15 +106,16 @@ async fn news(
     };
     let result = state
         .db
-        .run(async move |c| match q.again {
-            Some(min) if min > 0 => waiting::news_again(c, project_id, &slug, min * 60_000).await,
-            _ => waiting::read_news(c, project_id, &slug).await,
+        .run(async move |c| {
+            let events = match q.again {
+                Some(min) if min > 0 => waiting::news_again(c, project_id, &slug, min * 60_000).await?,
+                _ => waiting::read_news(c, project_id, &slug).await?,
+            };
+            waiting::news_list(c, &events).await
         })
         .await;
     match result {
-        Ok(events) => {
-            Json(json!({"events": events.iter().map(waiting::news_json).collect::<Vec<_>>()})).into_response()
-        }
+        Ok(events) => Json(json!({"events": events})).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("{e:#}")}))).into_response(),
     }
 }

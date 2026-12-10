@@ -602,7 +602,14 @@ pub fn news(config_path: &Path, args: ClientArgs, again: Option<String>) -> anyh
         }
         None => "/api/news".to_owned(),
     };
-    let res = match Client::for_hook(config_path, &args).and_then(|c| c.get(&path)) {
+    let client = match Client::for_hook(config_path, &args) {
+        Ok(c) => c,
+        Err(e) => {
+            println!("{}", unreachable_text(&e, "the news since you last looked"));
+            return Ok(());
+        }
+    };
+    let res = match client.get(&path) {
         Ok(r) => r,
         Err(e) => {
             println!("{}", unreachable_text(&e, "the news since you last looked"));
@@ -614,11 +621,39 @@ pub fn news(config_path: &Path, args: ClientArgs, again: Option<String>) -> anyh
         return Ok(());
     }
     println!("AgentFlow news for you ({}):", events.len());
-    for e in events {
-        let s = |k: &str| e.get(k).and_then(|v| v.as_str()).unwrap_or("").to_owned();
-        println!("- {} UTC  {}  (by {})", s("at"), s("what"), s("by"));
+    for e in &events {
+        print!("{}", news_line(e));
+    }
+    // A handbook change: this machine's copy follows, for the sessions that start after it.
+    if events.iter().any(|e| e.get("handbook").is_some())
+        && let Err(e) = sync_handbook(&client)
+    {
+        println!("(The local handbook copy couldn't be refreshed: {e:#}; `flow handbook sync` tries again.)");
     }
     Ok(())
+}
+
+/// One news item as `flow news` prints it; a handbook change with the sections it changed, since
+/// a running session loaded the handbook when it started and hasn't seen them (D-320).
+pub fn news_line(e: &serde_json::Value) -> String {
+    let s = |k: &str| e.get(k).and_then(|v| v.as_str()).unwrap_or("").to_owned();
+    let mut out = format!("- {} UTC  {}  (by {})\n", s("at"), s("what"), s("by"));
+    let Some(h) = e.get("handbook") else { return out };
+    let file = h.get("file").and_then(|v| v.as_str()).unwrap_or("");
+    out.push_str(&format!("  The owner's rules changed: follow them from now on. {file}, as it reads now:\n"));
+    for sec in h.get("sections").and_then(|v| v.as_array()).into_iter().flatten() {
+        let title = sec.get("section").and_then(|v| v.as_str()).unwrap_or("");
+        if sec.get("removed").is_some() {
+            out.push_str(&format!("  ## {title}: removed\n"));
+        } else if let Some(t) = sec.get("text").and_then(|v| v.as_str()) {
+            for line in t.lines() {
+                out.push_str(&format!("  | {line}\n"));
+            }
+        } else if let Some(r) = sec.get("read").and_then(|v| v.as_str()) {
+            out.push_str(&format!("  ## {title}: too long to show here; read it with {r}\n"));
+        }
+    }
+    out
 }
 
 pub fn wait(config_path: &Path, args: ClientArgs, record: Option<String>, minutes: u64) -> anyhow::Result<()> {

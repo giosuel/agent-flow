@@ -40,7 +40,7 @@ the same with every option.
 | Command | What it does |
 | --- | --- |
 | `flow hello` | The `hello` tool's reply as text, for a SessionStart hook (`--doc` and `--no-doc` split it to fit a hook's 10,000 characters). |
-| `flow news [--again 1h]` | What's new since the agent last read its news; nothing when there's none. For a hook before each prompt. |
+| `flow news [--again 1h]` | What's new since the agent last read its news; nothing when there's none. For a hook before each prompt. A handbook change comes with the sections it changed, and refreshes this machine's copy of the handbook. |
 | `flow wait [--record Q-12] [--minutes 480]` | Block until something happens in the project, print it and exit (2 on timeout). Run it in the background. |
 | `flow screenshot <file> --name N --category C` | Upload a screenshot: PNG, JPEG or WebP up to 10 MB. `--description`, `--record T-12`, `--design-url`, `--state`. |
 | `flow note <file> --name N --category C` | Hand in a file as a note, up to 25 MB. `--record`, `--resurface`, `--replaces N-6`. |

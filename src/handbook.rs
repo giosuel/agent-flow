@@ -428,9 +428,133 @@ fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, Vec<u8>)>) -> anyhow::Re
     Ok(())
 }
 
+// ---------------------------------------------------------------------------------------------
+// News: a running agent hears of a change. Sessions load the handbook when they start, so a long
+// one never saw a later edit (the owner, 2026-12-10, D-320: "could we implement this for any
+// handbook change? so agents get this in their last_checked_since message?").
+
+/// How much changed text one news item carries; past it, the sections are named, to read with
+/// `handbook_read`.
+pub const NEWS_TEXT: usize = 8 * 1024;
+
+/// The projects whose agents hear of a change: every one that isn't archived, or, with
+/// `applies_to`, those named by slug or by a machine their agent works on (where it last said
+/// hello, else the project's machine). A name that matches nothing is refused, so a typo can't
+/// quietly tell nobody.
+pub async fn audience(c: &mut Conn, applies_to: &[String]) -> anyhow::Result<Vec<i64>> {
+    let projects: Vec<_> = crate::projects::list(c).await?.into_iter().filter(|p| p.status != "archived").collect();
+    let names: Vec<String> = applies_to.iter().map(|n| n.trim().to_lowercase()).filter(|n| !n.is_empty()).collect();
+    if names.is_empty() {
+        return Ok(projects.iter().map(|p| p.id).collect());
+    }
+    let machine = |p: &crate::projects::Project| {
+        if p.agent.machine.is_empty() { p.machine.to_lowercase() } else { p.agent.machine.to_lowercase() }
+    };
+    for n in &names {
+        if !projects.iter().any(|p| p.slug.to_lowercase() == *n || machine(p) == *n) {
+            let mut machines: Vec<String> = projects.iter().map(machine).filter(|m| !m.is_empty()).collect();
+            machines.sort();
+            machines.dedup();
+            bail!(
+                "applies_to: no project or machine is called {n:?} (projects: {}; machines: {})",
+                projects.iter().map(|p| p.slug.as_str()).collect::<Vec<_>>().join(", "),
+                machines.join(", ")
+            );
+        }
+    }
+    Ok(projects
+        .iter()
+        .filter(|p| names.iter().any(|n| p.slug.to_lowercase() == *n || machine(p) == *n))
+        .map(|p| p.id)
+        .collect())
+}
+
+/// Tells the agents of `projects` that `path` changed in revision `rev`: one news item each,
+/// and one without a project for the Dashboard's activity (which shows a change once, not once
+/// per project). Returns how many projects were told.
+pub async fn announce(
+    c: &mut Conn,
+    projects: &[i64],
+    path: &str,
+    rev: i64,
+    what: &str,
+    author: &str,
+    applies_to: &[String],
+) -> anyhow::Result<usize> {
+    let about = format!("handbook:{path}@{rev}");
+    let only = match applies_to.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect::<Vec<_>>() {
+        v if v.is_empty() => String::new(),
+        v => format!("; for {}", v.join(", ")),
+    };
+    let summary = format!("Handbook {path} changed: {what} (rev {rev}{only})");
+    for &p in projects {
+        crate::records::event_about(c, Some(p), "handbook", &summary, author, &about).await?;
+    }
+    crate::records::event_about(c, None, "handbook", &summary, author, &about).await?;
+    Ok(projects.len())
+}
+
+/// What changed from `old` to `new`, by `##` section: each section added or changed with its new
+/// text, each removed one with None.
+pub fn changed(old: &str, new: &str) -> Vec<(String, Option<String>)> {
+    let (o, n) = (split(old), split(new));
+    let mut out: Vec<(String, Option<String>)> = n
+        .iter()
+        .filter(|s| !o.iter().any(|x| x.title == s.title && x.text.trim_end() == s.text.trim_end()))
+        .map(|s| (s.title.clone(), Some(s.text.trim_end().to_owned())))
+        .collect();
+    out.extend(o.iter().filter(|x| !n.iter().any(|s| s.title == x.title)).map(|x| (x.title.clone(), None)));
+    out
+}
+
+/// The news item's details for `about` ("handbook:OWNER.md@42"): the file, the revision, and
+/// the sections it changed with their new text, up to `NEWS_TEXT`.
+pub async fn notice(c: &mut Conn, about: &str) -> anyhow::Result<Option<serde_json::Value>> {
+    use serde_json::json;
+    let Some((path, rev)) = about.strip_prefix("handbook:").and_then(|r| r.rsplit_once('@')) else {
+        return Ok(None);
+    };
+    let Ok(rev) = rev.parse::<i64>() else { return Ok(None) };
+    let Some(new) = revision_text(c, path, rev).await? else { return Ok(None) };
+    let old: Option<String> =
+        q!("SELECT text FROM handbook_revs WHERE path = ?1 AND rev < ?2 ORDER BY rev DESC LIMIT 1", path, rev)
+            .opt_one(c)
+            .await?;
+    let mut left = NEWS_TEXT;
+    let sections: Vec<serde_json::Value> = changed(old.as_deref().unwrap_or(""), &new)
+        .into_iter()
+        .map(|(title, text)| match text {
+            None => json!({"section": title, "removed": true}),
+            Some(t) if t.len() <= left => {
+                left -= t.len();
+                json!({"section": title, "text": t})
+            }
+            Some(_) => {
+                json!({"section": title, "read": format!("handbook_read {{name: {path:?}, section: {title:?}}}")})
+            }
+        })
+        .collect();
+    Ok(Some(json!({"file": path, "rev": rev, "sections": sections})))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changed_names_the_sections_added_changed_and_removed() {
+        let old = "# H\n\nIntro.\n\n## Ports\n\nAny.\n\n## Disk\n\n193 GB\n";
+        let new = "# H\n\nIntro.\n\n## Ports\n\nOnly 10.0.8.1.\n\n## Memory\n\n6G cap\n";
+        assert_eq!(
+            changed(old, new),
+            [
+                ("Ports".to_owned(), Some("## Ports\n\nOnly 10.0.8.1.".to_owned())),
+                ("Memory".to_owned(), Some("## Memory\n\n6G cap".to_owned())),
+                ("Disk".to_owned(), None),
+            ]
+        );
+        assert!(changed(old, old).is_empty());
+    }
 
     const TEXT: &str = "# MACHINE\n\nIntro.\n\n## The machine\n\n- 8 cores\n\n```sh\n## not a heading\n```\n\n## Ports\n\nUse 10.0.8.1.\n";
 
