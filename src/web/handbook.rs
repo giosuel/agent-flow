@@ -442,7 +442,12 @@ async fn save(
                 w => w,
             };
             match handbook::save(c, &form.f, &cur.version(), &text, &who, &what).await {
-                Ok(rev) => Ok(Saved::Done(rev, what, taken.join(", "))),
+                Ok(rev) => {
+                    // Every project's agent hears of the owner's edit (D-320).
+                    let everyone = handbook::audience(c, &[]).await?;
+                    handbook::announce(c, &everyone, &form.f, rev, &what, &who, &[]).await?;
+                    Ok(Saved::Done(rev, what, taken.join(", ")))
+                }
                 Err(handbook::SaveError::Unchanged) => Ok(Saved::Same),
                 Err(e) => {
                     tracing::warn!("saving {}: {e:#}", form.f);

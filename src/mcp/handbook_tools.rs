@@ -34,8 +34,14 @@ pub struct EditArg {
     pub section: Option<String>,
     /// The new text (Markdown). For a section, its heading line included. Empty removes the file.
     pub text: String,
-    /// What changed, in a few words, for the history.
+    /// What changed, in a few words, for the history and the agents' news.
     pub what: String,
+    /// Who it's for: project slugs or machine names (where a project's agent works). Every
+    /// project's agent if left out.
+    #[serde(default)]
+    pub applies_to: Vec<String>,
+    /// false: no news for the agents (a typo or wording fix). Default true.
+    pub notify: Option<bool>,
 }
 
 #[tool_router(router = handbook_tools, vis = "pub(super)")]
@@ -98,7 +104,9 @@ impl FlowMcp {
 
     #[tool(description = "The consultant only: change a handbook file, or one section of it, as a new revision. \
         Give the version `handbook_read` returned; an edit over a newer one is refused (read again and redo it). \
-        AgentFlow keeps every revision, and every machine's copy follows. No git, no pull requests.")]
+        AgentFlow keeps every revision, and every machine's copy follows. No git, no pull requests. Every \
+        project's agent hears of the edit in its news, with the sections it changed and their new text: \
+        `applies_to` narrows that to projects or machines, `notify: false` skips it (typo fixes).")]
     async fn handbook_edit(
         &self,
         Extension(parts): Extension<Parts>,
@@ -120,6 +128,9 @@ impl FlowMcp {
                 if what.is_empty() {
                     anyhow::bail!("say in a few words what changed (what)");
                 }
+                // Who hears of it, worked out first: a name that matches nothing refuses the edit.
+                let notify = p.notify != Some(false);
+                let told = if notify { handbook::audience(c, &p.applies_to).await? } else { Vec::new() };
                 let content = match &p.section {
                     Some(s) => {
                         let g = handbook::read(c, &name).await?;
@@ -129,11 +140,15 @@ impl FlowMcp {
                     None => p.text.clone(),
                 };
                 let rev = handbook::save(c, &name, p.version.trim(), &content, &author, what).await.map_err(anyhow::Error::from)?;
+                if notify {
+                    handbook::announce(c, &told, &name, rev, what, &author, &p.applies_to).await?;
+                }
                 if let Err(e) = handbook::mirror(c, &data).await {
                     tracing::warn!("writing out the handbook: {e:#}");
                 }
                 let version = handbook::read(c, &name).await.map(|g| g.version()).unwrap_or_default();
-                Ok(Outcome::new(json!({"name": name, "rev": rev, "version": version}))
+                let news = if notify { format!("news for {} projects' agents", told.len()) } else { "no news (notify: false)".to_owned() };
+                Ok(Outcome::new(json!({"name": name, "rev": rev, "version": version, "told": news}))
                     .summary(format!("handbook {name}: {what} (rev {rev})")))
             })
             .await;

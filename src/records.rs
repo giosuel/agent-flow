@@ -1026,6 +1026,28 @@ pub async fn event(
     .await
 }
 
+/// An event about something that isn't a record (`about`, e.g. "handbook:OWNER.md@42").
+pub async fn event_about(
+    c: &mut Conn,
+    project_id: Option<i64>,
+    kind: &str,
+    summary: &str,
+    actor: &str,
+    about: &str,
+) -> anyhow::Result<i64> {
+    q!(
+        "INSERT INTO events (at, project_id, kind, summary, actor, about) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        now_ms(),
+        project_id,
+        kind,
+        summary,
+        actor,
+        about
+    )
+    .insert_keyed(c, "seq")
+    .await
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Event {
     pub seq: i64,
@@ -1035,6 +1057,8 @@ pub struct Event {
     pub kind: String,
     pub summary: String,
     pub actor: String,
+    /// What it is about when that isn't a record: "handbook:OWNER.md@42".
+    pub about: Option<String>,
 }
 
 /// Events in one project after `after_seq` that `actor` didn't cause, oldest first.
@@ -1046,7 +1070,7 @@ pub async fn events_by_others(
     limit: i64,
 ) -> anyhow::Result<Vec<Event>> {
     let rows = q!(
-        "SELECT e.seq, e.at, p.slug, r.kind, r.number, e.kind, e.summary, e.actor
+        "SELECT e.seq, e.at, p.slug, r.kind, r.number, e.kind, e.summary, e.actor, e.about
          FROM events e LEFT JOIN projects p ON p.id = e.project_id LEFT JOIN records r ON r.id = e.record_id
          WHERE e.project_id = ?1 AND e.seq > ?2 AND e.actor != ?3 ORDER BY e.seq LIMIT ?4",
         project_id,
@@ -1062,7 +1086,7 @@ pub async fn events_by_others(
 /// The newest events, newest first (the dashboard's activity, a project's history).
 pub async fn recent_events(c: &mut Conn, project_id: Option<i64>, limit: i64) -> anyhow::Result<Vec<Event>> {
     let rows = q!(
-        "SELECT e.seq, e.at, p.slug, r.kind, r.number, e.kind, e.summary, e.actor
+        "SELECT e.seq, e.at, p.slug, r.kind, r.number, e.kind, e.summary, e.actor, e.about
          FROM events e LEFT JOIN projects p ON p.id = e.project_id LEFT JOIN records r ON r.id = e.record_id
          WHERE (?1 IS NULL OR e.project_id = ?1) ORDER BY e.seq DESC LIMIT ?2",
         project_id,
@@ -1073,15 +1097,30 @@ pub async fn recent_events(c: &mut Conn, project_id: Option<i64>, limit: i64) ->
     rows.iter().map(event_from_row).collect()
 }
 
+/// A project's newest event of its own, for its line on the Projects page: a handbook change is
+/// news for every project at once, so it isn't one.
+pub async fn last_own_event(c: &mut Conn, project_id: i64) -> anyhow::Result<Option<Event>> {
+    let rows = q!(
+        "SELECT e.seq, e.at, p.slug, r.kind, r.number, e.kind, e.summary, e.actor, e.about
+         FROM events e LEFT JOIN projects p ON p.id = e.project_id LEFT JOIN records r ON r.id = e.record_id
+         WHERE e.project_id = ?1 AND e.kind != 'handbook' ORDER BY e.seq DESC LIMIT 1",
+        project_id
+    )
+    .rows(c)
+    .await?;
+    rows.iter().map(event_from_row).next().transpose()
+}
+
 /// The newest events but those of the `skip` kinds and of archived projects, newest first (the
 /// Dashboard's activity): left out before the limit, so a burst of them can't crowd out the rest.
 pub async fn recent_news(c: &mut Conn, skip: &[&str], limit: i64) -> anyhow::Result<Vec<Event>> {
     let marks = sql::list(1, skip.len());
     let filter = if skip.is_empty() { String::new() } else { format!("e.kind NOT IN ({marks}) AND ") };
     let rows = Q::new(format!(
-        "SELECT e.seq, e.at, p.slug, r.kind, r.number, e.kind, e.summary, e.actor
+        "SELECT e.seq, e.at, p.slug, r.kind, r.number, e.kind, e.summary, e.actor, e.about
          FROM events e LEFT JOIN projects p ON p.id = e.project_id LEFT JOIN records r ON r.id = e.record_id
-         WHERE {filter}coalesce(p.status, '') != 'archived' ORDER BY e.seq DESC LIMIT {limit}"
+         WHERE {filter}coalesce(p.status, '') != 'archived'
+         AND NOT (e.kind = 'handbook' AND e.project_id IS NOT NULL) ORDER BY e.seq DESC LIMIT {limit}"
     ))
     .bind_all(skip.iter().copied())
     .rows(c)
@@ -1098,7 +1137,7 @@ pub async fn events_by_others_since(
     limit: i64,
 ) -> anyhow::Result<Vec<Event>> {
     let rows = q!(
-        "SELECT e.seq, e.at, p.slug, r.kind, r.number, e.kind, e.summary, e.actor
+        "SELECT e.seq, e.at, p.slug, r.kind, r.number, e.kind, e.summary, e.actor, e.about
          FROM events e LEFT JOIN projects p ON p.id = e.project_id LEFT JOIN records r ON r.id = e.record_id
          WHERE e.project_id = ?1 AND e.at >= ?2 AND e.actor != ?3 ORDER BY e.seq LIMIT ?4",
         project_id,
@@ -1119,7 +1158,16 @@ fn event_from_row(r: &Row) -> anyhow::Result<Event> {
         (Some(p), Some(k), Some(n)) => Some(format!("{p}/{}-{n}", k.prefix())),
         _ => None,
     };
-    Ok(Event { seq: r.get(0)?, at: r.get(1)?, project, record, kind: r.get(5)?, summary: r.get(6)?, actor: r.get(7)? })
+    Ok(Event {
+        seq: r.get(0)?,
+        at: r.get(1)?,
+        project,
+        record,
+        kind: r.get(5)?,
+        summary: r.get(6)?,
+        actor: r.get(7)?,
+        about: r.get(8)?,
+    })
 }
 
 #[cfg(test)]

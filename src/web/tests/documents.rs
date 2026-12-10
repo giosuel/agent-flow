@@ -672,3 +672,107 @@ async fn screenshots_are_uploaded_shown_and_linked() {
     let page = get("/p/vinculum/S-3".into()).await.text().await.unwrap();
     assert!(page.contains("https://claude.ai/artifact/abc"), "{page}");
 }
+
+#[tokio::test]
+async fn a_handbook_change_is_news_for_the_agents_it_applies_to() {
+    let s = TestServer::start().await;
+    let vin = s.token(TokenKind::Project, Some("vinculum")).await;
+    let vsess = mcp_session(&s, &vin).await;
+    let lit = s.token(TokenKind::Project, Some("lituus")).await;
+    let lsess = mcp_session(&s, &lit).await;
+    // Lituus's agent works on HEADQUARTERS.
+    s.db.run(async |c| q!("UPDATE projects SET agent_machine = 'HEADQUARTERS' WHERE slug = 'lituus'").exec(c).await)
+        .await
+        .unwrap();
+    // Both start reading now.
+    for (t, ss) in [(&vin, &vsess), (&lit, &lsess)] {
+        mcp_tool(&s, t, ss, "since_last_check", json!({})).await;
+    }
+    let news = async |t: &str, ss: &str| {
+        let (_, r) = mcp_tool(&s, t, ss, "since_last_check", json!({})).await;
+        r["events"].as_array().unwrap().iter().filter(|e| e.get("handbook").is_some()).cloned().collect::<Vec<_>>()
+    };
+    let admin = s.token(TokenKind::Admin, None).await;
+    let asess = mcp_session(&s, &admin).await;
+    let edit = async |args: Value| {
+        let (_, read) = mcp_tool(&s, &admin, &asess, "handbook_read", json!({"name": "MACHINE.md"})).await;
+        let mut a = args;
+        a["name"] = json!("MACHINE.md");
+        a["version"] = read["version"].clone();
+        mcp_tool(&s, &admin, &asess, "handbook_edit", a).await
+    };
+
+    // For everyone: each agent hears of it, with the section as it reads now.
+    let (ok, r) =
+        edit(json!({"section": "Ports", "text": "## Ports\n\nOnly 10.0.8.1.", "what": "Ports: only WireGuard"})).await;
+    assert!(ok && r["told"] == "news for 2 projects' agents", "{r}");
+    for (t, ss) in [(&vin, &vsess), (&lit, &lsess)] {
+        let n = news(t, ss).await;
+        assert_eq!(n.len(), 1, "{n:?}");
+        assert_eq!(n[0]["what"], "Handbook MACHINE.md changed: Ports: only WireGuard (rev 2)");
+        assert_eq!(
+            n[0]["handbook"],
+            json!({"file": "MACHINE.md", "rev": 2, "sections": [{"section": "Ports", "text": "## Ports\n\nOnly 10.0.8.1."}]})
+        );
+    }
+    // For one machine, or one project: only that agent.
+    let (ok, r) = edit(json!({"section": "Ports", "text": "## Ports\n\nOnly 10.0.8.1, never 0.0.0.0.", "what": "no 0.0.0.0", "applies_to": ["headquarters"]})).await;
+    assert!(ok && r["told"] == "news for 1 projects' agents", "{r}");
+    assert!(news(&vin, &vsess).await.is_empty());
+    assert_eq!(
+        news(&lit, &lsess).await[0]["what"],
+        "Handbook MACHINE.md changed: no 0.0.0.0 (rev 3; for headquarters)"
+    );
+    // A name that matches nothing refuses the edit, so nobody is quietly left out.
+    let (ok, err) =
+        edit(json!({"section": "Ports", "text": "## Ports\n\nx", "what": "x", "applies_to": ["vinculm"]})).await;
+    assert!(!ok && err.as_str().unwrap().contains("no project or machine is called \"vinculm\""), "{err}");
+    // A typo fix tells nobody.
+    let (ok, r) = edit(json!({"section": "Ports", "text": "## Ports\n\nOnly 10.0.8.1; never 0.0.0.0.", "what": "typo", "notify": false})).await;
+    assert!(ok && r["rev"] == 4 && r["told"] == "no news (notify: false)", "{r}");
+    assert!(news(&vin, &vsess).await.is_empty() && news(&lit, &lsess).await.is_empty());
+
+    // The owner's edit on the page is news for everyone, also through `flow news`.
+    let cookie = s.owner_cookie().await;
+    let res = s
+        .http
+        .post(s.url("/handbook"))
+        .header(COOKIE, &cookie)
+        .header(ORIGIN, &s.base)
+        .form(&[("f", "MACHINE.md"), ("base_rev", "4"), ("text", "# MACHINE\n\nThe server, viber.\n")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.headers()[LOCATION], "/handbook?f=MACHINE.md&saved=5");
+    let flow: Value = s.http.get(s.url("/api/news")).bearer_auth(&vin).send().await.unwrap().json().await.unwrap();
+    let h = &flow["events"][0]["handbook"];
+    assert_eq!(
+        h["sections"],
+        json!([{"section": "Introduction", "text": "# MACHINE\n\nThe server, viber."}, {"section": "Ports", "removed": true}]),
+        "{flow}"
+    );
+    let printed = crate::cli::news_line(&flow["events"][0]);
+    assert!(
+        printed.contains("follow them from now on")
+            && printed.contains("  | The server, viber.")
+            && printed.contains("## Ports: removed"),
+        "{printed}"
+    );
+    assert_eq!(news(&lit, &lsess).await.len(), 1);
+
+    // The Dashboard's activity shows each change once, not once per project; a project's line
+    // on Projects shows its own last event, not the handbook's.
+    let (once, last) =
+        s.db.run(async |c| {
+            let n = crate::records::recent_news(c, &[], 100).await?;
+            let p = crate::projects::get(c, "vinculum").await?.unwrap().id;
+            Ok((
+                n.iter().filter(|e| e.kind == "handbook").count(),
+                crate::records::last_own_event(c, p).await?.map(|e| e.kind),
+            ))
+        })
+        .await
+        .unwrap();
+    assert_eq!(once, 3);
+    assert_ne!(last.as_deref(), Some("handbook"));
+}

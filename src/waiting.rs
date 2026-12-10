@@ -207,6 +207,23 @@ pub fn news_json(e: &Event) -> serde_json::Value {
     serde_json::json!({"at": crate::util::fmt_utc(e.at), "record": e.record, "what": e.summary, "by": e.actor})
 }
 
+/// News as it's handed out: each event as `news_json`, and a handbook change with what it
+/// changed (`handbook`: the file, the revision, its sections and their new text).
+pub async fn news_list(conn: &mut Conn, events: &[Event]) -> anyhow::Result<Vec<serde_json::Value>> {
+    let mut out = Vec::with_capacity(events.len());
+    for e in events {
+        let mut j = news_json(e);
+        if e.kind == "handbook"
+            && let Some(about) = &e.about
+            && let Some(n) = crate::handbook::notice(conn, about).await?
+        {
+            j["handbook"] = n;
+        }
+        out.push(j);
+    }
+    Ok(out)
+}
+
 /// How many unread events there are, without a cap.
 pub async fn unread_count(conn: &mut Conn, project_id: i64, slug: &str) -> anyhow::Result<i64> {
     let after = cursor(conn, project_id).await?;

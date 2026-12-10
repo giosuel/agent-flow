@@ -24,8 +24,8 @@ are, news and notes, without the document. Takes `session`, `machine`, `model`, 
 
 ### `since_last_check`
 What happened in the project since you last checked that you didn't do yourself: the owner's
-answers and decisions, button presses, messages, feedback. Marks them read. `again: "1h"` shows the
-last hour again.
+answers and decisions, button presses, messages, feedback, and handbook changes. Marks them read.
+`again: "1h"` shows the last hour again.
 
 ### `whoami`
 Who AgentFlow thinks you are: project, the token's kind, the server version.
@@ -224,3 +224,11 @@ stack. Questions go through `ask_question`.
 The owner's handbook: how they work, the machine, procedures. `handbook` lists its files and
 sections; `handbook_read` reads one, or one section, with its version. Only the consultant edits it
 (`handbook_edit`, with that version), and every edit is a revision.
+
+Every edit, the consultant's and the owner's on the Handbook page, is news for each project's
+agent: a session loads the handbook when it starts, so a long one would otherwise never see it. The
+news item names the file and the revision and carries the sections it changed with their new text
+(past 8 KB it names them, to read with `handbook_read`). `handbook_edit` takes `applies_to`, a list
+of project slugs or machine names (where a project's agent works), to tell only those agents, and
+`notify: false` for a typo fix that's no news. A name in `applies_to` that matches nothing refuses
+the edit.

@@ -532,9 +532,8 @@ async fn list(
                 if to_test > 0 {
                     waits.push((super::tone::tone("to test"), format!("{to_test} to test")));
                 }
-                let last = records::recent_events(c, Some(p.id), 1)
+                let last = records::last_own_event(c, p.id)
                     .await?
-                    .first()
                     .map(|e| format!("{} · {}", e.summary, crate::util::ago(e.at, now)))
                     .unwrap_or_default();
                 let week = crate::usage::project_days(c, p.id, &week_days).await?;
