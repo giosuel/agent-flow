@@ -13,11 +13,11 @@
 {% if passkeys %}
 <button class="btn wide" id="passkey-signin" type="button">Sign in with a passkey</button>
 <p class="notice" id="passkey-status" role="status" hidden></p>
-<p class="sub">New device, or lost every passkey? Sign in on a device you have and make a link in Settings › Passkeys, or ask the admin; on the server, <code>sudo flow server add-device</code> prints one.</p>
+<p class="sub">New device, or lost every passkey? Sign in on a device you have and make a link in Settings › Passkeys, or ask the admin; on the server, <code>{{ crate::web::admin_socket::sudo_flow() }} server add-device</code> prints one.</p>
 {% else %}
 {% if passkey_elsewhere %}<p class="notice">{{ crate::web::icons::icon("info")|safe }}<span>Passkeys work only at AgentFlow's https address, not on this one.</span></p>{% endif %}
 <p class="sub">To sign in on a new device, run this on the server and open the link it prints:</p>
-<pre class="cmd mono">sudo flow server add-device</pre>
+<pre class="cmd mono">{{ crate::web::admin_socket::sudo_flow() }} server add-device</pre>
 {% endif %}
 {% endif %}
 {% endblock %}

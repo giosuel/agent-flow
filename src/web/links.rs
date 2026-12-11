@@ -150,7 +150,8 @@ async fn redeem(
                 }
                 (None, None) => people::create(&mut tx, true, None, handle).await?,
                 _ => anyhow::bail!(
-                    "this setup link was made before the admin changed; run `sudo flow server setup` again for a new one"
+                    "this setup link was made before the admin changed; run `{} server setup` again for a new one",
+                    super::admin_socket::sudo_flow()
                 ),
             };
             q!(
@@ -220,12 +221,15 @@ async fn log_use(state: &AppState, kind: &str, person: Option<i64>, ip: &str, ok
 }
 
 fn gone(kind: &str) -> Response {
+    let sudo_flow = super::admin_socket::sudo_flow();
     let hint = match kind {
-        purpose::INVITE => "Ask the admin for a new invite.",
+        purpose::INVITE => "Ask the admin for a new invite.".to_owned(),
         purpose::DEVICE => {
-            "Make a new one in Settings › Passkeys on a signed-in device, or with `sudo flow server add-device`."
+            format!(
+                "Make a new one in Settings › Passkeys on a signed-in device, or with `{sudo_flow} server add-device`."
+            )
         }
-        _ => "Run `sudo flow server setup` on the server for a new one.",
+        _ => format!("Run `{sudo_flow} server setup` on the server for a new one."),
     };
     (StatusCode::GONE, format!("This link has expired or was already used. {hint}")).into_response()
 }

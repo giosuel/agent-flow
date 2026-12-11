@@ -12,7 +12,10 @@ Restart=always
 RestartSec=5
 Environment=RUST_LOG=agentflow=info,warn
 NoNewPrivileges=yes
-PrivateTmp=yes
+# No PrivateTmp, ProtectSystem or other Private*/Protect* sandboxing here: in a user service,
+# systemd gets them from a user namespace that maps only this user, and root then shows up on the
+# admin socket as nobody (uid 65534), so `sudo flow server add-device` is refused (2026-12-11).
+# The system install's unit (packaging/system/) keeps them.
 UMask=0077
 
 [Install]
