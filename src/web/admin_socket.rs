@@ -41,7 +41,7 @@ async fn listen(state: &AppState, path: &Path, beat: &crate::background::Beat) -
     claim(path)?;
     let listener = UnixListener::bind(path)?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    tracing::info!("admin socket at {} (sudo flow server setup)", path.display());
+    tracing::info!("admin socket at {} ({} server setup)", path.display(), sudo_flow());
     let me = rustix::process::geteuid().as_raw();
     beat.round();
     loop {
@@ -74,7 +74,14 @@ async fn handle(state: &AppState, mut stream: UnixStream, me: u32) -> anyhow::Re
     if uid != 0 {
         let e = Entry::new(&Actor::Anonymous, Via::Cli, Action::Denied, format!("admin socket: refused uid {uid}"));
         activity::write(&state.db, e).await;
-        stream.write_all(b"{\"error\":\"only root may ask: run it with sudo\"}\n").await?;
+        let uid_map = std::fs::read_to_string("/proc/self/uid_map").unwrap_or_default();
+        let error = if uid == overflow_uid() && partial_user_namespace(&uid_map) {
+            tracing::warn!("admin socket: {NAMESPACED}");
+            NAMESPACED.to_owned()
+        } else {
+            "only root may ask: run it with sudo".to_owned()
+        };
+        stream.write_all(format!("{}\n", json!({"error": error})).as_bytes()).await?;
         return Ok(());
     }
     let (read, mut write) = stream.split();
@@ -88,6 +95,42 @@ async fn handle(state: &AppState, mut stream: UnixStream, me: u32) -> anyhow::Re
     };
     write.write_all(format!("{reply}\n").as_bytes()).await?;
     Ok(())
+}
+
+/// Why root is refused when the server runs in a user namespace of its own.
+const NAMESPACED: &str = "this server runs in a user namespace that maps only its own user, so root arrives as \
+     nobody and can't be told apart from anyone else. Its systemd user unit has PrivateTmp, ProtectSystem or other \
+     Private*/Protect* sandboxing, which systemd gives a user service that way: remove those lines (AgentFlow's \
+     packaging/agentflow.service has none), then `systemctl --user daemon-reload` and restart it";
+
+/// The uid that stands for any user a namespace doesn't map (65534 unless changed).
+fn overflow_uid() -> u32 {
+    std::fs::read_to_string("/proc/sys/kernel/overflowuid").ok().and_then(|s| s.trim().parse().ok()).unwrap_or(65534)
+}
+
+/// Whether `/proc/self/uid_map` maps fewer than every uid: systemd gives a user service such a
+/// namespace for PrivateTmp and the like, and root's peer uid then reads as the overflow uid. On
+/// 2026-12-11 that refused `sudo flow server add-device` on live with "run it with sudo".
+fn partial_user_namespace(uid_map: &str) -> bool {
+    !uid_map.lines().any(|l| l.split_whitespace().eq(["0", "0", "4294967295"]))
+}
+
+/// The command to give for `flow server …`: `sudo flow`, or flow's full path when it isn't in a
+/// folder sudo searches (its usual `secure_path`). A user install keeps flow in `~/.local/bin`,
+/// where `sudo flow` isn't found (2026-12-11).
+pub fn sudo_flow() -> &'static str {
+    static CMD: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    CMD.get_or_init(|| sudo_flow_in(std::env::current_exe().ok().as_deref().and_then(Path::parent)))
+}
+
+fn sudo_flow_in(dir: Option<&Path>) -> String {
+    const SUDO_PATH: [&str; 6] = ["/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin"];
+    match dir {
+        Some(d) if !SUDO_PATH.iter().any(|p| Path::new(p) == d) && d.join("flow").is_file() => {
+            format!("sudo {}", d.join("flow").display())
+        }
+        _ => "sudo flow".to_owned(),
+    }
 }
 
 /// Takes the socket's path for this server. Never another running server's: a test server started
@@ -234,7 +277,7 @@ pub async fn first_start_link(state: &AppState) {
     // Only when the server runs as its own user: otherwise its log is the agents' to read.
     if !none || state.config.agents_home.is_empty() {
         if none {
-            tracing::info!("Nobody is set up yet. Make the admin with a link from: sudo flow server setup");
+            tracing::info!("Nobody is set up yet. Make the admin with a link from: {} server setup", sudo_flow());
         }
         return;
     }
@@ -271,6 +314,44 @@ mod tests {
         std::fs::write(&path, "not a socket").unwrap();
         assert!(claim(&path).is_err(), "a file at that path stays");
         assert!(path.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_namespace_that_maps_only_some_users_is_recognised() {
+        assert!(!partial_user_namespace("         0          0 4294967295\n"), "the machine's own");
+        assert!(
+            partial_user_namespace("      1000       1000          1\n"),
+            "systemd's for a user service with PrivateTmp"
+        );
+        assert!(partial_user_namespace(""));
+    }
+
+    /// The user unit must leave the server in the machine's user namespace, or root can't use the
+    /// admin socket (2026-12-11): no Private*/Protect* sandboxing, which a user manager provides
+    /// through a namespace that maps only the user.
+    #[test]
+    fn the_user_unit_has_no_sandboxing_that_needs_a_user_namespace() {
+        let unit = include_str!("../../packaging/agentflow.service");
+        for line in unit.lines().map(str::trim).filter(|l| !l.starts_with('#')) {
+            let key = line.split('=').next().unwrap_or("");
+            let namespaced = key.starts_with("Private")
+                || key.starts_with("Protect")
+                || key.ends_with("Paths")
+                || ["TemporaryFileSystem", "RestrictNamespaces", "MountAPIVFS"].contains(&key);
+            assert!(!namespaced, "packaging/agentflow.service: {line}");
+        }
+    }
+
+    #[test]
+    fn flow_is_named_by_its_path_where_sudo_wouldnt_find_it() {
+        assert_eq!(sudo_flow_in(Some(Path::new("/usr/bin"))), "sudo flow");
+        assert_eq!(sudo_flow_in(None), "sudo flow");
+        let dir = std::env::temp_dir().join(format!("af-sudo-flow-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(sudo_flow_in(Some(&dir)), "sudo flow", "no flow next to it");
+        std::fs::write(dir.join("flow"), "").unwrap();
+        assert_eq!(sudo_flow_in(Some(&dir)), format!("sudo {}", dir.join("flow").display()));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

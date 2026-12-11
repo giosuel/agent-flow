@@ -532,7 +532,10 @@ async fn link_use(
         }
         let page = LoginPage::new(
             None,
-            Some("This link has expired or was already used. Run `sudo flow server add-device` on the server for a new one.".into()),
+            Some(format!(
+                "This link has expired or was already used. Run `{} server add-device` on the server for a new one.",
+                super::admin_socket::sudo_flow()
+            )),
         );
         return Ok((StatusCode::GONE, Html(page.render()?)).into_response());
     };

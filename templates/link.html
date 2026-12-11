@@ -8,7 +8,7 @@
 {% if !ok %}
 <h1>This link doesn't work any more</h1>
 <p class="notice bad" role="alert">{{ crate::web::icons::icon("alert")|safe }}<span>It has expired or was already used.</span></p>
-<p class="sub">{% if kind == "invite" %}Ask the admin for a new invite.{% else if kind == "device" %}Make a new one in Settings › Passkeys on a device that's signed in, or run <code>sudo flow server add-device</code> on the server.{% else %}Run <code>sudo flow server setup</code> on the server for a new one.{% endif %}</p>
+<p class="sub">{% if kind == "invite" %}Ask the admin for a new invite.{% else if kind == "device" %}Make a new one in Settings › Passkeys on a device that's signed in, or run <code>{{ crate::web::admin_socket::sudo_flow() }} server add-device</code> on the server.{% else %}Run <code>{{ crate::web::admin_socket::sudo_flow() }} server setup</code> on the server for a new one.{% endif %}</p>
 {% else %}
 {% if kind == "setup" %}
 <h1>Set up AgentFlow</h1>

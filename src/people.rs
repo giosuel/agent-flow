@@ -212,7 +212,10 @@ async fn cut_off(conn: &mut Conn, id: i64) -> anyhow::Result<usize> {
 pub async fn remove(conn: &mut Conn, id: i64) -> anyhow::Result<()> {
     let p = get(conn, id).await?.context("no such person")?;
     if p.admin {
-        bail!("the admin can't be removed; `sudo flow server setup` makes the admin anew");
+        bail!(
+            "the admin can't be removed; `{} server setup` makes the admin anew",
+            crate::web::admin_socket::sudo_flow()
+        );
     }
     q!("DELETE FROM passkeys WHERE person_id = ?1", id).exec(conn).await?;
     cut_off(conn, id).await?;
