@@ -241,12 +241,35 @@ pub async fn target_project(
         }
         Actor::Device { .. } | Actor::Owner { .. } => {
             if write {
-                anyhow::bail!("this token can only read");
+                anyhow::bail!(
+                    "this token can only read here; only files can be handed in with it (flow note|screenshot --project <slug>)"
+                );
             }
             crate::projects::require(conn, project.ok_or_else(|| anyhow::anyhow!("say which project"))?).await
         }
         Actor::Builder { .. } => anyhow::bail!("a builder's token is only for building"),
         Actor::Anonymous => anyhow::bail!("not signed in"),
+    }
+}
+
+/// The project a file is handed in to (`flow note`, `flow screenshot`). Like a write, except that
+/// people's machines (device tokens) may hand files in too, into the project they name: the
+/// owner hands in what they found on their own machines, e.g. a stack trace from HEADQUARTERS
+/// (2026-12-13, "when trying to upload a file from hq, i got this error"). Their other writes
+/// stay refused.
+pub async fn handin_project(
+    conn: &mut Conn,
+    actor: &Actor,
+    project: Option<&str>,
+) -> anyhow::Result<crate::projects::Project> {
+    match actor {
+        Actor::Device { .. } | Actor::Owner { .. } => {
+            let Some(p) = project.map(str::trim).filter(|p| !p.is_empty()) else {
+                anyhow::bail!("say which project it's for: --project <slug>");
+            };
+            crate::projects::require(conn, p).await
+        }
+        _ => target_project(conn, actor, project, true).await,
     }
 }
 

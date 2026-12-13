@@ -39,6 +39,9 @@ struct UploadQuery {
     /// A new version of this note's file, e.g. N-6.
     #[serde(default)]
     replaces: String,
+    /// The project it's for: needed from people's machines (device tokens), which hand files in
+    /// to any project; a project's token may name only its own.
+    project: Option<String>,
 }
 
 async fn upload(
@@ -47,6 +50,13 @@ async fn upload(
     Query(q): Query<UploadQuery>,
     body: Bytes,
 ) -> Response {
+    // A project's token naming another project: refused as that, before the file is looked at.
+    if let (Actor::Project { slug, .. }, Some(p)) = (&actor, q.project.as_deref().map(str::trim))
+        && !p.is_empty()
+        && p != slug
+    {
+        return json_error(StatusCode::FORBIDDEN, format!("your token can change only {slug}"));
+    }
     let name = q.name.split_whitespace().collect::<Vec<_>>().join(" ");
     if q.replaces.trim().is_empty() && (name.is_empty() || name.chars().count() > 120) {
         return json_error(StatusCode::BAD_REQUEST, "give it a name (up to 120 characters)");
@@ -98,7 +108,7 @@ async fn upload(
     let created = state
         .db
         .run(async move |c| {
-            let project = crate::mcp::target_project(c, &a, None, true).await?;
+            let project = crate::mcp::handin_project(c, &a, q.project.as_deref()).await?;
             let mut data = Map::new();
             if let Some(cat) = &category {
                 data.insert("category".into(), cat.clone().into());
