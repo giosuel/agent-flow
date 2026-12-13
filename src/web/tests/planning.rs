@@ -98,7 +98,7 @@ async fn a_question_without_options_is_answered_in_a_text_box() {
     mcp_tool(&s, &token, &sess, "ask_question", json!({"title": "Which port?"})).await;
     let cookie = s.owner_cookie().await;
     let overview = owner_page(&s, &cookie, "/p/vinculum").await;
-    assert!(overview.contains(r#"<textarea id="qw-Q-1" name="words" rows="4""#), "{overview}");
+    assert!(overview.contains("in your own words"), "{overview}");
     assert!(!overview.contains("No options"), "{overview}");
     let tab = owner_page(&s, &cookie, "/p/vinculum?tab=questions").await;
     assert!(tab.contains(r#"<textarea id="dqw-Q-1" name="words""#), "{tab}");

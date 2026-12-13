@@ -78,7 +78,7 @@ async fn the_overview_puts_questions_first_and_folds_closed_milestones() {
         json!({"title": "A or B?", "options": [{"title": "Take A"}, {"title": "Take B"}], "recommended": 2}),
     )
     .await;
-    // Five answers: the card shows three, the recommended fifth among them (D-234).
+    // Five answers.
     mcp_tool(
         &s,
         &token,
@@ -89,20 +89,40 @@ async fn the_overview_puts_questions_first_and_folds_closed_milestones() {
     .await;
     let cookie = s.owner_cookie().await;
     let page = s.http.get(s.url("/p/vinculum")).header(COOKIE, &cookie).send().await.unwrap().text().await.unwrap();
+    // Only the question, the whole card a link to it on the Questions tab, where it opens as a
+    // dialog (the owner, 2026-12-13, D-322: "lets remove the "answer" button and jjust make the
+    // whole card clickable").
+    assert!(page.contains("Waiting on you") && page.contains("A or B?") && page.contains("2 options"), "{page}");
+    assert!(page.contains("5 options") && !page.contains("Take A") && !page.contains("Opt one"), "{page}");
+    assert!(!page.contains("/Q-1/answer") && !page.contains("/Q-2/answer"), "no answering on the card: {page}");
     assert!(
-        page.contains("Waiting on you") && page.contains("Take A") && page.contains(r#"class="choice rec""#),
+        page.contains(r#"<article class="qc cardlink qc-more" aria-labelledby="qt-Q-1">"#)
+            && page
+                .contains(r#"<a class="cardlink-a" href="/p/vinculum?tab=questions&#38;open=Q-1#dq-Q-1">A or B?</a>"#),
         "{page}"
     );
+    let tab = s
+        .http
+        .get(s.url("/p/vinculum?tab=questions&open=Q-1"))
+        .header(COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        tab.contains(r#"<article class="qc" id="dq-Q-1" aria-labelledby="dqt-Q-1" data-q="Q-1">"#)
+            && tab.contains("Take A")
+            && tab.contains(r#"class="choice rec""#),
+        "{tab}"
+    );
+    // In the overview's order, newest first, so ‹ › in the dialog go the way its cards do.
+    assert!(tab.find(r#"id="dq-Q-2""#).unwrap() < tab.find(r#"id="dq-Q-1""#).unwrap(), "{tab}");
     assert!(page.contains("data-qpage") && page.contains(r#"<div class="pager" hidden>"#), "{page}");
     // On the amber island the pager is warm, not the greys made for dark cards.
     assert!(page.contains(r#"class="ibtn warn pg-prev""#) && page.contains(r#"class="ibtn warn qp-prev""#), "{page}");
     assert!(!page.contains(r#"class="ibtn qp-"#) && !page.contains(r#"class="ibtn pg-"#), "{page}");
-    assert!(page.contains("Opt one") && page.contains("Opt two") && page.contains("Opt five"), "{page}");
-    assert!(
-        !page.contains("Opt three") && !page.contains("Opt four") && page.contains("2 more, or your own"),
-        "{page}"
-    );
-    assert!(page.contains(r#"name="next" value="/p/vinculum?answered=Q-1""#), "{page}");
     // The overview has the milestone list in its own order, the one under way open (D-226).
     assert!(page.contains("1 done · 1 under way · 1 planned") && page.contains("Open in Plan"), "{page}");
     let (m1, m2, m3) = (page.find("Work M1").unwrap(), page.find("Work M2").unwrap(), page.find("Work M3").unwrap());

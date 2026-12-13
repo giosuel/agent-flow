@@ -1496,6 +1496,69 @@ const afPagerFocus = (had) => {
   document.addEventListener('af:content', (e) => all(e.detail));
 })();
 
+// A question as a dialog on the Questions tab (the owner, 2026-12-13, D-322): ?open=Q-3, which the
+// overview's cards link to. The card's own parts move into the dialog and back when it closes, so
+// its answer form is the one that's sent; ‹ › step to the other open questions, and the address
+// follows. Without scripts the link's #dq-Q-3 scrolls to the card.
+(() => {
+  const wire = (sec) => {
+    if (sec.dataset.qopenWired !== undefined) return;
+    sec.dataset.qopenWired = '';
+    const cards = () => [...sec.querySelectorAll('article.qc[data-q]')];
+    const address = (id) => {
+      const u = new URL(location.href);
+      if (id) u.searchParams.set('open', id); else u.searchParams.delete('open');
+      history.replaceState(history.state, '', u.pathname + u.search);
+    };
+    let d = null, card = null;
+    const wrap = document.createElement('div');
+    wrap.className = 'qdlg-q';
+    const pos = document.createElement('span');
+    pos.className = 'mono sub qdlg-pos';
+    const putBack = () => {
+      if (!card) return;
+      pos.remove();
+      card.append(...wrap.childNodes);
+      card = null;
+    };
+    const show = (c) => {
+      putBack();
+      card = c;
+      const all = cards(), i = all.indexOf(c);
+      d.title.textContent = c.querySelector('.qt').textContent.trim();
+      wrap.append(...c.childNodes);
+      pos.textContent = `${i + 1} of ${all.length}`;
+      (wrap.querySelector('.qh') || wrap).append(pos);
+      d.tools.querySelector('.qdlg-prev').disabled = i === 0;
+      d.tools.querySelector('.qdlg-next').disabled = i === all.length - 1;
+      address(c.dataset.q);
+    };
+    const step = async (by) => {
+      const all = cards(), to = all[all.indexOf(card) + by];
+      if (!to) return;
+      // An answer begun here is dropped only when the owner says so, and then not kept on the card.
+      if (!(await window.afDlg.ask(wrap))) return;
+      wrap.querySelectorAll('form').forEach((f) => f.reset());
+      show(to);
+    };
+    const open = (id) => {
+      const c = cards().find((x) => x.dataset.q === id);
+      if (!c) { address(null); return; }  // answered meanwhile: the tab as it is
+      d = window.afDlg.open({ size: 'md', cls: 'qdlg', closed: () => { putBack(); address(null); d = null; } });
+      d.tools.innerHTML = `<button type="button" class="ibtn qdlg-prev" aria-label="Earlier question">${icon('prev')}</button><button type="button" class="ibtn qdlg-next" aria-label="Next question">${icon('chevron')}</button>`;
+      d.tools.querySelector('.qdlg-prev').addEventListener('click', () => step(-1));
+      d.tools.querySelector('.qdlg-next').addEventListener('click', () => step(1));
+      d.body.append(wrap);
+      show(c);
+    };
+    const id = new URLSearchParams(location.search).get('open');
+    if (id) open(id);
+  };
+  const all = (root) => root && root.querySelectorAll && root.querySelectorAll('[data-qpage="cards"]').forEach(wire);
+  all(document);
+  document.addEventListener('af:content', (e) => all(e.detail));
+})();
+
 // A long table a page at a time (data-pager="10" on its card; the pager component, ui.html pager):
 // Earlier builds, Notes. Sorting starts again at page 1 of the new order.
 (() => {
