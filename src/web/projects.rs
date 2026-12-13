@@ -998,6 +998,8 @@ struct TabQuery {
     dpage: Option<String>,
     /// After answering a question on the overview: its id.
     answered: Option<String>,
+    /// After dropping a release (its trash button): its tag.
+    dropped: Option<String>,
 }
 
 /// The line shown after pressing a button, from the redirect's query.
@@ -1009,6 +1011,11 @@ fn press_notice(q: &TabQuery) -> (Option<String>, bool) {
             Some(format!("Answered {a}: the agent gets your answer word for word, and it's a decision now.")),
             false,
         );
+    }
+    if let Some(tag) = q.dropped.as_deref().filter(|t| {
+        !t.is_empty() && t.len() <= 80 && t.chars().all(|c| c.is_ascii_alphanumeric() || "._-+".contains(c))
+    }) {
+        return (Some(format!("Dropped {tag}: it won't be tagged. The agent has been told.")), false);
     }
     if let Some(n) = q.tried.as_deref().and_then(super::totest::tried_notice) {
         return (Some(n), false);

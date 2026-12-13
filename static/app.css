@@ -253,6 +253,10 @@ ol.history { padding-left: 0; list-style: none; font-size: var(--fs-sm); color: 
 .rel-next { border-bottom: 1px solid var(--line2); }
 .rel-next p { margin: 0; }
 .rel-next .rel-tag { font-size: var(--fs-h3); color: var(--ink); text-decoration: none; }
+/* A planned release's trash (prs::drop_release): at the end of its tag line, and of the overview card's line. */
+.rel-drop { margin-left: auto; }
+.rel-line { align-items: center; }
+.rel-line p { margin: 0; }
 .rel-tags .rel-tag { flex: none; width: 128px; color: var(--accent-ink); text-decoration: none; font-size: var(--fs-sub); }
 .rel-tags .ttl span, .rel-tags .ttl a { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--ink2); }
 .rel-tags .ttl a { text-decoration: none; }

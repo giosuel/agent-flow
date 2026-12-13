@@ -18,7 +18,7 @@ use crate::util::ago;
 use crate::{poller, projects, prs};
 
 pub fn routes() -> Router<AppState> {
-    Router::new().route("/actions/{id}/run", post(run_one))
+    Router::new().route("/actions/{id}/run", post(run_one)).route("/p/{slug}/{id}/drop-release", post(drop_release))
 }
 
 /// A button as the page shows it.
@@ -238,6 +238,8 @@ pub async fn tag_lists(
 /// A release card.
 pub struct ReleaseRow {
     pub tag: String,
+    /// Where its trash button posts: the owner drops it ([`prs::drop_release`]).
+    pub drop: String,
     pub title: String,
     pub url: String,
     pub waits: String,
@@ -275,6 +277,7 @@ pub async fn release_rows(c: &mut Conn, project_id: i64, now: i64) -> anyhow::Re
         }
         out.push(ReleaseRow {
             tag: r.str("tag").to_owned(),
+            drop: format!("{}/drop-release", r.url()),
             title: r.title.clone(),
             url: r.url(),
             waits: match (waits.len(), open_prs.len()) {
@@ -292,6 +295,46 @@ pub async fn release_rows(c: &mut Conn, project_id: i64, now: i64) -> anyhow::Re
 #[derive(Deserialize)]
 struct RunForm {
     hash: String,
+    next: Option<String>,
+}
+
+/// The owner drops a release that won't be tagged (its trash button), and lands back where they
+/// pressed it with a line saying so.
+async fn drop_release(
+    State(state): State<AppState>,
+    Extension(actor): Extension<Actor>,
+    Extension(ip): Extension<ClientIp>,
+    Path((slug, id)): Path<(String, String)>,
+    Form(form): Form<DropForm>,
+) -> AppResult<Response> {
+    actor.require_owner()?;
+    let who = actor.name();
+    let done = state
+        .db
+        .run_write(async move |c| {
+            let Ok(rref) = records::RecordRef::parse(&format!("{slug}/{id}")) else { return Ok(None) };
+            let Some(r) = records::try_find(c, &rref, None).await?.filter(|r| r.kind == Kind::Release) else {
+                return Ok(None);
+            };
+            prs::drop_release(c, &r, &who).await.map(Some)
+        })
+        .await
+        .map_err(|e| AppError::BadRequest(format!("{e:#}")))?
+        .ok_or(AppError::NotFound)?;
+    let tag = done.str("tag").to_owned();
+    let e = Entry::new(&actor, Via::Page, Action::Write, format!("dropped the release {} ({tag})", done.short_id()))
+        .project(done.project.clone())
+        .target(done.ref_id.clone())
+        .ip(Some(ip.0.clone()));
+    activity::write(&state.db, e).await;
+    let next = safe_next(form.next, format!("/p/{}?tab=prs", done.project));
+    let sep = if next.contains('?') { '&' } else { '?' };
+    // A tag is letters, digits and . _ - + (add_release): only the + needs escaping.
+    Ok(Redirect::to(&format!("{next}{sep}dropped={}", tag.replace('+', "%2B"))).into_response())
+}
+
+#[derive(Deserialize)]
+struct DropForm {
     next: Option<String>,
 }
 

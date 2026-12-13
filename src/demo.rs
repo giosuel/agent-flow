@@ -298,7 +298,7 @@ pub async fn create(c: &mut Conn, data_dir: &Path) -> anyhow::Result<String> {
     .await?;
     let requires = vec![prs[3].ref_id.clone()];
     let b = crate::actions::NewButton {
-        label: "Push tag v0.0.4-m3",
+        label: "Push tag",
         kind: crate::actions::ButtonKind::Tag,
         command: "echo 'Demo: no tag is pushed (v0.0.4-m3).'",
         workdir: "~",
