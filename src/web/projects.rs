@@ -607,35 +607,20 @@ struct MetaRow {
     value: String,
 }
 
-/// An open question on the overview, answered with one click on an option (the owner,
-/// 2026-11-17, D-198).
+/// An open question on the overview: only the question, the whole card a link that opens it as a
+/// dialog on the Questions tab (the owner, 2026-12-13, D-322: "lets remove the "answer" button and
+/// jjust make the whole card clickable"; before, it was answered on the card, D-198).
 struct QCard {
     short: String,
-    url: String,
+    /// The Questions tab with this question open (`#dq-…` finds its card there without scripts).
+    open: String,
     /// Its milestone, or "project".
     scope: String,
     asked: String,
     blocks: Vec<(String, String)>,
     title: String,
-    /// (number, title, recommended): at most three, the recommended one among them.
-    options: Vec<super::uilib::Choice>,
-    /// Options left off the card, answered on the question's page.
-    more: usize,
-}
-
-/// A card shows at most three answers, so every card has the same height (the owner,
-/// 2026-11-23, D-234); the recommended one stays among them.
-fn card_options(mut all: Vec<super::uilib::Choice>) -> (Vec<super::uilib::Choice>, usize) {
-    const SHOWN: usize = 3;
-    if all.len() <= SHOWN {
-        return (all, 0);
-    }
-    let more = all.len() - SHOWN;
-    if let Some(i) = all.iter().position(|o| o.recommended).filter(|&i| i >= SHOWN) {
-        all.swap(SHOWN - 1, i);
-    }
-    all.truncate(SHOWN);
-    (all, more)
+    /// How many options it has (0: answered in the owner's own words).
+    options: usize,
 }
 
 /// The milestone under way, large at the top of the overview's list.
@@ -1674,33 +1659,15 @@ async fn build_project_page(
     let mut qcards = Vec::new();
     if tab == "overview" {
         for q in questions_all.iter().filter(|r| r.state == "open") {
-            let rec = q.data.get("recommended").and_then(Value::as_u64).unwrap_or(0) as usize;
-            let (options, more) = card_options(
-                q.data
-                    .get("options")
-                    .and_then(Value::as_array)
-                    .map(|opts| {
-                        opts.iter()
-                            .enumerate()
-                            .map(|(i, o)| super::uilib::Choice {
-                                n: i + 1,
-                                title: o.get("title").and_then(Value::as_str).unwrap_or("").to_owned(),
-                                detail: String::new(),
-                                recommended: rec == i + 1,
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default(),
-            );
+            let short = q.short_id();
             qcards.push(QCard {
-                short: q.short_id(),
-                url: q.url(),
+                open: format!("/p/{}?tab=questions&open={short}#dq-{short}", q.project),
+                short,
                 scope: q.milestone.clone().unwrap_or_else(|| "project".into()),
                 asked: format!("asked {}", ago(q.created_at, now)),
                 blocks: crate::waiting::blocks(c, q).await?,
                 title: q.title.clone(),
-                options,
-                more,
+                options: q.data.get("options").and_then(Value::as_array).map_or(0, Vec::len),
             });
         }
     }

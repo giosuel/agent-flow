@@ -1077,6 +1077,11 @@ ol.lrows { padding: 0; margin: 0; list-style: none; gap: 0; }
 .qt a:hover { color: var(--hover); }
 .qf { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: auto; flex-wrap: wrap; }
 .qmini { display: none; }
+/* A question as a dialog on the Questions tab (D-322): its card's parts, the title in the head. */
+.qdlg-q { display: flex; flex-direction: column; gap: 14px; }
+.qdlg-q .qt { display: none; }
+.qdlg-q .qh { flex-wrap: wrap; white-space: normal; }
+.qdlg-pos { margin-left: auto; }
 /* Paging (D-234): one row a page on the desktop, five rows on the phone. */
 .qsec [hidden] { display: none !important; }
 /* The island's quiet text in its own tone, as its buttons (.ibtn.warn). */
@@ -1084,15 +1089,11 @@ ol.lrows { padding: 0; margin: 0; list-style: none; gap: 0; }
 .qpager-p { display: flex; align-items: center; justify-content: space-between; margin-top: 12px; }
 .qpager-p .qp-pos { font-size: var(--fs-body); }
 @media (min-width: 701px) {
-  /* Cards of one height: the title cut at three lines, an answer at two, the "blocks" line at one. */
+  /* Cards of one height (the grid's row): the title cut at three lines, the "blocks" line at one. */
   .qh { flex-wrap: nowrap; white-space: nowrap; min-width: 0; }
   .qh .chip, .qh .qid, .qwhen { flex: none; }
   .qblocks { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-  .qsec:not(.qfull) .qt a, .qsec:not(.qfull) .qc .choice .txt { display: -webkit-box; -webkit-box-orient: vertical; overflow: hidden; }
-  .qsec:not(.qfull) .qt a { -webkit-line-clamp: 3; }
-  .qsec:not(.qfull) .qc .choice .txt { -webkit-line-clamp: 2; }
-  /* Room for three answers and Send answer (the answer control, M15). */
-  .qsec[data-paged]:not(.qfull) .qc { height: 380px; overflow: hidden; }
+  .qsec:not(.qfull) .qt a { display: -webkit-box; -webkit-box-orient: vertical; overflow: hidden; -webkit-line-clamp: 3; }
 }
 .ov-lay { display: grid; grid-template-columns: minmax(0, 1fr) 400px; gap: 22px; align-items: start; }
 .ov-main, .ov-side { display: flex; flex-direction: column; gap: 22px; min-width: 0; }

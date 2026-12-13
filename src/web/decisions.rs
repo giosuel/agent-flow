@@ -274,9 +274,11 @@ pub async fn view(
     .await?;
     let by_id: HashMap<i64, &Record> = all.iter().map(|r| (r.id, r)).collect();
 
-    // The open questions, oldest first, as on the overview.
+    // The open questions, newest first, as on the overview: its cards open them here as a dialog,
+    // and ‹ › there go in the same order (D-322). (This said "oldest first, as on the overview"
+    // while the overview was newest first.)
     let mut open: Vec<&Record> = all.iter().filter(|r| r.kind == Kind::Question && r.state == "open").collect();
-    open.sort_by_key(|r| r.number);
+    open.sort_by_key(|r| std::cmp::Reverse(r.number));
     let mut questions = Vec::new();
     for q in open {
         let rec = q.data.get("recommended").and_then(Value::as_u64).unwrap_or(0) as usize;

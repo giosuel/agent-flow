@@ -265,6 +265,14 @@ summary.card-head::-webkit-details-marker { display: none; }
 /* A card taller than its content (one that grows in a .level column) keeps its foot at the bottom. */
 .card:has(> .card-foot) { display: flex; flex-direction: column; }
 .card > .card-foot { margin-top: auto; }
+/* A card that is one link (the overview's questions, D-322): its .cardlink-a covers the whole card,
+   other links in it stay above. Hover and keyboard focus mark the card. */
+.cardlink { position: relative; cursor: pointer; transition: border-color .12s; }
+.cardlink .cardlink-a::after { content: ""; position: absolute; inset: 0; border-radius: inherit; }
+.cardlink .cardlink-a:focus-visible { outline: none; }
+.cardlink a:not(.cardlink-a) { position: relative; z-index: 1; }
+.cardlink:hover, .cardlink:has(.cardlink-a:focus-visible) { border-color: var(--accent-line); }
+.cardlink:has(.cardlink-a:focus-visible) { outline: 2px solid var(--accent); outline-offset: 2px; }
 /* Columns that end level (the owner, 2026-11-26, D-293): on a two-column layout with .level, both
    columns reach the taller one's bottom, and in a column that holds cards, its last card grows down
    to it, so no card hangs short beside a longer one (.grows marks another part to grow instead,

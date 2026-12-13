@@ -2,13 +2,14 @@
 {# The Questions tab, questions and decisions as one (the owner, 2026-11-23, Q-6, Q-8; S-38, S-39;
    called Questions, D-250): open questions on top, answered in place, or plainly none (D-249); then
    the decisions under the app's filter band, as a timeline by day quoting the owner, a page at a
-   time (the pager by links in the card's foot). src/web/decisions.rs builds it. #}
+   time (the pager by links in the card's foot). src/web/decisions.rs builds it. ?open=Q-3 (the
+   overview's cards link here) shows that question as a dialog, ‹ › to the others (app.js, D-322). #}
 {% if !dv.questions.is_empty() %}
 <section class="qsec qfull" aria-labelledby="dq-h" data-qpage="cards">
   <div class="qsec-h"><span class="qsec-ico">{{ crate::web::icons::icon("question")|safe }}</span><h2 id="dq-h">Waiting on you</h2><span class="chip warn">{{ dv.questions.len() }} question{% if dv.questions.len() != 1 %}s{% endif %}</span><span class="grow"></span><span class="sub hide-phone">an answer becomes a decision below, quoting you</span>{% call ui::pager("warn") %}{% endcall %}</div>
   <div class="qgrid">
   {% for q in dv.questions %}
-  <article class="qc" aria-labelledby="dqt-{{ q.short }}">
+  <article class="qc" id="dq-{{ q.short }}" aria-labelledby="dqt-{{ q.short }}" data-q="{{ q.short }}">
     <div class="qh"><a class="mono qid" href="{{ q.url }}">{{ q.short }}</a><span class="chip">{{ q.scope }}</span><span class="qwhen">{{ q.asked }}</span>{% if !q.blocks.is_empty() %}<span class="warn-text qblocks">· blocks {% for (t, u) in q.blocks %}{% if !loop.first %}, {% endif %}<a class="warn-text" href="{{ u }}">{{ t }}</a>{% endfor %}</span>{% endif %}</div>
     <h3 class="qt" id="dqt-{{ q.short }}"><a href="{{ q.url }}">{{ q.title }}</a></h3>
     {% if !q.body.is_empty() %}<p class="qb">{{ q.body }}</p>{% endif %}
