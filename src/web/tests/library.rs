@@ -452,3 +452,14 @@ async fn the_ui_catalogue_shows_the_library() {
     let res = s.http.get(s.url("/ui")).send().await.unwrap();
     assert_ne!(res.status(), reqwest::StatusCode::OK, "not without signing in");
 }
+
+#[test]
+fn only_the_picked_option_is_filled() {
+    // The owner, 2026-12-13: the recommended option looked picked, filled like the picked one; it
+    // keeps only its chip.
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    for f in ["static/ui.css", "static/app.css"] {
+        let css = std::fs::read_to_string(root.join(f)).unwrap();
+        assert!(!css.contains(".choice.rec"), "{f} styles the recommended option");
+    }
+}
