@@ -179,6 +179,9 @@ pub fn icon(name: &str) -> &'static str {
         }
         // Close, a caret, back and a warning: the library's (M15), instead of the "×", "‹" and "›"
         // glyphs dialogs drew in three sizes.
+        "trash" => {
+            r#"<svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v6M14 11v6"/></svg>"#
+        }
         "close" => r#"<svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>"#,
         "caret" => r#"<svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="m7 10 5 5 5-5"/></svg>"#,
         "prev" => r#"<svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="m15 6-6 6 6 6"/></svg>"#,
@@ -196,7 +199,7 @@ pub const ALL: &[&str] = &[
     "tag", "build", "bell", "key", "laptop", "window", "robot", "server", "code", "person", "hammer", "pause", "play",
     "search", "filter", "copy", "message", "grid", "chart", "book", "more", "list", "gear", "pencil", "back", "plus",
     "chevron", "ftext", "note", "archive", "image", "table", "pdf", "file", "download", "fork", "check", "refresh",
-    "history", "close", "caret", "prev", "alert",
+    "history", "trash", "close", "caret", "prev", "alert",
 ];
 
 /// The icons scripts draw (dialogs, the copy button, the bell's panel), as symbols on every page, so

@@ -922,6 +922,7 @@ const ROUTES: &[(&str, &str, Rule, Rule, Rule)] = &[
     ("POST", "/p/{slug}/{id}/send", No, No, No),
     ("POST", "/p/{slug}/{id}/changes", No, No, No),
     ("POST", "/p/{slug}/{id}/drop", No, No, No),
+    ("POST", "/p/{slug}/{id}/drop-release", No, No, No),
     ("POST", "/p/{slug}/{id}/mockup-state", No, No, No),
     ("POST", "/p/{slug}/{id}/try", No, No, No),
     ("POST", "/machines/jobs/{id}/cancel", No, No, No),

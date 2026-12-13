@@ -656,6 +656,41 @@ pub async fn release_ready(c: &mut Conn, r: &Record) -> anyhow::Result<bool> {
     Ok(true)
 }
 
+/// The owner drops a release that won't be tagged: it leaves the Releases list, its Push tag
+/// button goes, and the project's agent hears of it. The owner, 2026-12-13, on an obsolete one in
+/// Imaginarium: "lets also make it so the interface has a trash can icon button to drop a tag".
+/// What it was to test stays open and comes along with the next release, as before it.
+pub async fn drop_release(c: &mut Conn, r: &Record, by: &str) -> anyhow::Result<Record> {
+    let mut tx = crate::sql::tx(c).await?;
+    // Read again inside the write: a Push tag pressed meanwhile tagged it, or is tagging it.
+    let r = records::get(&mut tx, r.id).await?;
+    if r.kind != Kind::Release {
+        anyhow::bail!("{} isn't a release", r.ref_id);
+    }
+    if !matches!(r.state.as_str(), "planned" | "waiting") {
+        anyhow::bail!("{} is {}, not waiting to be tagged", r.ref_id, r.state);
+    }
+    for b in crate::actions::for_record(&mut tx, r.id).await? {
+        match b.state.as_str() {
+            "waiting" | "failed" => crate::actions::withdraw(&mut tx, b.id, by).await?,
+            "running" => anyhow::bail!("its \"{}\" is running right now", b.label),
+            _ => {}
+        }
+    }
+    let mut data = Map::new();
+    data.insert("dropped_by".into(), by.into());
+    let patch = Patch { state: Some("dropped".into()), data, quiet: true, ..Default::default() };
+    let (r, _) = records::update(&mut tx, &r, by, patch).await?;
+    let tag = r.str("tag");
+    let what = format!(
+        "The owner dropped the release {} ({tag}): it won't be tagged, and its Push tag is gone.",
+        r.short_id()
+    );
+    records::event(&mut tx, Some(r.project_id), Some(r.id), "release.dropped", &what, by).await?;
+    tx.commit().await?;
+    Ok(r)
+}
+
 /// Brings a project's older PRs (from before AgentFlow) in as PR records, so tasks can link to
 /// them: those of `wanted` that aren't records yet. Returns the PRs added and how many task links
 /// the import made by branch. The agent hears of it in one line, not one per PR.

@@ -73,7 +73,7 @@ pub struct UpdateRelease {
 pub struct AddButton {
     /// The PR or release, e.g. "PR-58" or "R-3".
     pub record: String,
-    /// What the owner sees on the button: "Push tag v0.0.5-m4", "Deploy the docs".
+    /// What the owner sees on the button: "Push tag", "Deploy the docs".
     pub label: String,
     /// "tag" for a release's tag (marks the release tagged once it ran), "other" for anything
     /// else. No "merge": the owner merges PRs on GitHub (D-294).
@@ -201,7 +201,7 @@ impl FlowMcp {
     }
 
     #[tool(description = "Plan a tag (a milestone's closing tag or a release) that waits for PRs to be merged. Its \
-        \"Push tag …\" button comes by itself (an annotated tag on origin/main); the owner presses it once every PR is \
+        Push tag button comes by itself (an annotated tag on origin/main); the owner presses it once every PR is \
         merged, and the milestone it closes is closed with it. The owner merges the PRs on GitHub.")]
     async fn add_release(
         &self,
@@ -276,7 +276,7 @@ impl FlowMcp {
                             &mut tx,
                             &r,
                             &crate::actions::NewButton {
-                                label: &format!("Push tag {tag}"),
+                                label: "Push tag",
                                 kind: crate::actions::ButtonKind::parse("tag")?,
                                 command: &command,
                                 // GitHub's API, not a checkout: the project may lie on any machine.

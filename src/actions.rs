@@ -148,7 +148,7 @@ pub async fn add(conn: &mut Conn, record: &Record, b: &NewButton<'_>, added_by: 
     }
     let label = label.trim();
     if label.is_empty() || label.chars().count() > 60 {
-        bail!("label: a few words, e.g. \"Merge\" or \"Push tag v0.0.5-m4\"");
+        bail!("label: a few words, e.g. \"Merge\" or \"Push tag\"");
     }
     let command = command.trim();
     check_shown_whole(command)?;
@@ -645,7 +645,7 @@ mod tests {
             )
             .await?;
             let b = NewButton {
-                label: "Push tag v0.0.5-m4",
+                label: "Push tag",
                 kind: ButtonKind::Tag,
                 command: "git push origin v0.0.5-m4",
                 workdir: "",
@@ -780,13 +780,8 @@ mod tests {
             .await?;
             let message = "Lituus 0.4.1: fixes\n\n- Every dropdown shows what's applied.";
             let command = crate::prs::tag_command("o/r", "v0.4.1", message);
-            let tag = NewButton {
-                label: "Push tag v0.4.1",
-                kind: ButtonKind::Tag,
-                command: &command,
-                workdir: "",
-                requires: &[],
-            };
+            let tag =
+                NewButton { label: "Push tag", kind: ButtonKind::Tag, command: &command, workdir: "", requires: &[] };
             let id = add(c, &rel, &tag, "v").await?;
             let tag = get(c, id).await?.unwrap();
             let t = confirm(c, &tag).await?;

@@ -153,6 +153,8 @@ h2.label { font-size: var(--fs-sub); }
 .ibtn.warn { color: var(--warn-ink); border-color: var(--warn-line); }
 .ibtn.warn:hover { color: var(--warn-ink); background: var(--warn-line); border-color: var(--warn-line); }
 .ibtn.warn[disabled], .ibtn.warn.off { color: var(--warn-ink); border-color: var(--warn-line); background: transparent; opacity: .35; }
+/* Danger: an icon button that removes something (a release's trash); grey until pointed at, then red. */
+.ibtn.danger:hover, .ibtn.danger:focus-visible { color: var(--bad-ink); background: var(--bad-bg); border-color: var(--bad-line); }
 /* Pager: a list a page at a time, "1–10 of 69 · page 1 of 7" and ‹ › (templates/ui.html pager;
    app.js fills it in). The questions island, Earlier builds and Notes. */
 .pager { display: flex; align-items: center; gap: var(--sp-2); }

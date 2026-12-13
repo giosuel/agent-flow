@@ -155,7 +155,7 @@ async fn the_overview_puts_questions_first_and_folds_closed_milestones() {
         .await
         .unwrap();
     assert!(
-        page.contains(r#"<div class="toast ok" role="status" data-toast data-drop="ran ok tried answered">"#),
+        page.contains(r#"<div class="toast ok" role="status" data-toast data-drop="ran ok tried answered dropped">"#),
         "a toast: {page}"
     );
     assert!(

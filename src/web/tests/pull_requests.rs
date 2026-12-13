@@ -769,3 +769,83 @@ async fn a_send_finishes_when_the_browser_goes_away() {
     assert_eq!(state().await, "sent", "the issue is on GitHub, but the draft still says it's being sent");
     assert!(logged().await, "{:?}", s.log_summaries().await);
 }
+
+/// The owner drops a release that won't be tagged with its trash button (the owner, 2026-12-13:
+/// "lets also make it so the interface has a trash can icon button to drop a tag"): it leaves the
+/// Releases list and the overview, its Push tag is withdrawn, the agent hears of it, and the
+/// button says just "Push tag" ("lets also rename the button to simply "push tag"").
+#[tokio::test]
+async fn the_owner_drops_a_release_with_its_trash_button() {
+    use crate::github::fake::pr;
+    let s = TestServer::start().await;
+    let token = s.token(TokenKind::Project, Some("vinculum")).await;
+    let sess = mcp_session(&s, &token).await;
+    let call = |name: &'static str, args: Value| {
+        let (s, token, sess) = (&s, token.clone(), sess.clone());
+        async move { mcp_tool(s, &token, &sess, name, args).await }
+    };
+    call("update_project", json!({"repo": "giosuel/vinculum"})).await;
+    s.github.set("giosuel/vinculum", pr(48, "main", "b48"));
+    crate::poller::poll_once(&s.state).await.unwrap();
+    let (ok, r) = call("add_release", json!({"tag": "v0.1.0+fix", "title": "Obsolete fix", "body": "Old."})).await;
+    assert!(ok, "{r}");
+    let button = r["tag_button"]["id"].as_i64().unwrap();
+    let cookie = s.owner_cookie().await;
+    for path in ["/p/vinculum?tab=prs", "/p/vinculum"] {
+        let html = owner_page(&s, &cookie, path).await;
+        assert!(
+            html.contains(r#"<form class="rel-drop" method="post" action="/p/vinculum/R-1/drop-release">"#),
+            "{html}"
+        );
+        assert!(
+            html.contains(r#"aria-label="Drop v0.1.0+fix""#) && html.contains("data-confirm-ok=\"Drop\" data-danger>")
+        );
+    }
+    let html = owner_page(&s, &cookie, "/p/vinculum?tab=prs").await;
+    assert!(html.contains(r#"data-confirm-body>Push tag</button>"#), "{html}");
+    assert!(
+        html.contains(r#"data-confirm="Push tag v0.1.0+fix?" data-confirm-body>"#),
+        "the tag stays in the question"
+    );
+
+    // Only the owner: an agent's token can't drop it.
+    let res = s
+        .http
+        .post(s.url("/p/vinculum/R-1/drop-release"))
+        .bearer_auth(&token)
+        .header(ORIGIN, &s.base)
+        .form(&[("next", "/p/vinculum?tab=prs")])
+        .send()
+        .await
+        .unwrap();
+    assert!(!res.status().is_success() && !res.status().is_redirection(), "{}", res.status());
+
+    let drop = async |next: &str| {
+        s.http
+            .post(s.url("/p/vinculum/R-1/drop-release"))
+            .header(COOKIE, &cookie)
+            .header(ORIGIN, &s.base)
+            .form(&[("next", next)])
+            .send()
+            .await
+            .unwrap()
+    };
+    let res = drop("/p/vinculum?tab=prs").await;
+    assert_eq!(res.headers()[LOCATION], "/p/vinculum?tab=prs&dropped=v0.1.0%2Bfix");
+    let html = owner_page(&s, &cookie, "/p/vinculum?tab=prs&dropped=v0.1.0%2Bfix").await;
+    assert!(
+        html.contains("<span>Dropped v0.1.0+fix: it won&#39;t be tagged. The agent has been told.</span>"),
+        "{html}"
+    );
+    assert!(!html.contains("rel-drop") && !html.contains("Obsolete fix"), "{html}");
+    assert!(!owner_page(&s, &cookie, "/p/vinculum").await.contains("Obsolete fix"));
+
+    let (_, rel) = call("get_record", json!({"id": "R-1"})).await;
+    assert_eq!(rel["state"], "dropped", "{rel}");
+    let row = s.state.db.run(async move |c| crate::actions::get(c, button).await).await.unwrap().unwrap();
+    assert_eq!(row.state, "withdrawn");
+    let (_, news) = call("since_last_check", json!({})).await;
+    assert!(news.to_string().contains("The owner dropped the release R-1 (v0.1.0+fix)"), "{news}");
+    // Once more: it isn't waiting any more, and nothing changes.
+    assert_eq!(drop("/p/vinculum?tab=prs").await.status(), 400);
+}
