@@ -31,7 +31,8 @@ struct UploadQuery {
     /// A record of the project it shows, e.g. T-12 or B-3.
     #[serde(default)]
     record: String,
-    /// Only for tokens that may write to more than one project.
+    /// For tokens that may write to more than one project, and for people's machines, which name
+    /// the project they hand the file in to.
     project: Option<String>,
     /// For a mockup: where the design is (a claude.ai artifact) and its state.
     #[serde(default)]
@@ -111,7 +112,7 @@ async fn upload(
     let created = state
         .db
         .run(async move |c| {
-            let project = crate::mcp::target_project(c, &a, q.project.as_deref(), true).await?;
+            let project = crate::mcp::handin_project(c, &a, q.project.as_deref()).await?;
             let shows = match q.record.trim() {
                 "" => None,
                 r => Some(

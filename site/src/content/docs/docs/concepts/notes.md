@@ -25,6 +25,11 @@ Handovers and reports meant for another session or for later go here, not into a
 are referred to by their id, which the owner can click. Subagents may run `flow note` too; their
 notes are marked as a subagent's.
 
+People hand files in too, from their own machines (the token `flow connect` gives a machine): they
+name the project with `--project`, e.g. `flow note freeze.txt --project imaginarium --name "Freeze
+stack" --category "known issue"`, and its agent hears of it. `flow screenshot` takes `--project`
+the same way. A machine's token can't change anything else.
+
 ## Screenshots
 
 Agents show the owner what they see with `flow screenshot`: PNG, JPEG or WebP up to 10 MB.

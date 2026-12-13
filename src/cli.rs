@@ -790,6 +790,10 @@ pub struct ScreenshotArgs {
     /// For a mockup: proposed (default), approved or built.
     #[arg(long)]
     pub state: Option<String>,
+    /// The project it's for, e.g. imaginarium. Needed with your own machine's token (from `flow
+    /// connect`); an agent's token hands in to its own project.
+    #[arg(long)]
+    pub project: Option<String>,
 }
 
 #[derive(Args)]
@@ -844,7 +848,7 @@ pub struct NoteArgs {
     pub file: Option<PathBuf>,
     /// Read a note's file back instead (a handover, a report, a design): `flow note --get N-100`
     /// prints it, `--out <file>` saves it. "imaginarium/N-100" for another project's.
-    #[arg(long, value_name = "NOTE", conflicts_with_all = ["file", "name", "category", "description", "record", "resurface", "replaces"])]
+    #[arg(long, value_name = "NOTE", conflicts_with_all = ["file", "name", "category", "description", "record", "resurface", "replaces", "project"])]
     pub get: Option<String>,
     /// With --get: where to save it (default: print it).
     #[arg(long, requires = "get")]
@@ -870,6 +874,10 @@ pub struct NoteArgs {
     /// A new version of this note's file, e.g. N-6 (the old one is kept).
     #[arg(long)]
     pub replaces: Option<String>,
+    /// The project it's for, e.g. imaginarium. Needed with your own machine's token (from `flow
+    /// connect`); an agent's token hands in to its own project.
+    #[arg(long)]
+    pub project: Option<String>,
 }
 
 /// Uploads a file as a note of the project.
@@ -887,7 +895,9 @@ pub fn note(config_path: &Path, a: NoteArgs) -> anyhow::Result<()> {
         ("filename", filename),
         ("description", a.description.clone()),
     ];
-    for (k, v) in [("record", &a.record), ("resurface", &a.resurface), ("replaces", &a.replaces)] {
+    for (k, v) in
+        [("record", &a.record), ("resurface", &a.resurface), ("replaces", &a.replaces), ("project", &a.project)]
+    {
         if let Some(v) = v {
             q.push((k, v.clone()));
         }
@@ -1395,6 +1405,7 @@ pub fn screenshot(config_path: &Path, a: ScreenshotArgs) -> anyhow::Result<()> {
         ("record", a.record.clone().unwrap_or_default()),
         ("design_url", a.design_url.clone().unwrap_or_default()),
         ("state", a.state.clone().unwrap_or_default()),
+        ("project", a.project.clone().unwrap_or_default()),
     ]);
     let res = client.post_file(&format!("/api/screenshots?{query}"), file)?;
     println!("Uploaded as {}: {}", res["id"].as_str().unwrap_or(""), res["url"].as_str().unwrap_or(""));

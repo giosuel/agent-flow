@@ -776,3 +776,61 @@ async fn a_handbook_change_is_news_for_the_agents_it_applies_to() {
     assert_eq!(once, 3);
     assert_ne!(last.as_deref(), Some("handbook"));
 }
+
+/// The owner hands in a file from their own machine (the owner, 2026-12-13, from HEADQUARTERS:
+/// "when trying to upload a file from hq, i got this error … this token can only read"): a device
+/// token hands notes and screenshots in to the project it names, and the project's agent hears of
+/// it. Its other writes stay refused.
+#[tokio::test]
+async fn the_owners_machines_hand_files_in_to_the_project_they_name() {
+    let s = TestServer::start().await;
+    let agent = s.token(TokenKind::Project, Some("imaginarium")).await;
+    let other = s.token(TokenKind::Project, Some("vinculum")).await;
+    let device = s.token(TokenKind::Device, None).await;
+    let sess = mcp_session(&s, &agent).await;
+    // The agent's first call starts its news from now.
+    assert!(mcp_tool(&s, &agent, &sess, "since_last_check", json!({})).await.0);
+    let post = |token: &str, path: String, body: Vec<u8>| {
+        let (http, url, token) = (s.http.clone(), s.url(&path), token.to_owned());
+        async move { http.post(url).bearer_auth(token).body(body).send().await.unwrap() }
+    };
+    let note = "/api/notes?name=Shape%20library%20freeze%20stack&category=known%20issue&filename=freeze.txt";
+
+    let res = post(&device, note.to_owned(), b"thread 'main' froze".to_vec()).await;
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    assert!(res.text().await.unwrap().contains("--project"), "says how to name the project");
+    let res = post(&device, format!("{note}&project=nowhere"), b"x".to_vec()).await;
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    let res = post(&device, format!("{note}&project=imaginarium"), b"thread 'main' froze".to_vec()).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.json::<Value>().await.unwrap()["id"], "imaginarium/N-1");
+
+    let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+    png.extend_from_slice(&[0, 0, 4, 0, 0, 0, 3, 0]);
+    png.extend_from_slice(&[0; 64]);
+    let shot = "/api/screenshots?name=Freeze&category=bug";
+    assert_eq!(post(&device, shot.to_owned(), png.clone()).await.status(), StatusCode::BAD_REQUEST);
+    let res = post(&device, format!("{shot}&project=imaginarium"), png.clone()).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.json::<Value>().await.unwrap()["id"], "imaginarium/S-1");
+
+    // A project's token still hands in only to its own project.
+    let res = post(&other, format!("{note}&project=imaginarium"), b"x".to_vec()).await;
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    assert_eq!(post(&other, note.to_owned(), b"x".to_vec()).await.json::<Value>().await.unwrap()["id"], "vinculum/N-1");
+
+    // The agent hears of both, as from someone else.
+    let (_, news) = mcp_tool(&s, &agent, &sess, "since_last_check", json!({})).await;
+    let news = news.to_string();
+    assert!(news.contains("N-1") && news.contains("S-1"), "{news}");
+
+    // Everything else a device token would write stays refused.
+    let refused =
+        s.db.run(async |c| {
+            let device = crate::auth::Actor::Device { token_id: 0, name: "HEADQUARTERS".into() };
+            Ok(crate::mcp::target_project(c, &device, Some("imaginarium"), true).await.map(|_| ()))
+        })
+        .await
+        .unwrap();
+    assert!(format!("{:#}", refused.unwrap_err()).contains("can only read"));
+}
