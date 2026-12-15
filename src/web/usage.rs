@@ -436,6 +436,8 @@ async fn page(
     let fortnight_days = tz.days(now, 14);
     let today = fortnight_days[13];
     let end = fortnight_days[14];
+    // The tiles' longer window: the last 30 local days, today last (the owner, 2026-12-15).
+    let month_from = tz.days(now, 30)[0];
     if q.tab.as_deref() == Some("tasks") {
         let days = q.days.map(|d| format!("?days={}", task_days(Some(d)))).unwrap_or_default();
         return Ok(Redirect::to(&format!("/usage/tasks{days}")).into_response());
@@ -449,7 +451,6 @@ async fn page(
         None => fortnight_days.clone(),
     };
     let n = bounds.len() - 1;
-    let fortnight_from = fortnight_days[0];
     let bounds_q = bounds.clone();
     let data = state
         .db
@@ -458,14 +459,14 @@ async fn page(
             let buckets = usage::buckets(c, &bounds_q).await?;
             let per_project = usage::per_project(c, bounds_q[0], bounds_q[bounds_q.len() - 1]).await?;
             let today_total = usage::per_project(c, today, end).await?;
-            let fortnight = usage::per_project(c, fortnight_from, end).await?;
+            let month = usage::per_project(c, month_from, end).await?;
             let newest: Option<i64> = q!("SELECT max(at) FROM model_calls").one(c).await?;
             let week = usage::per_project(c, fortnight_days[7], end).await?;
             let plan = plan_data(c, now, bounds_q[0], bounds_q[bounds_q.len() - 1]).await?;
-            Ok((projects, buckets, per_project, today_total, fortnight, newest, week, plan))
+            Ok((projects, buckets, per_project, today_total, month, newest, week, plan))
         })
         .await?;
-    let (projects, buckets, per_project, today_total, fortnight, newest, week, plan) = data;
+    let (projects, buckets, per_project, today_total, month, newest, week, plan) = data;
 
     let colors = charts::colors(projects.iter().map(|p| (p.id, p.slug.as_str())));
     let name_of = |id: Option<i64>| -> (String, &'static str) {
@@ -548,7 +549,7 @@ async fn page(
             a
         })
     };
-    let (td, fn_, window) = (sum(&today_total), sum(&fortnight), sum(&per_project));
+    let (td, mo, window) = (sum(&today_total), sum(&month), sum(&per_project));
     let calls = |t: &Tokens| format!("{} calls", crate::util::fmt_count(t.calls));
     let ratio = |t: &Tokens| {
         if t.new_tokens() > 0 {
@@ -557,7 +558,7 @@ async fn page(
             String::new()
         }
     };
-    // An opened day gets its own figures; the 14-day view shows today and the fortnight.
+    // An opened day gets its own figures; the 14-day view shows today, the week and 30 days.
     let wk = sum(&week);
     let tokens_hint =
         |t: &Tokens| format!("{} new tokens · {} cache reads", short(t.new_tokens()), short(t.cache_read));
@@ -570,11 +571,11 @@ async fn page(
             Tile { label: "Today".into(), value: cost_of(&td), hint: tokens_hint(&td) },
             Tile { label: "Last 7 days".into(), value: cost_of(&wk), hint: calls(&wk) },
             Tile {
-                label: "Last 14 days".into(),
-                value: cost_of(&fn_),
-                hint: format!("≈ {} a day", crate::prices::dollars(fn_.usd() / 14.0)),
+                label: "Last 30 days".into(),
+                value: cost_of(&mo),
+                hint: format!("≈ {} a day", crate::prices::dollars(mo.usd() / 30.0)),
             },
-            Tile { label: "Cache reads, 14 days".into(), value: short(fn_.cache_read), hint: ratio(&fn_) },
+            Tile { label: "Cache reads, 30 days".into(), value: short(mo.cache_read), hint: ratio(&mo) },
         ],
     };
 

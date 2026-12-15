@@ -267,3 +267,53 @@ async fn usage_and_machine_pages_show_the_counts() {
     let res = s.http.get(s.url("/usage")).bearer_auth(&token).send().await.unwrap();
     assert_eq!(res.status(), StatusCode::FORBIDDEN);
 }
+
+/// The owner, 2026-12-15: "let's replace Last 14 days in usage with last 30 days". A call 20 days
+/// ago is in the 30-day tiles, one 40 days ago isn't, and neither is in the week.
+#[tokio::test]
+async fn the_usage_tiles_count_the_last_30_days() {
+    let s = TestServer::start().await;
+    let token = s.token(TokenKind::Project, Some("imaginarium")).await;
+    let sess = mcp_session(&s, &token).await;
+    mcp_tool(&s, &token, &sess, "update_project", json!({"checkout": "/home/viber/office"})).await;
+    let dir = std::path::PathBuf::from(&s.state.config.transcripts_dir).join("-home-viber-office");
+    std::fs::create_dir_all(&dir).unwrap();
+    let ago = |days: i64| {
+        (time::OffsetDateTime::now_utc() - time::Duration::days(days))
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap()
+    };
+    let line = |id: &str, at: String| {
+        format!(
+            "{{\"type\":\"assistant\",\"timestamp\":\"{at}\",\"sessionId\":\"s1\",\"message\":{{\"id\":\"{id}\",\"model\":\"claude-opus-5-5\",\"usage\":{{\"input_tokens\":1000000,\"output_tokens\":5,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":4000000}}}}}}\n"
+        )
+    };
+    std::fs::write(dir.join("s1.jsonl"), line("m1", ago(20)) + &line("m2", ago(40))).unwrap();
+    assert_eq!(crate::web::usage_round(&s.state).await.unwrap().calls, 2);
+    let cookie = s.owner_cookie().await;
+    let page = |path: String| {
+        let req = s.http.get(s.url(&path)).header(COOKIE, &cookie);
+        async move { req.send().await.unwrap().text().await.unwrap() }
+    };
+    // Each tile's (label, value), as the page shows them.
+    let tiles = |html: &str| -> Vec<(String, String)> {
+        html.split(r#"<div class="card pad tile"><span class="label">"#)
+            .skip(1)
+            .map(|t| {
+                let (label, rest) = t.split_once("</span>").unwrap();
+                let value = rest.split_once('>').unwrap().1.split_once("</strong>").unwrap().0;
+                (label.to_string(), value.to_string())
+            })
+            .collect()
+    };
+    let html = page("/usage".into()).await;
+    let t = tiles(&html);
+    let labels: Vec<&str> = t.iter().map(|(l, _)| l.as_str()).collect();
+    assert_eq!(labels, ["Today", "Last 7 days", "Last 30 days", "Cache reads, 30 days"], "{html}");
+    // What that one call cost, as its own day shows it.
+    let day = crate::tz::Tz::named("UTC").unwrap().date(crate::util::now_ms() - 20 * 86_400_000);
+    let one = tiles(&page(format!("/usage?day={day}")).await)[0].1.clone();
+    assert!(one.starts_with('$') && one != t[1].1, "the call costs something: {one}, the week {}", t[1].1);
+    assert_eq!(t[2].1, one, "only the call 20 days ago: {html}");
+    assert_eq!(t[3].1, "4.0 M", "{html}");
+}
