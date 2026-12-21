@@ -89,9 +89,15 @@ pub struct Probe {
     pub gpu_util: f64,
     pub disk_free_gb: f64,
     pub disk_total_gb: f64,
+    /// Its system, as `uname -s` says: "Linux" or "Darwin" (macOS); empty before it answered.
+    pub os: String,
 }
 
 impl Probe {
+    /// A Mac: its jobs run in a process group of their own instead of a systemd unit.
+    pub fn mac(&self) -> bool {
+        self.os == "Darwin"
+    }
     /// Threads the owner (everything that isn't a build) is using.
     pub fn yours(&self) -> f64 {
         (self.busy - self.builds).max(0.0)
@@ -104,7 +110,23 @@ impl Probe {
     }
 }
 
-const PROBE: &str = r#"echo "stat $(head -1 /proc/stat)"
+/// What a builder runs to say what it has and what's in use. On Linux from /proc and its user's
+/// cgroup; on a Mac (no /proc, no cgroups) CPU use comes straight from `ps` (`cpu <busy>
+/// <builds>`, in threads), free memory from `vm_stat`, and the builds' memory is its user's
+/// processes' resident memory.
+const PROBE: &str = r#"if [ "$(uname -s)" = Darwin ]; then
+u=$(id -un)
+echo "os Darwin"
+echo "cpu $(ps -A -o %cpu= | awk '{s += $1} END {printf "%.2f", s / 100}') $(ps -U "$u" -o %cpu= | awk '{s += $1} END {printf "%.2f", s / 100}')"
+echo "nproc $(sysctl -n hw.logicalcpu)"
+echo "mem MemTotal: $(($(sysctl -n hw.memsize) / 1024)) kB"
+vm_stat | awk -v p="$(sysctl -n hw.pagesize)" '/^Pages (free|inactive|speculative):/ {gsub(/\./, "", $NF); s += $NF} END {printf "mem MemAvailable: %d kB\n", s * p / 1024}'
+echo "slice 0 $(ps -U "$u" -o rss= | awk '{s += $1} END {printf "%d", s * 1024}')"
+echo "model $(sysctl -n machdep.cpu.brand_string)"
+echo "disk $(df -Pk "$HOME" | tail -1)"
+else
+echo "os Linux"
+echo "stat $(head -1 /proc/stat)"
 echo "nproc $(nproc)"
 grep -E '^(MemTotal|MemAvailable):' /proc/meminfo | sed 's/^/mem /'
 u=$(id -u)
@@ -112,6 +134,7 @@ echo "slice $(grep usage_usec /sys/fs/cgroup/user.slice/user-$u.slice/cpu.stat 2
 echo "model $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2)"
 echo "gpu $(nvidia-smi --query-gpu=name,utilization.gpu --format=csv,noheader,nounits 2>/dev/null | head -1)"
 echo "disk $(df -Pk "$HOME" | tail -1)"
+fi
 "#;
 
 /// The counters a probe needs from the one before to work out CPU use.
@@ -127,6 +150,8 @@ pub struct Counters {
 pub fn parse_probe(text: &str, prev: Option<Counters>, at: i64) -> (Probe, Counters) {
     let mut p = Probe { at, seen: at, online: true, ..Default::default() };
     let mut c = Counters { at, ..Default::default() };
+    // A Mac says its CPU use outright (threads busy, and the builds' share).
+    let mut cpu: Option<(f64, f64)> = None;
     for line in text.lines() {
         let (key, rest) = line.split_once(' ').unwrap_or((line, ""));
         let nums: Vec<u64> = rest.split_whitespace().filter_map(|w| w.parse().ok()).collect();
@@ -135,6 +160,11 @@ pub fn parse_probe(text: &str, prev: Option<Counters>, at: i64) -> (Probe, Count
                 // cpu user nice system idle iowait irq softirq steal …
                 c.total = nums.iter().take(8).sum();
                 c.idle = nums.get(3).copied().unwrap_or(0) + nums.get(4).copied().unwrap_or(0);
+            }
+            "os" => p.os = rest.trim().to_owned(),
+            "cpu" => {
+                let n: Vec<f64> = rest.split_whitespace().filter_map(|w| w.parse().ok()).collect();
+                cpu = Some((n.first().copied().unwrap_or(0.0), n.get(1).copied().unwrap_or(0.0)));
             }
             "nproc" => p.threads = nums.first().copied().unwrap_or(0) as f64,
             "mem" if rest.starts_with("MemTotal:") => {
@@ -171,6 +201,10 @@ pub fn parse_probe(text: &str, prev: Option<Counters>, at: i64) -> (Probe, Count
         p.busy = (busy * p.threads).clamp(0.0, p.threads);
         let secs = (c.at - prev.at) as f64 / 1000.0;
         p.builds = ((c.slice_usec.saturating_sub(prev.slice_usec)) as f64 / 1e6 / secs).clamp(0.0, p.busy);
+    }
+    if let Some((busy, builds)) = cpu {
+        p.busy = busy.clamp(0.0, p.threads);
+        p.builds = builds.clamp(0.0, p.busy);
     }
     (p, c)
 }
@@ -1043,7 +1077,7 @@ async fn round(
         let victims: Vec<&Job> = if paused { running.iter().collect() } else { running.iter().rev().take(1).collect() };
         for j in victims {
             let why = if paused { FROZEN_BY_OWNER } else { FROZEN_FOR_MEMORY };
-            if freeze(&data_dir, server, j.id, true).await.is_ok() {
+            if freeze(&data_dir, server, j.id, true, live_probe.mac()).await.is_ok() {
                 let id = j.id;
                 state.db.run(async move |c| move_state(c, id, "running", "paused", why).await).await?;
             }
@@ -1054,7 +1088,7 @@ async fn round(
         && !paused
         && live_probe.mem_free_gb > server.reserve_memory_gb + server.min_memory_gb / 2.0
     {
-        if freeze(&data_dir, server, j.id, false).await.is_ok() {
+        if freeze(&data_dir, server, j.id, false, live_probe.mac()).await.is_ok() {
             let id = j.id;
             state.db.run(async move |c| move_state(c, id, "paused", "running", "").await).await?;
         }
@@ -1101,29 +1135,66 @@ async fn round(
     Ok(())
 }
 
-async fn freeze(data_dir: &Path, server: &BuildServer, id: i64, on: bool) -> anyhow::Result<()> {
-    let verb = if on { "freeze" } else { "thaw" };
-    run_script(data_dir, server, &format!("systemctl --user {verb} af-job-{id}.service\n"), Duration::from_secs(20))
-        .await?;
+async fn freeze(data_dir: &Path, server: &BuildServer, id: i64, on: bool, mac: bool) -> anyhow::Result<()> {
+    run_script(data_dir, server, &freeze_script(id, on, mac), Duration::from_secs(20)).await?;
     Ok(())
+}
+
+/// What pauses (`on`) or resumes a job on its builder: its unit, or on a Mac its process group.
+fn freeze_script(id: i64, on: bool, mac: bool) -> String {
+    if mac {
+        let sig = if on { "STOP" } else { "CONT" };
+        format!("{MAC_JOBS}\ng=$(cat \"$P/af-job-{id}.pid\") && kill -{sig} -- \"-$g\"\n")
+    } else {
+        let verb = if on { "freeze" } else { "thaw" };
+        format!("systemctl --user {verb} af-job-{id}.service\n")
+    }
+}
+
+/// Whether a builder is a Mac, as its last probe said.
+fn is_mac(state: &crate::web::AppState, server: &BuildServer) -> bool {
+    state.remote.lock().unwrap_or_else(|e| e.into_inner()).servers.get(&server.name).is_some_and(|s| s.probe.mac())
 }
 
 /// Stops a job's unit on its builder. True once it's known not to run there; until then the job
 /// stays marked (`stop_pending`), keeps its slot, and the scheduler tries again when the builder
 /// answers.
 async fn try_stop(state: &crate::web::AppState, server: &BuildServer, id: i64) -> bool {
-    let unit = format!("af-job-{id}.service");
-    let script = format!(
-        "systemctl --user thaw {unit} 2>/dev/null
-systemctl --user stop {unit} 2>/dev/null
-! systemctl --user is-active --quiet {unit}
-"
-    );
+    let script = stop_script(id, is_mac(state, server));
     if run_script(&state.config.data_dir(), server, &script, Duration::from_secs(30)).await.is_err() {
         return false;
     }
     let _ = state.db.run(async move |c| set_stop_pending(c, id, false).await).await;
     true
+}
+
+/// What stops a job on its builder, and succeeds once it doesn't run there. On a Mac: its process
+/// group, gently first (TERM, then KILL after 10 seconds); no pid file means it has ended.
+fn stop_script(id: i64, mac: bool) -> String {
+    if mac {
+        format!(
+            r#"{MAC_JOBS}
+f="$P/af-job-{id}.pid"
+[ -f "$f" ] || exit 0
+g=$(cat "$f")
+case "$g" in ''|*[!0-9]*) exit 1 ;; esac
+kill -CONT -- "-$g" 2>/dev/null
+kill -TERM -- "-$g" 2>/dev/null
+i=0
+while kill -0 -- "-$g" 2>/dev/null && [ $i -lt 10 ]; do sleep 1; i=$((i + 1)); done
+kill -KILL -- "-$g" 2>/dev/null && sleep 1
+! kill -0 -- "-$g" 2>/dev/null && rm -f "$f"
+"#
+        )
+    } else {
+        let unit = format!("af-job-{id}.service");
+        format!(
+            "systemctl --user thaw {unit} 2>/dev/null
+systemctl --user stop {unit} 2>/dev/null
+! systemctl --user is-active --quiet {unit}
+"
+        )
+    }
 }
 
 /// Stops a job: the unit there, and the stream of its output.
@@ -1397,6 +1468,22 @@ set -- -p InaccessiblePaths=-"$C" -p InaccessiblePaths=-"$T" -p InaccessiblePath
   -p InaccessiblePaths=-"$HOME/.config/systemd" -p InaccessiblePaths=-"$HOME/.local/share/systemd"
 "#;
 
+/// On a Mac, where a running job's process group is kept (`$P/af-job-<id>.pid`): the job's own
+/// shell writes it (the builder starts every script as a group's leader) and removes it at the end.
+const MAC_JOBS: &str = r#"P="$HOME/.local/state/agentflow-builder/jobs""#;
+
+/// On a Mac, the sandbox profile (`S`, for `sandbox-exec`) that hides the builder's token from a
+/// job, as `HIDE` does with a unit's namespace on Linux: the token and its folder can't be read or
+/// written; the job pid files can't be written (a job could point its stop at something else);
+/// nor can `~/Library/LaunchAgents`, where a job could leave an agent that runs outside the
+/// sandbox at the next login, and `launchctl` doesn't start. What it doesn't fence: launchd itself
+/// (a program of the job's own talking to it); the token is safer on Linux.
+const HIDE_MAC: &str = r#"C="$HOME/.config/agentflow"
+T=${AGENTFLOW_BUILDER_TOKEN_FILE:-$C/builder.token}
+P="$HOME/.local/state/agentflow-builder/jobs"
+S="(version 1)(allow default)(deny file-read* file-write* (subpath \"$C\") (literal \"$T\"))(deny file-write* (subpath \"$P\") (subpath \"$HOME/Library/LaunchAgents\"))(deny process-exec (literal \"/bin/launchctl\"))"
+"#;
+
 /// The check before a job (T-168): one line, for `Guard::from_answer`.
 /// - Jobs run as the builder's own user and write to its home, so an earlier job can have left a
 ///   drop-in that changes the next job's unit (an empty `InaccessiblePaths=` shows it the token
@@ -1406,7 +1493,21 @@ set -- -p InaccessiblePaths=-"$C" -p InaccessiblePaths=-"$T" -p InaccessiblePath
 ///   nothing would be hidden and the check would pass all the same.
 /// - Hiding takes a mount namespace, which a user's units get only where unprivileged user
 ///   namespaces are allowed: a first unit finds out, by trying to read the token.
-fn guard_script(id: i64) -> String {
+fn guard_script(id: i64, mac: bool) -> String {
+    if mac {
+        // No drop-ins on a Mac; a path the profile can't quote leaves the token open.
+        return format!(
+            r#"{HIDE_MAC}case "$C$T" in *'"'*|*\\*) echo "open its token's path has a quote or a backslash, which the sandbox profile can't take"; exit 0 ;; esac
+if [ ! -f "$T" ]; then
+  echo "open this builder doesn't say where its token is; update agentflow-builder there"
+elif /usr/bin/sandbox-exec -p "$S" /bin/sh -c '! cat "$1" 2>/dev/null | grep -q .' sh "$T" 2>/dev/null; then
+  echo hidden
+else
+  echo "open sandbox-exec can't hide it on this Mac"
+fi
+"#
+        );
+    }
     format!(
         r#"{HIDE}for d in "$HOME/.config/systemd" "$HOME/.local/share/systemd" "$R/systemd"; do
   for f in "$d"/user*/service.d/*.conf "$d"/user*/af-.service.d/*.conf "$d"/user*/af-job-*.service.d/*.conf; do
@@ -1436,15 +1537,7 @@ fi
 /// The script itself runs outside that unit, so it takes none of its programs from the folders
 /// in the home that jobs write to: those are on the job's PATH only.
 fn job_script(server: &BuildServer, job: &Job, threads: i64, mem_high: f64, mem_max: f64, hide: bool) -> String {
-    let base = work_dir(server, &job.project, job.slot);
-    let workdir = if job.setup {
-        // `flow remote --setup`: tools go into the builder's home (the owner, 2026-11-13).
-        ".".to_owned()
-    } else if job.subdir.is_empty() {
-        format!("{base}/work")
-    } else {
-        format!("{base}/work/{}", job.subdir)
-    };
+    let (workdir, base) = job_dirs(server, job);
     format!(
         r#"J="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
 cd "$HOME"/{workdir} || exit 97
@@ -1462,6 +1555,51 @@ W=$(PATH="$J" command -v sccache 2>/dev/null || true)
         root = sh_quote(&server.root),
         cmd = sh_quote(&format!("exec 2>&1; {}", job.command_line())),
     )
+}
+
+/// The script a Mac runs for a job. No systemd there: the job's shell leads a process group of
+/// its own (the builder starts every script so) and writes it down, so the scheduler can pause
+/// (STOP, CONT) and stop the whole group; the command runs at niceness 10, in the sandbox that
+/// hides the builder's token where `guard_script` found that works. macOS has no memory limit for
+/// a group of processes: the scheduler's pause when memory runs short is all there is.
+///
+/// Its programs come by full path, never from the folders jobs write to (`J`, the job's PATH).
+fn job_script_mac(server: &BuildServer, job: &Job, threads: i64, hide: bool) -> String {
+    let (workdir, base) = job_dirs(server, job);
+    format!(
+        r#"J="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
+cd "$HOME"/{workdir} || exit 97
+W=$(PATH="$J" command -v sccache 2>/dev/null || true)
+{hide}/bin/mkdir -p "$P" && echo $$ > "$P/af-job-{id}.pid" || exit 97
+set -- /usr/bin/env PATH="$J" CARGO_TARGET_DIR="$HOME"/{base}/target CARGO_BUILD_JOBS={threads} CARGO_TERM_COLOR=never NO_COLOR=1 \
+  ${{W:+RUSTC_WRAPPER="$W" SCCACHE_DIR="$HOME"/{root}/.sccache SCCACHE_CACHE_SIZE=60G}}
+[ -n "$S" ] && set -- /usr/bin/sandbox-exec -p "$S" "$@"
+/usr/bin/nice -n 10 "$@" /bin/sh -c {cmd}
+c=$?
+/bin/rm -f "$P/af-job-{id}.pid"
+exit $c
+"#,
+        workdir = sh_quote(&workdir),
+        hide = if hide { HIDE_MAC.to_owned() } else { format!("{MAC_JOBS}\nS=\n") },
+        id = job.id,
+        base = sh_quote(&base),
+        root = sh_quote(&server.root),
+        cmd = sh_quote(&format!("exec 2>&1; {}", job.command_line())),
+    )
+}
+
+/// A job's folder to run in, and its project's work folder (both under the builder's home).
+fn job_dirs(server: &BuildServer, job: &Job) -> (String, String) {
+    let base = work_dir(server, &job.project, job.slot);
+    let workdir = if job.setup {
+        // `flow remote --setup`: tools go into the builder's home (the owner, 2026-11-13).
+        ".".to_owned()
+    } else if job.subdir.is_empty() {
+        format!("{base}/work")
+    } else {
+        format!("{base}/work/{}", job.subdir)
+    };
+    (workdir, base)
 }
 
 /// Keeps what a job's check found for its builder's page, and tells the owner in the Log when a
@@ -1600,7 +1738,8 @@ async fn run_started(
     let mem_max = (probe.mem_total_gb - server.reserve_memory_gb).max(mem_high + 2.0).floor();
     let command = job.command_line();
     // Can the job's unit be kept from the builder's token? (T-168)
-    let guard = run_script(&data_dir, &server, &guard_script(job.id), Duration::from_secs(60)).await;
+    let mac = probe.mac();
+    let guard = run_script(&data_dir, &server, &guard_script(job.id, mac), Duration::from_secs(60)).await;
     let hide = match guard.as_ref().ok().and_then(|answer| Guard::from_answer(answer)) {
         Some(Guard::Hidden) => {
             note_guard(&state, &server, &job, None).await;
@@ -1632,11 +1771,16 @@ async fn run_started(
             return;
         }
     };
-    let script = job_script(&server, &job, threads, mem_high, mem_max, hide);
-    out.line(&note(&format!(
-        "{command}   ({threads} threads to start with; low priority; memory up to {mem_high} GB)"
-    )))
-    .await;
+    let (script, memory) = if mac {
+        let pause = server.reserve_memory_gb;
+        (
+            job_script_mac(&server, &job, threads, hide),
+            format!("no memory limit on macOS: paused below {pause} GB free"),
+        )
+    } else {
+        (job_script(&server, &job, threads, mem_high, mem_max, hide), format!("memory up to {mem_high} GB"))
+    };
+    out.line(&note(&format!("{command}   ({threads} threads to start with; low priority; {memory})"))).await;
     flush(&state, &job, &mut out).await;
 
     let code = stream_daemon(&state, &server, &job, script, stop, &mut out).await;
@@ -1750,7 +1894,19 @@ impl Reconnected {
     /// has the `systemd-run` that streams it (`job_script` ends in it, so it's the builder's own
     /// child, as this script's shell is: `$PPID`). One left behind by a builder process that's gone
     /// streams to nobody, and its job's end would never come.
-    fn script(id: i64) -> String {
+    ///
+    /// On a Mac the job's shell is that child itself, and the leader of the job's process group.
+    fn script(id: i64, mac: bool) -> String {
+        if mac {
+            return format!(
+                r#"{MAC_JOBS}
+f="$P/af-job-{id}.pid"
+if [ -f "$f" ] && g=$(cat "$f") && kill -0 -- "-$g" 2>/dev/null; then
+  if [ "$(ps -o ppid= -p "$g" | tr -d ' ')" = "$PPID" ]; then echo streaming; else echo orphaned; fi
+else echo gone; fi
+"#
+            );
+        }
         format!(
             "if systemctl --user is-active --quiet af-job-{id}.service; then\n\
              \x20 if pgrep -P \"$PPID\" -f -- '--unit=af-job-{id} ' >/dev/null; then echo streaming; else echo orphaned; fi\n\
@@ -1819,7 +1975,7 @@ async fn follow(
                         && back_at.get_or_insert_with(std::time::Instant::now).elapsed() > RECONNECT_GRACE
                     {
                         back_at = None;
-                        let check = run_script(&state.config.data_dir(), server, &Reconnected::script(job.id), Duration::from_secs(15)).await;
+                        let check = run_script(&state.config.data_dir(), server, &Reconnected::script(job.id, is_mac(state, server)), Duration::from_secs(15)).await;
                         // Not answered, or not with an answer it knows: ask again after another grace.
                         if let Some(answer) = check.ok().and_then(|text| Reconnected::from_answer(&text)) {
                             conn = now_conn;
@@ -2372,7 +2528,7 @@ mod tests {
         // streaming, which would be the last time it's asked. It's asked again.
         assert_eq!(Reconnected::from_answer("odd"), None);
         assert_eq!(Reconnected::from_answer(""), None);
-        let script = Reconnected::script(42);
+        let script = Reconnected::script(42, false);
         assert!(script.contains("af-job-42.service") && script.contains("'--unit=af-job-42 '"), "{script}");
         // Only a systemd-run this builder process started streams to it.
         assert!(script.contains("pgrep -P \"$PPID\" -f"), "{script}");
@@ -2412,6 +2568,100 @@ mod tests {
         assert!(open.contains("\nset --\nexec systemd-run") && !open.contains("InaccessiblePaths"), "{open}");
     }
 
+    /// A Mac's probe: CPU use as it says it (threads), memory from vm_stat, the builds' memory.
+    #[test]
+    fn a_macs_probe_is_read() {
+        let text = "os Darwin\ncpu 3.25 1.5\nnproc 12\nmem MemTotal: 33554432 kB\nmem MemAvailable: 16777216 kB\nslice 0 2147483648\nmodel Apple M2 Pro\ndisk /dev/disk3s5 971350180 500000000 471350180 52% /System/Volumes/Data\n";
+        let (p, _) = parse_probe(text, None, 1);
+        assert!(p.mac() && p.model == "Apple M2 Pro", "{p:?}");
+        assert_eq!((p.threads, p.busy, p.builds), (12.0, 3.25, 1.5), "no earlier probe needed");
+        assert_eq!((p.mem_total_gb, p.mem_free_gb, p.mem_builds_gb), (32.0, 16.0, 2.0));
+        assert!((p.disk_free_gb - 449.5).abs() < 0.1, "{}", p.disk_free_gb);
+        let (linux, _) = parse_probe("os Linux\nnproc 8\n", None, 1);
+        assert!(!linux.mac() && linux.threads == 8.0);
+    }
+
+    /// A Mac's job (D-326): its shell leads a process group of its own and writes it down; the
+    /// scheduler pauses, resumes and stops the whole group by it, and asks whether the builder
+    /// still streams it. Everything but the sandbox runs on Linux too, so it's run for real here;
+    /// the CI job on macOS runs it there, with the sandbox (`macos_*` tests).
+    #[test]
+    fn a_macs_job_runs_in_a_process_group_that_pauses_and_stops() {
+        use std::io::BufRead;
+        use std::os::unix::process::CommandExt;
+        let home = tempfile::tempdir().unwrap();
+        let h = home.path();
+        let server = BuildServer { name: "mac".into(), root: "agentflow".into(), ..Default::default() };
+        std::fs::create_dir_all(h.join("agentflow/p/work")).unwrap();
+        let start = |id: i64, command: &str| {
+            let mut job = test_job(id, 1);
+            job.command = vec!["sh".into(), "-c".into(), command.into()];
+            let mut c = std::process::Command::new("sh");
+            // As the builder starts every script on a Mac: a process group of its own.
+            c.arg("-c").arg(job_script_mac(&server, &job, 2, false)).env("HOME", h).process_group(0);
+            c.stdout(std::process::Stdio::piped()).spawn().unwrap()
+        };
+        let run = |script: String| {
+            let o = std::process::Command::new("sh").arg("-c").arg(script).env("HOME", h).output().unwrap();
+            (o.status.success(), String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        };
+        let state = |pid: u32| run(format!("ps -o stat= -p {pid}")).1;
+        let pids = h.join(".local/state/agentflow-builder/jobs");
+
+        // The command's exit code is the job's; its pid file goes with it.
+        let mut quick = start(3, "echo \"$CARGO_BUILD_JOBS $CARGO_TARGET_DIR\"; exit 3");
+        let out = std::io::read_to_string(quick.stdout.take().unwrap()).unwrap();
+        assert_eq!(quick.wait().unwrap().code(), Some(3));
+        assert_eq!(out.trim(), format!("2 {}/agentflow/p/target", h.display()));
+        assert!(!pids.join("af-job-3.pid").exists());
+
+        let mut job = start(7, "echo started; sleep 60 & wait");
+        let mut lines = std::io::BufReader::new(job.stdout.take().unwrap()).lines();
+        assert_eq!(lines.next().unwrap().unwrap(), "started");
+        let pid = job.id();
+        // The builder waits for its scripts, so a stopped job's shell is reaped at once.
+        let reaper = std::thread::spawn(move || job.wait());
+        let written = std::fs::read_to_string(pids.join("af-job-7.pid")).unwrap();
+        assert_eq!(written.trim(), pid.to_string(), "the job's shell leads its group");
+        assert_eq!(run(Reconnected::script(7, true)).1, "streaming", "its builder (this test) still has it");
+
+        let pause = |on: bool| run(freeze_script(7, on, true));
+        assert!(pause(true).0);
+        assert!(state(pid).starts_with('T'), "paused: {}", state(pid));
+        assert!(pause(false).0);
+        assert!(!state(pid).starts_with('T'), "running again: {}", state(pid));
+
+        let (stopped, _) = run(stop_script(7, true));
+        assert!(stopped, "stop says it's over");
+        assert!(reaper.join().unwrap().is_ok());
+        assert!(!pids.join("af-job-7.pid").exists(), "its pid file is gone");
+        assert_eq!(run(Reconnected::script(7, true)).1, "gone");
+        assert!(run(stop_script(7, true)).0, "stopping an ended job succeeds");
+    }
+
+    /// A Mac's job script: programs by full path, the job's PATH only for the job, the sandbox
+    /// where the check found it works, and no systemd.
+    #[test]
+    fn a_macs_job_script_hides_the_token_in_a_sandbox() {
+        let server = BuildServer { name: "mac".into(), root: "agentflow".into(), ..Default::default() };
+        let mut job = test_job(7, 1);
+        job.command = vec!["cargo".into(), "test".into()];
+        let script = job_script_mac(&server, &job, 8, true);
+        assert!(!script.contains("systemd"), "{script}");
+        for want in [
+            r#"(deny file-read* file-write* (subpath \"$C\") (literal \"$T\"))"#,
+            r#"(subpath \"$HOME/Library/LaunchAgents\")"#,
+            r#"[ -n "$S" ] && set -- /usr/bin/sandbox-exec -p "$S" "$@""#,
+            r#"/usr/bin/nice -n 10 "$@" /bin/sh -c 'exec 2>&1; cargo test'"#,
+            r#"set -- /usr/bin/env PATH="$J" "#,
+        ] {
+            assert!(script.contains(want), "{want} is missing:\n{script}");
+        }
+        assert!(!script.contains("export PATH"), "{script}");
+        let open = job_script_mac(&server, &job, 8, false);
+        assert!(open.contains("\nS=\n") && !open.contains("(version 1)"), "{open}");
+    }
+
     /// Review of #198, items 1a and 4: the check before a job, run as the builder runs it, with a
     /// stand-in for `systemd-run`.
     #[test]
@@ -2434,7 +2684,11 @@ mod tests {
         let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
         let ask = |token_file: Option<&std::path::Path>| {
             let mut c = std::process::Command::new("sh");
-            c.arg("-c").arg(guard_script(7)).env("HOME", h).env("PATH", &path).env("XDG_RUNTIME_DIR", h.join("run"));
+            c.arg("-c")
+                .arg(guard_script(7, false))
+                .env("HOME", h)
+                .env("PATH", &path)
+                .env("XDG_RUNTIME_DIR", h.join("run"));
             match token_file {
                 Some(t) => c.env("AGENTFLOW_BUILDER_TOKEN_FILE", t),
                 None => c.env_remove("AGENTFLOW_BUILDER_TOKEN_FILE"),
