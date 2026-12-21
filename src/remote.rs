@@ -1144,7 +1144,7 @@ async fn freeze(data_dir: &Path, server: &BuildServer, id: i64, on: bool, mac: b
 fn freeze_script(id: i64, on: bool, mac: bool) -> String {
     if mac {
         let sig = if on { "STOP" } else { "CONT" };
-        format!("{MAC_JOBS}\ng=$(cat \"$P/af-job-{id}.pid\") && kill -{sig} -- \"-$g\"\n")
+        format!("{MAC_JOBS}\ng=$(cat \"$P/af-job-{id}.pid\") && kill -s {sig} -- \"-$g\"\n")
     } else {
         let verb = if on { "freeze" } else { "thaw" };
         format!("systemctl --user {verb} af-job-{id}.service\n")
@@ -1178,12 +1178,12 @@ f="$P/af-job-{id}.pid"
 [ -f "$f" ] || exit 0
 g=$(cat "$f")
 case "$g" in ''|*[!0-9]*) exit 1 ;; esac
-kill -CONT -- "-$g" 2>/dev/null
-kill -TERM -- "-$g" 2>/dev/null
+kill -s CONT -- "-$g" 2>/dev/null
+kill -s TERM -- "-$g" 2>/dev/null
 i=0
-while kill -0 -- "-$g" 2>/dev/null && [ $i -lt 10 ]; do sleep 1; i=$((i + 1)); done
-kill -KILL -- "-$g" 2>/dev/null && sleep 1
-! kill -0 -- "-$g" 2>/dev/null && rm -f "$f"
+while kill -s 0 -- "-$g" 2>/dev/null && [ $i -lt 10 ]; do sleep 1; i=$((i + 1)); done
+kill -s KILL -- "-$g" 2>/dev/null && sleep 1
+! kill -s 0 -- "-$g" 2>/dev/null && rm -f "$f"
 "#
         )
     } else {
@@ -1470,6 +1470,8 @@ set -- -p InaccessiblePaths=-"$C" -p InaccessiblePaths=-"$T" -p InaccessiblePath
 
 /// On a Mac, where a running job's process group is kept (`$P/af-job-<id>.pid`): the job's own
 /// shell writes it (the builder starts every script as a group's leader) and removes it at the end.
+/// The group is signalled as `kill -s SIG -- -PGID`, the one form both bash (a Mac's sh) and dash
+/// read: dash takes `kill -0 -- -PGID` for a bad number.
 const MAC_JOBS: &str = r#"P="$HOME/.local/state/agentflow-builder/jobs""#;
 
 /// On a Mac, the sandbox profile (`S`, for `sandbox-exec`) that hides the builder's token from a
@@ -1908,7 +1910,7 @@ impl Reconnected {
             return format!(
                 r#"{MAC_JOBS}
 f="$P/af-job-{id}.pid"
-if [ -f "$f" ] && g=$(cat "$f") && kill -0 -- "-$g" 2>/dev/null; then
+if [ -f "$f" ] && g=$(cat "$f") && kill -s 0 -- "-$g" 2>/dev/null; then
   if [ "$(ps -o ppid= -p "$g" | tr -d ' ')" = "$PPID" ]; then echo streaming; else echo orphaned; fi
 else echo gone; fi
 "#
