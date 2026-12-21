@@ -39,6 +39,7 @@ pub fn routes() -> Router<AppState> {
         .route("/machine/servers/{name}/resume", post(resume))
         .route("/settings/build-servers/{name}/limits", post(save_limits))
         .route("/settings/build-servers/{name}/rename", post(rename_server))
+        .route("/settings/build-servers/{name}/description", post(save_description))
         .route("/settings/build-servers/{name}/remove", post(remove_server))
 }
 
@@ -88,27 +89,39 @@ async fn start(State(state): State<AppState>, Extension(actor): Extension<Actor>
         return json_error(StatusCode::FORBIDDEN, "only project agents run jobs on build servers");
     };
     let servers = remote::servers(&state);
-    // The one asked for, else the one the owner picked for the project in its Settings.
+    // Only the project's own builders (the owner, 2026-12-21, D-327: "The agents are then only
+    // allowed to use their assigned builders"): the one asked for, else its default.
     let pid = *project_id;
-    let picked = state.db.run(async move |c| remote::project_server(c, pid).await).await.ok().flatten();
-    let wanted = s.server.clone().or(picked);
-    let Some(server) = wanted.as_ref().and_then(|n| servers.iter().find(|b| &b.name == n)) else {
-        // Nothing picked: said apart from offline, naming the builders that are online, so an agent
-        // doesn't quietly build here while one waits (the owner, 2026-11-17).
-        let online: Vec<String> =
-            servers.iter().map(|b| b.name.clone()).filter(|n| crate::builders::hub().is_online(n)).collect();
-        let why = match (&wanted, online.first()) {
-            (Some(n), _) => format!("there's no build server called {n}"),
-            (None, Some(first)) => format!(
-                "no build server is picked for this project (the owner picks one in its Settings); online now: {} (flow remote --server {first} --name \"…\" -- …)",
-                online.join(", ")
-            ),
-            (None, None) => "no build server is picked for this project and none is online; build here instead".into(),
+    let mine = match state.db.run(async move |c| remote::project_builders(c, pid).await).await {
+        Ok(v) => v,
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
+    };
+    let names = || mine.iter().map(|b| b.name.as_str()).collect::<Vec<_>>().join(", ");
+    if let Some(n) = &s.server
+        && !mine.iter().any(|b| &b.name == n)
+    {
+        let why = if mine.is_empty() {
+            format!(
+                "{n} isn't one of {slug}'s build servers: it has none (the owner assigns them in the project's Settings); build here instead"
+            )
+        } else {
+            format!(
+                "{n} isn't one of {slug}'s build servers (the owner assigns them in the project's Settings); yours: {}",
+                names()
+            )
         };
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({"error": why, "offline": false, "none_picked": true, "online": online})),
-        )
+        return (StatusCode::FORBIDDEN, Json(json!({"error": why, "not_assigned": true, "builders": names()})))
+            .into_response();
+    }
+    let wanted = s.server.clone().or_else(|| mine.first().map(|b| b.name.clone()));
+    let Some(server) = wanted.as_ref().and_then(|n| servers.iter().find(|b| &b.name == n)) else {
+        // None assigned: said apart from offline (exit 78, not 75), so the agent knows to ask
+        // rather than wait for one to come back.
+        let why = match &wanted {
+            Some(n) => format!("there's no build server called {n}"),
+            None => "no build server is assigned to this project (the owner assigns them in its Settings); build here instead".into(),
+        };
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": why, "offline": false, "none_picked": true})))
             .into_response();
     };
     if !crate::builders::hub().is_online(&server.name) {
@@ -689,8 +702,10 @@ pub struct ServerSetting {
     pub online: bool,
     /// Under the name: "online · builder 0.0.0-dev+g92b2be2", "offline · last seen 2 h ago".
     pub state: String,
-    /// "32 threads · 92 GB · RTX 5090"
+    /// "macOS · 18 threads · 128 GB", "Linux · 32 threads · 92 GB · RTX 5090"
     pub machine: String,
+    /// What it's for, in the owner's words; its projects' agents read it (D-327).
+    pub description: String,
     pub running: usize,
     pub queued: usize,
     /// Expanded: (label, value, detail).
@@ -715,8 +730,9 @@ pub struct ServersCard {
 /// Messages after the card's buttons; the query names one, never free text.
 fn card_notice(code: &str) -> Option<(bool, String)> {
     Some(match code {
-        "removed" => (true, "Removed. Projects that used it build where their agent is.".into()),
+        "removed" => (true, "Removed. Projects that used it no longer have it among their build servers.".into()),
         "saved" => (true, "Limits saved.".into()),
+        "described" => (true, "Saved. Its projects' agents see it the next time they check.".into()),
         "renamed" => (true, "Renamed. It reconnects under the new name.".into()),
         c if c.starts_with("error-") => (
             false,
@@ -724,6 +740,7 @@ fn card_notice(code: &str) -> Option<(bool, String)> {
                 "error-name" => "That name is taken, or isn't letters, digits, - _ .".into(),
                 "error-busy" => "It has jobs waiting or running; cancel them first.".into(),
                 "error-limits" => "The limits can't be negative, and folders are kept at least a day.".into(),
+                "error-description" => "Say what it's for in 300 characters at most.".into(),
                 _ => "That didn't work; see the Log.".into(),
             },
         ),
@@ -736,8 +753,23 @@ pub async fn servers_card(state: &AppState, code: Option<&str>) -> anyhow::Resul
     let (picks, with_token): (Vec<(String, String)>, Vec<String>) = state
         .db
         .run(async |c| {
-            let rows = q!("SELECT b.server, p.name FROM project_build_server b JOIN projects p ON p.id = b.project_id ORDER BY p.name").rows(c).await.map(|v| v.into_iter().map(|r| -> anyhow::Result<_> { let r = &r; Ok((r.get(0)?, r.get(1)?)) }))?.collect::<Result<_, _>>()?;
-            let names = q!("SELECT DISTINCT name FROM tokens WHERE kind = 'builder' AND revoked_at IS NULL").col(c).await.map(|v| v.into_iter().map(anyhow::Ok))?.collect::<Result<_, _>>()?;
+            let rows = q!(
+                "SELECT b.server, p.name FROM project_builders b JOIN projects p ON p.id = b.project_id ORDER BY p.name"
+            )
+            .rows(c)
+            .await
+            .map(|v| {
+                v.into_iter().map(|r| -> anyhow::Result<_> {
+                    let r = &r;
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+            })?
+            .collect::<Result<_, _>>()?;
+            let names = q!("SELECT DISTINCT name FROM tokens WHERE kind = 'builder' AND revoked_at IS NULL")
+                .col(c)
+                .await
+                .map(|v| v.into_iter().map(anyhow::Ok))?
+                .collect::<Result<_, _>>()?;
             Ok((rows, names))
         })
         .await?;
@@ -779,6 +811,9 @@ pub async fn servers_card(state: &AppState, code: Option<&str>) -> anyhow::Resul
             let gpu = p.gpu_name.replace("NVIDIA GeForce ", "");
             let machine = if p.threads > 0.0 {
                 let mut m = format!("{} threads · {:.0} GB", p.threads, p.mem_total_gb);
+                if !p.os.is_empty() {
+                    m = format!("{} · {m}", remote::os_label(&p.os));
+                }
                 if !gpu.is_empty() {
                     m.push_str(&format!(" · {gpu}"));
                 }
@@ -848,6 +883,7 @@ pub async fn servers_card(state: &AppState, code: Option<&str>) -> anyhow::Resul
                 online,
                 state,
                 machine,
+                description: b.description.clone(),
                 running: jobs.iter().filter(|j| j.state != "queued").count(),
                 queued: jobs.iter().filter(|j| j.state == "queued").count(),
                 facts,
@@ -909,6 +945,32 @@ pub async fn save_limits(
     }
     remote::reload(&state).await;
     Ok(back_to_card("saved"))
+}
+
+#[derive(serde::Deserialize)]
+pub struct Description {
+    #[serde(default)]
+    description: String,
+}
+
+/// What a builder is for, in the owner's words (the owner, 2026-12-21, D-327: "an optional
+/// description per builder for what it can be used").
+pub async fn save_description(
+    State(state): State<AppState>,
+    Extension(actor): Extension<Actor>,
+    Path(name): Path<String>,
+    axum::Form(f): axum::Form<Description>,
+) -> AppResult<Response> {
+    actor.require_owner()?;
+    find_server(&state, &name)?;
+    let (n, d) = (name.clone(), f.description.clone());
+    if state.db.run(async move |c| remote::set_description(c, &n, &d).await).await.is_err() {
+        return Ok(back_to_card("error-description"));
+    }
+    remote::reload(&state).await;
+    activity::write(&state.db, Entry::new(&actor, Via::Page, Action::Write, format!("builder {name}: what it's for")))
+        .await;
+    Ok(back_to_card("described"))
 }
 
 #[derive(serde::Deserialize)]
@@ -975,6 +1037,7 @@ mod tests {
             online: true,
             state: "online · builder 0.0.0-dev".into(),
             machine: "32 threads · 92 GB".into(),
+            description: String::new(),
             running: 1,
             queued: 0,
             facts: Vec::new(),
