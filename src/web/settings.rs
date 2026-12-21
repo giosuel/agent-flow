@@ -135,6 +135,8 @@ struct SettingsPage {
     public_url: String,
     /// The newest glibc the `flow` handed out needs ("" if it can't be told).
     glibc: String,
+    /// What the `flow` handed out runs on, e.g. "Linux x86-64".
+    flow_platform: &'static str,
     /// Whether the server hands out `flow` for Macs too (see [`crate::clients`]).
     mac: bool,
     passkeys: Vec<PasskeyView>,
@@ -671,11 +673,14 @@ async fn render_page(
         build_servers: super::remote::servers_card(state, bs).await?,
         passkeys_available: state.passkeys.available(),
         public_url: state.config.public_url.clone(),
-        mac: crate::clients::offered(&state.config, crate::clients::MAC),
+        // A server whose own flow is a Mac's names Macs once, as its own platform.
+        mac: !super::approvals::flow_is_mac(&state.config.flow_bin())
+            && crate::clients::offered(&state.config, crate::clients::MAC),
         glibc: {
             let flow = state.config.flow_bin();
             tokio::task::spawn_blocking(move || super::approvals::flow_glibc(&flow)).await.unwrap_or_default()
         },
+        flow_platform: super::approvals::flow_platform(&state.config.flow_bin()).name,
         passkeys: passkeys
             .into_iter()
             .map(|p| PasskeyView { id: p.id, name: p.name, added: ago(p.created_at, now), used: when(p.last_used_at) })

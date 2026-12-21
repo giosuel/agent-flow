@@ -1052,7 +1052,7 @@ ol.lrows { padding: 0; margin: 0; list-style: none; gap: 0; }
   .sl-item > summary > .sl-chev { grid-row: 1; grid-column: 3; }
   .sl-add > summary { grid-template-columns: 18px minmax(0, 1fr); }
   .sl-c > summary { grid-template-columns: 10px minmax(0, 1fr) 18px; }
-  .sl-add > summary > .sl-proj { grid-column: 2; }
+  .sl-add > summary > .sl-proj { grid-column: 2; white-space: normal; }
   .sl-body { padding: 14px; }
   .sl-cols { grid-template-columns: minmax(0, 1fr); gap: 20px; }
   .sl-c > summary > .sl-machine { display: none; }

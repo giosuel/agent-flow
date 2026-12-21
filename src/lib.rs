@@ -25,8 +25,11 @@ pub mod github;
 pub mod handbook;
 pub mod hands;
 pub mod hardening;
+pub mod launchd;
 pub mod logview;
 pub mod machine;
+#[cfg(target_os = "macos")]
+pub mod macos;
 pub mod markdown;
 pub mod mcp;
 pub mod notes;

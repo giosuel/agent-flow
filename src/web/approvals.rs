@@ -458,8 +458,14 @@ pub(super) async fn sum_of(path: std::path::PathBuf) -> Response {
 async fn install_script(State(state): State<AppState>) -> Response {
     let url = state.config.public_url.trim_end_matches('/').to_owned();
     let flow = state.config.flow_bin();
-    let glibc = tokio::task::spawn_blocking(move || flow_glibc(&flow)).await.unwrap_or_default();
-    let script = INSTALL_SH.replace("@URL@", &url).replace("@GLIBC@", &glibc);
+    let (glibc, platform) = tokio::task::spawn_blocking(move || (flow_glibc(&flow), flow_platform(&flow)))
+        .await
+        .unwrap_or((String::new(), Platform::HERE));
+    let script = INSTALL_SH
+        .replace("@URL@", &url)
+        .replace("@GLIBC@", &glibc)
+        .replace("@UNAME@", platform.uname)
+        .replace("@OFFERED@", &offered(platform));
     ([(header::CONTENT_TYPE, "text/x-shellscript; charset=utf-8")], script).into_response()
 }
 
@@ -481,6 +487,68 @@ pub(crate) fn flow_glibc(path: &std::path::Path) -> String {
     let v = std::fs::read(path).ok().and_then(|b| glibc_needed(&b)).unwrap_or_default();
     *last = Some((key, v.clone()));
     v
+}
+
+/// The platforms the install script serves, in words: the server's own `flow`, and Macs with
+/// Apple silicon (from the clients folder or the release) when that isn't already its own.
+fn offered(own: Platform) -> String {
+    if own == Platform::MAC_ARM { own.name.to_owned() } else { format!("{} and Macs with Apple silicon", own.name) }
+}
+
+/// What a program handed out runs on: as `uname -s`-`uname -m` say it, and in words.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Platform {
+    pub uname: &'static str,
+    pub name: &'static str,
+}
+
+impl Platform {
+    const LINUX_X86: Platform = Platform { uname: "Linux-x86_64", name: "Linux x86-64" };
+    const LINUX_ARM: Platform = Platform { uname: "Linux-aarch64", name: "Linux ARM64" };
+    const MAC_ARM: Platform = Platform { uname: "Darwin-arm64", name: "macOS on Apple silicon" };
+    const MAC_X86: Platform = Platform { uname: "Darwin-x86_64", name: "macOS on Intel" };
+    /// This server's own, which the `flow` next to it is built for.
+    pub const HERE: Platform = if cfg!(target_os = "macos") {
+        if cfg!(target_arch = "aarch64") { Self::MAC_ARM } else { Self::MAC_X86 }
+    } else if cfg!(target_arch = "aarch64") {
+        Self::LINUX_ARM
+    } else {
+        Self::LINUX_X86
+    };
+}
+
+/// The platform of the `flow` handed out, from its header (a server on a Mac hands out a Mac's
+/// `flow` unless `flow_bin` names another); this server's own when it can't be told.
+pub(crate) fn flow_platform(path: &std::path::Path) -> Platform {
+    use std::io::Read;
+    let mut head = [0u8; 20];
+    let read = std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut head));
+    if read.is_err() {
+        return Platform::HERE;
+    }
+    platform_of(&head).unwrap_or(Platform::HERE)
+}
+
+/// Whether the `flow` handed out is itself a Mac's (a server on a Mac, D-328): then it's also what
+/// Macs get at `/download/macos-aarch64/`. Only from the file's header, never this server's guess.
+pub(crate) fn flow_is_mac(path: &std::path::Path) -> bool {
+    use std::io::Read;
+    let mut head = [0u8; 20];
+    std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut head)).is_ok()
+        && platform_of(&head) == Some(Platform::MAC_ARM)
+}
+
+/// ELF's machine (at 18) or a 64-bit Mach-O's CPU type (at 4).
+fn platform_of(head: &[u8; 20]) -> Option<Platform> {
+    let le16 = u16::from_le_bytes([head[18], head[19]]);
+    let le32 = u32::from_le_bytes([head[4], head[5], head[6], head[7]]);
+    match &head[..4] {
+        b"\x7fELF" if le16 == 0x3e => Some(Platform::LINUX_X86),
+        b"\x7fELF" if le16 == 0xb7 => Some(Platform::LINUX_ARM),
+        b"\xcf\xfa\xed\xfe" if le32 == 0x0100_000c => Some(Platform::MAC_ARM),
+        b"\xcf\xfa\xed\xfe" if le32 == 0x0100_0007 => Some(Platform::MAC_X86),
+        _ => None,
+    }
 }
 
 /// The highest `GLIBC_x.y` a 64-bit little-endian ELF program asks for in its version needs
@@ -588,10 +656,13 @@ build_it() {
 os=$(uname -s) arch=$(uname -m)
 # A terminal under Rosetta says x86_64 on Apple silicon too.
 if [ "$os-$arch" = Darwin-x86_64 ] && [ "$(sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ]; then arch=arm64; fi
+mac=
+if [ "$os" = Darwin ]; then mac=1; fi
+# The server's own platform first (its own flow), then Macs (the programs added for them).
 case "$os-$arch" in
-  Linux-x86_64) dl="$url/download" mac= ;;
-  Darwin-arm64) dl="$url/download/macos-aarch64" mac=1 need= ;;
-  *) say "This server hands out flow for Linux on x86-64 and Macs with Apple silicon; this is $os $arch."
+  @UNAME@) dl="$url/download" ;;
+  Darwin-arm64) dl="$url/download/macos-aarch64" need= ;;
+  *) say "This server hands out flow for @OFFERED@; this is $os $arch."
      build_it ;;
 esac
 have=$(ldd --version 2>/dev/null | head -n1 | grep -oE '[0-9]+\.[0-9]+$' || true)
@@ -680,6 +751,30 @@ fi
 
 #[cfg(test)]
 mod tests {
+    /// A server on a Mac hands out a Mac's flow (D-328): its install script and Settings say so,
+    /// rather than offering it to Linux machines.
+    #[test]
+    fn a_macs_flow_is_told_from_a_linux_one() {
+        use super::{Platform, platform_of};
+        let head = |magic: &[u8], at4: u32, at18: u16| {
+            let mut h = [0u8; 20];
+            h[..4].copy_from_slice(magic);
+            h[4..8].copy_from_slice(&at4.to_le_bytes());
+            h[18..20].copy_from_slice(&at18.to_le_bytes());
+            h
+        };
+        assert_eq!(platform_of(&head(b"\x7fELF", 0x0001_0102, 0x3e)), Some(Platform::LINUX_X86));
+        assert_eq!(platform_of(&head(b"\x7fELF", 0x0001_0102, 0xb7)), Some(Platform::LINUX_ARM));
+        assert_eq!(platform_of(&head(b"\xcf\xfa\xed\xfe", 0x0100_000c, 0)), Some(Platform::MAC_ARM));
+        assert_eq!(platform_of(&head(b"\xcf\xfa\xed\xfe", 0x0100_0007, 0)), Some(Platform::MAC_X86));
+        assert_eq!(platform_of(&head(b"#!/b", 0, 0)), None);
+        // This test program is built for the machine it runs on.
+        let me = super::flow_platform(&std::env::current_exe().unwrap());
+        assert_eq!(me, Platform::HERE);
+        let unknown = super::flow_platform(std::path::Path::new("/no/such/flow"));
+        assert_eq!(unknown, Platform::HERE);
+    }
+
     #[test]
     fn glibc_needed_is_the_highest_version_asked_for() {
         let elf = super::elf_needing(&["GLIBC_2.2.5", "GLIBC_2.17", "GLIBC_PRIVATE", "GLIBC_2.4"]);

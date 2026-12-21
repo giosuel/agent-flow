@@ -6,7 +6,8 @@ description: Install the server, add your passkey, connect a machine, and set up
 import { Steps, Tabs, TabItem, Aside } from '@astrojs/starlight/components';
 
 This sets up AgentFlow on a Linux server that the agents also run on, the recommended way: the
-server as its own Unix user, so the agents can't read its database, tokens or sessions.
+server as its own Unix user, so the agents can't read its database, tokens or sessions. It runs
+on a Mac too, with launchd: [Self-hosting](/docs/self-hosting/#on-a-mac) says how.
 
 **You need** a Linux server, a domain name with https in front of it (passkeys and push
 notifications need one), [Claude Code](https://claude.com/claude-code) where the agents run, and
@@ -85,7 +86,8 @@ notifications need one), [Claude Code](https://claude.com/claude-code) where the
    sudo flow server setup
    ```
 
-   While nobody is set up, the first start also logs such a link (`journalctl -u agentflow`).
+   While nobody is set up, the first start also logs such a link (`journalctl -u agentflow`; on
+   a Mac, `/Library/Logs/AgentFlow/agentflow.log`).
    Only the admin invites others: Settings › People, or `sudo flow server invite`.
 
 5. **Connect a machine.** On each machine where agents run or where you want `flow run`, as the
@@ -102,9 +104,10 @@ notifications need one), [Claude Code](https://claude.com/claude-code) where the
    The same command works on a Mac with Apple silicon. `flow update` replaces `flow` with the
    server's, on Linux and on a Mac.
 
-   The server hands Macs only programs of its own version. A released server takes them from its
-   GitHub release the first time a Mac asks (`releases_url` in the config). A server built from
-   source has none until you give it some: on a Mac, in a checkout of the server's commit, build
+   The server hands out its own `flow` (a server on a Mac, a Mac's), and to Macs with Apple
+   silicon only programs of its own version. A released Linux server takes those from its GitHub
+   release the first time a Mac asks (`releases_url` in the config). A server built from source
+   has none for Macs until you give it some: on a Mac, in a checkout of the server's commit, build
    them, copy them to the server, and add them there as the server's user:
 
    ```sh

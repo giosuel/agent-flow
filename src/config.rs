@@ -11,7 +11,15 @@ use crate::util::expand_home;
 
 pub const SYSTEM_PATH: &str = "/etc/agentflow/config.toml";
 /// A system install's socket for `sudo flow server setup`, `invite` and `add-device` (systemd's RuntimeDirectory).
+#[cfg(not(target_os = "macos"))]
 pub const SYSTEM_ADMIN_SOCKET: &str = "/run/agentflow/admin.sock";
+#[cfg(target_os = "macos")]
+pub const SYSTEM_ADMIN_SOCKET: &str = MAC_SYSTEM_ADMIN_SOCKET;
+/// A Mac's system install keeps it in a folder of AgentFlow's own (`agentflow setup` makes it and
+/// names it in the config): a Mac has no RuntimeDirectory, and empties /var/run at boot.
+pub const MAC_SYSTEM_ADMIN_SOCKET: &str = "/Library/AgentFlow/run/admin.sock";
+/// A Mac's user install's socket, in the server's user's home (a Mac has no XDG_RUNTIME_DIR).
+pub const MAC_USER_ADMIN_SOCKET: &str = "Library/Application Support/AgentFlow/admin.sock";
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -39,7 +47,8 @@ pub struct Config {
     /// No longer used (the handbook left git, 2026-11-18); kept so older configs still load.
     pub handbook_repo: String,
     /// The socket for `sudo flow server setup` and the like; empty: `$XDG_RUNTIME_DIR/agentflow/admin.sock`
-    /// for a user install, `/run/agentflow/admin.sock` otherwise.
+    /// for a user install, `/run/agentflow/admin.sock` otherwise. On a Mac:
+    /// `~/Library/Application Support/AgentFlow/admin.sock` (a Mac's system install names its own).
     pub admin_socket: String,
     /// The `flow` program the server hands out for download and writes into hooks; empty: the one
     /// installed next to the server.
@@ -220,6 +229,12 @@ impl Config {
     pub fn admin_socket(&self) -> PathBuf {
         if !self.admin_socket.is_empty() {
             return expand_home(&self.admin_socket);
+        }
+        if cfg!(target_os = "macos") {
+            return match std::env::var_os("HOME") {
+                Some(h) if !h.is_empty() => PathBuf::from(h).join(MAC_USER_ADMIN_SOCKET),
+                _ => PathBuf::from(SYSTEM_ADMIN_SOCKET),
+            };
         }
         match std::env::var_os("XDG_RUNTIME_DIR") {
             Some(d) if !d.is_empty() => PathBuf::from(d).join("agentflow").join("admin.sock"),

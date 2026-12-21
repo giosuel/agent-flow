@@ -25,7 +25,7 @@ external_token_file = ""               # GitHub token for other people's reposit
 git_host = "https://github.com"        # where drafts' repositories are fetched and pushed
 flow_bin = ""                          # the flow handed out; empty: the one next to the server
 releases_url = "https://github.com/giosuel/agent-flow/releases/download"  # a released server's Mac programs; empty: never
-admin_socket = ""                      # for `flow server setup`, `invite`, `add-device`; empty: the default
+admin_socket = ""                      # for `flow server setup`, `invite`, `add-device`; empty: the default (below)
 
 # When AgentFlow runs as its own user (agentflow setup writes these):
 agents_home = "/home/agents"           # where ~/ points: the agents' home
@@ -44,6 +44,8 @@ password_file = ""                     # the database password, kept out of the 
 | `local_transcripts` | Off: conversations come from each project's hooks (`flow sync`), wherever they run, and nothing else on the machine is read. |
 | `external_token_file` | A token with `public_repo`, read only when the owner presses Send. The token can also be set in **Settings › GitHub**. |
 | `handbook_dir` | The old ai-handbook checkout, imported once while the handbook is empty. |
+| `admin_socket` | Empty: `$XDG_RUNTIME_DIR/agentflow/admin.sock` for a user's server, `/run/agentflow/admin.sock` for the system's. On a Mac, `~/Library/Application Support/AgentFlow/admin.sock`; a Mac's `agentflow setup` writes `/Library/AgentFlow/run/admin.sock`. |
+| `hands_socket` | On a Mac, `agentflow setup` writes `/Library/AgentFlow/hands/hands.sock`. |
 
 Still accepted so older configs load, and no longer used: `handbook_repo`, `git_author`,
 `github_writes`, `build_servers`.

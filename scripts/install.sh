@@ -4,6 +4,8 @@
 # when it's online), and (re)starts the user service. Also installs our own instance's daily backup
 # (scripts/backup.py as ~/.local/bin/agentflow-backup, with a timer); it isn't in the packages.
 # Run from a checkout on the server. Uses its own target dir and a memory cap (shared machine).
+# On a Mac (D-328) it builds here, without a cap (a Mac has none to give), and the server runs as a
+# launchd agent of this user (`agentflow launch-agent`); the daily backup's timer is Linux's only.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/agentflow-target}"
@@ -14,8 +16,11 @@ export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/agentflow-target}"
 # built here as before.
 T=x86_64-unknown-linux-gnu
 rel=""
+# A Mac that is the server (D-328) builds here; the Mac programs for other Macs are then its own.
+darwin=""
+if [ "$(uname -s)" = Darwin ]; then darwin=1; fi
 remote="" named=""
-if [ -n "${AGENTFLOW_TOKEN_FILE:-}" ] && command -v flow >/dev/null; then
+if [ -z "$darwin" ] && [ -n "${AGENTFLOW_TOKEN_FILE:-}" ] && command -v flow >/dev/null; then
   remote=1
   # Every job has a name (D-275); a flow from before names doesn't know --name yet.
   if flow remote --help 2>/dev/null | grep -q -- '--name'; then named=1; fi
@@ -34,7 +39,10 @@ if [ -z "${LOCAL:-}" ] && [ -n "$remote" ]; then
     *) echo "the build on the builder failed (exit $code); nothing was installed" >&2; exit "$code" ;;
   esac
 fi
-if [ -z "$rel" ]; then
+if [ -z "$rel" ] && [ -n "$darwin" ]; then
+  cargo build --release --locked
+  rel="$CARGO_TARGET_DIR/release"
+elif [ -z "$rel" ]; then
   systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 \
     cargo build --release --locked -j "${JOBS:-2}"
   rel="$CARGO_TARGET_DIR/release"
@@ -63,7 +71,8 @@ if [ -z "${NO_MAC:-}" ] && [ -n "$remote" ]; then
     *) echo "warning: the Mac build failed (exit $code); Macs get no flow of this version" >&2 ;;
   esac
 fi
-install -d "$HOME/.local/bin" "$HOME/.config/systemd/user"
+install -d "$HOME/.local/bin"
+if [ -z "$darwin" ]; then install -d "$HOME/.config/systemd/user"; fi
 # A backup before anything changes (scripts/backup.py: our own instance's backup, not shipped; it
 # opens the database read-only, and the old server keeps running until the restart below).
 if [ -n "${AGENTFLOW_CONFIG:-}" ] || [ -f "$HOME/.config/agentflow/config.toml" ]; then
@@ -82,6 +91,11 @@ if [ -L "$HOME/.local/bin/flow-run" ]; then rm "$HOME/.local/bin/flow-run"; fi
 if [ -n "$mac" ]; then
   "$HOME/.local/bin/agentflow" clients add macos-aarch64 "target/$M/release/flow" "target/$M/release/agentflow-builder" ||
     echo "warning: the server doesn't take the Mac programs; Macs get no flow of this version" >&2
+fi
+if [ -n "$darwin" ]; then
+  # Written for the program just installed, and (re)started with it.
+  "$HOME/.local/bin/agentflow" launch-agent
+  exit 0
 fi
 install -m 644 packaging/agentflow.service "$HOME/.config/systemd/user/agentflow.service"
 # The daily backup, which the server no longer makes itself (D-315).

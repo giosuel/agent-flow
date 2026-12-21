@@ -955,12 +955,19 @@ pub struct TimeArgs {
     #[arg(long)]
     pub what: Option<String>,
     /// The command, after `--`, e.g. `-- cargo test --workspace`. It can start with a wrapper such
-    /// as `systemd-run --user --scope -p MemoryMax=8G`.
+    /// as `systemd-run --user --scope -p MemoryMax=8G` (Linux; a Mac has no such cap).
     #[arg(last = true, required = true)]
     pub command: Vec<String>,
 }
 
+/// Children's CPU (user + sys) once they're waited for, in ms.
+#[cfg(target_os = "macos")]
+fn children_cpu_ms() -> Option<i64> {
+    crate::macos::children_cpu_ms()
+}
+
 /// Children's CPU (user + sys) from /proc/self/stat once they're waited for, in ms.
+#[cfg(not(target_os = "macos"))]
 fn children_cpu_ms() -> Option<i64> {
     let text = std::fs::read_to_string("/proc/self/stat").ok()?;
     let f: Vec<&str> = text[text.rfind(')')? + 1..].split_whitespace().collect();
@@ -969,11 +976,22 @@ fn children_cpu_ms() -> Option<i64> {
     Some(ticks * 10)
 }
 
-/// The resident memory of a process and everything it started, in KB.
-fn tree_rss_kb(root: u32) -> u64 {
+/// Every process's parent and resident memory in KB.
+type ProcessTree = (std::collections::HashMap<u32, u32>, std::collections::HashMap<u32, u64>);
+
+#[cfg(target_os = "macos")]
+fn process_tree() -> ProcessTree {
+    let procs = crate::macos::processes();
+    let parent = procs.iter().map(|(pid, p)| (*pid as u32, p.ppid as u32)).collect();
+    let rss = procs.iter().map(|(pid, p)| (*pid as u32, p.rss_kb)).collect();
+    (parent, rss)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn process_tree() -> ProcessTree {
     let mut parent: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
     let mut rss: std::collections::HashMap<u32, u64> = std::collections::HashMap::new();
-    let Ok(list) = std::fs::read_dir("/proc") else { return 0 };
+    let Ok(list) = std::fs::read_dir("/proc") else { return (parent, rss) };
     for e in list.filter_map(Result::ok) {
         let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else { continue };
         let Ok(text) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else { continue };
@@ -986,6 +1004,12 @@ fn tree_rss_kb(root: u32) -> u64 {
             rss.insert(pid, r * 4);
         }
     }
+    (parent, rss)
+}
+
+/// The resident memory of a process and everything it started, in KB.
+fn tree_rss_kb(root: u32) -> u64 {
+    let (parent, rss) = process_tree();
     rss.iter()
         .filter(|(pid, _)| {
             let mut p = **pid;

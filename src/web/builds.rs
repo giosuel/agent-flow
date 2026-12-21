@@ -97,7 +97,13 @@ async fn download_builder(State(state): State<AppState>) -> Response {
 /// A Mac's `flow` or `agentflow-builder`, or its checksum: public like the Linux ones, and only
 /// of the server's own version (see [`crate::clients`]); 404 while the server has none.
 async fn mac(State(state): State<AppState>, name: &'static str, sum: bool) -> Response {
-    match crate::clients::program(&state.config, crate::clients::MAC, name).await {
+    // A server whose own programs are for Macs (D-328: the server on a Mac) hands those out here
+    // too: it's where flow update and the install script on a Mac ask.
+    let flow = state.config.flow_bin();
+    let own = if name == "flow" { flow.clone() } else { builder_bin(&state) };
+    let mine = tokio::task::spawn_blocking(move || super::approvals::flow_is_mac(&flow)).await.unwrap_or(false);
+    let path = if mine { Some(own) } else { crate::clients::program(&state.config, crate::clients::MAC, name).await };
+    match path {
         Some(path) if sum => super::approvals::sum_of(path).await,
         Some(path) => stream_file(&path, name).await,
         None => StatusCode::NOT_FOUND.into_response(),

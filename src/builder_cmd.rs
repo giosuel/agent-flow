@@ -27,52 +27,27 @@ fn label(user: &str) -> String {
 /// leaves in a folder it can write to stands in for one (a job's own PATH adds those).
 const MAC_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin";
 
-/// Text for an XML property list.
-fn xml(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
-}
-
 /// The launchd job of a Mac's builder: a LaunchAgent of this user's (`user` None: it runs while
 /// they're logged in), or a LaunchDaemon run as the builder's own user, from boot with nobody
 /// logged in (Linux's linger). Restarted when it ends; its output in ~/Library/Logs.
 fn plist_text(label: &str, program: &Path, home: &Path, user: Option<&str>) -> String {
-    let home = xml(&home.display().to_string());
-    let user = user
-        .map(|u| {
-            format!("  <key>UserName</key><string>{}</string>\n  <key>GroupName</key><string>staff</string>\n", xml(u))
-        })
-        .unwrap_or_default();
-    format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!-- AgentFlow's builder (written by flow builder add). -->
-<plist version="1.0">
-<dict>
-  <key>Label</key><string>{label}</string>
-{user}  <key>ProgramArguments</key><array><string>{program}</string></array>
-  <key>EnvironmentVariables</key>
-  <dict>
-    <key>HOME</key><string>{home}</string>
-    <key>PATH</key><string>{MAC_PATH}</string>
-  </dict>
-  <key>WorkingDirectory</key><string>{home}</string>
-  <key>RunAtLoad</key><true/>
-  <key>KeepAlive</key><true/>
-  <key>ThrottleInterval</key><integer>5</integer>
-  <key>ProcessType</key><string>Standard</string>
-  <key>StandardOutPath</key><string>{home}/Library/Logs/agentflow-builder.log</string>
-  <key>StandardErrorPath</key><string>{home}/Library/Logs/agentflow-builder.log</string>
-</dict>
-</plist>
-"#,
-        label = xml(label),
-        program = xml(&program.display().to_string()),
-    )
+    crate::launchd::Job {
+        label,
+        about: "AgentFlow's builder (written by flow builder add)",
+        args: vec![program.display().to_string()],
+        user: user.map(|u| (u, "staff")),
+        home,
+        env: vec![("PATH", MAC_PATH.into())],
+        log: home.join("Library/Logs/agentflow-builder.log"),
+        umask: None,
+    }
+    .plist()
 }
 
 /// The first user id free for a builder's user on a Mac: below 500, so it isn't offered at the
-/// login window, above the system's role accounts.
-fn free_mac_uid(listing: &str) -> Option<u32> {
+/// login window, above the system's role accounts. From `dscl . -list /Users UniqueID` (or
+/// `/Groups PrimaryGroupID`, for a group's id).
+pub(crate) fn free_mac_uid(listing: &str) -> Option<u32> {
     let used: std::collections::HashSet<u32> =
         listing.lines().filter_map(|l| l.split_whitespace().last()?.parse().ok()).collect();
     (401..500).find(|u| !used.contains(u))
@@ -81,8 +56,7 @@ fn free_mac_uid(listing: &str) -> Option<u32> {
 /// This user's launchd domain for an agent: their login session's, or without one (over ssh) the
 /// user's own.
 fn mac_domains() -> [String; 2] {
-    let uid = rustix::process::getuid().as_raw();
-    [format!("gui/{uid}"), format!("user/{uid}")]
+    crate::launchd::user_domains(rustix::process::getuid().as_raw())
 }
 
 /// Restarts (`kickstart -k`) or stops (`bootout`) this user's launchd builder, in whichever domain

@@ -9,8 +9,8 @@
 //! server. On a system install the server runs as its own user, which the agents can't read
 //! (the owner, 2026-11-11, agreeing to "AgentFlow as its own Unix user"), and sends each job to
 //! `agentflow hands`, a small process running as the agents' user, over a Unix socket that only
-//! the server's user may use (checked with SO_PEERCRED). The server then needs no access to the
-//! agents' home folder at all, and no GitHub login of its own.
+//! the server's user may use (checked with SO_PEERCRED, getpeereid on a Mac). The server then
+//! needs no access to the agents' home folder at all, and no GitHub login of its own.
 //!
 //! A forged helper (an agent replacing the process) could see the jobs and fake their results;
 //! it gains nothing it doesn't have already as that user, and the server's database, tokens and
@@ -203,13 +203,22 @@ impl Job {
                     Err(e) => Err(e),
                 }
             }
-            Job::Cwds { pids } => to_value(
-                pids.into_iter()
-                    .filter_map(|pid| std::fs::read_link(format!("/proc/{pid}/cwd")).ok().map(|cwd| (pid, cwd)))
-                    .collect::<Vec<_>>(),
-            ),
+            Job::Cwds { pids } => {
+                to_value(pids.into_iter().filter_map(|pid| Some((pid, cwd(pid)?))).collect::<Vec<_>>())
+            }
         }
     }
+}
+
+/// The folder a process works in, if it's this user's.
+#[cfg(not(target_os = "macos"))]
+fn cwd(pid: i32) -> Option<PathBuf> {
+    std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
+}
+
+#[cfg(target_os = "macos")]
+fn cwd(pid: i32) -> Option<PathBuf> {
+    crate::macos::cwd(pid)
 }
 
 /// How long a command's output is still read once the command itself has ended: for what its
@@ -331,11 +340,17 @@ fn peer(stream: &UnixStream) -> anyhow::Result<(u32, i32)> {
     Ok((peer.uid.as_raw(), peer.pid.as_raw_nonzero().get()))
 }
 
-/// `agentflow hands` runs only where `agentflow setup` makes it, on Linux: anywhere else (`flow`
-/// is also built for macOS, which shares this crate) it refuses every connection.
-#[cfg(not(target_os = "linux"))]
+/// The same on a Mac: getpeereid and LOCAL_PEERPID.
+#[cfg(target_os = "macos")]
+fn peer(stream: &UnixStream) -> anyhow::Result<(u32, i32)> {
+    Ok(crate::macos::peer(std::os::fd::AsFd::as_fd(stream))?)
+}
+
+/// `agentflow setup` makes the helper on Linux and on a Mac; anywhere else it refuses every
+/// connection, since it can't tell who connects.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn peer(_: &UnixStream) -> anyhow::Result<(u32, i32)> {
-    bail!("agentflow hands runs on Linux only")
+    bail!("agentflow hands runs on Linux and macOS only")
 }
 
 /// Requests are small; a setup's text is the largest.
@@ -368,6 +383,14 @@ fn handle(mut stream: UnixStream, allow_uid: u32) -> anyhow::Result<()> {
 mod tests {
     use super::*;
 
+    /// Waits until the helper takes connections: its socket's file is there a moment before it
+    /// listens, and a job sent then is refused (seen on a Mac).
+    fn listening(sock: &Path) {
+        while UnixStream::connect(sock).is_err() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     #[test]
     fn jobs_over_the_socket() {
         let dir = tempfile::tempdir().unwrap();
@@ -375,9 +398,7 @@ mod tests {
         let me = rustix::process::getuid().as_raw();
         let s = sock.clone();
         std::thread::spawn(move || serve(&s, me));
-        while !sock.exists() {
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        listening(&sock);
         let out: ExecOut = serde_json::from_value(
             send(
                 &sock,
@@ -449,9 +470,7 @@ mod tests {
         let s = sock.clone();
         let someone_else = rustix::process::getuid().as_raw() + 1;
         std::thread::spawn(move || serve(&s, someone_else));
-        while !sock.exists() {
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        listening(&sock);
         // The connection is dropped without an answer (reset, or an empty reply).
         assert!(send(&sock, &Job::TokenExists { path: dir.path().into() }).is_err());
     }

@@ -370,7 +370,7 @@ async fn macs_get_their_own_programs_once_the_server_has_them() {
     let script = s.http.get(s.url("/install.sh")).send().await.unwrap().text().await.unwrap();
     assert!(script.contains("Darwin-arm64) dl=\"$url/download/macos-aarch64\""), "{script}");
     let cookie = s.owner_cookie().await;
-    assert!(!owner_page(&s, &cookie, "/settings?s=clients").await.contains("Apple silicon"));
+    assert!(!owner_page(&s, &cookie, "/settings?s=clients").await.contains("Macs with Apple silicon"));
     for path in ["/download/macos-aarch64/flow", "/download/macos-aarch64/agentflow-builder.sha256"] {
         let res = s.http.get(s.url(path)).send().await.unwrap();
         assert_eq!(res.status(), StatusCode::NOT_FOUND, "{path}");
@@ -395,6 +395,27 @@ async fn macs_get_their_own_programs_once_the_server_has_them() {
         assert_eq!(sum.text().await.unwrap().trim(), crate::builds::sha256_of(&want[..]).unwrap().0);
     }
     assert!(owner_page(&s, &cookie, "/settings?s=clients").await.contains("Macs with Apple silicon"));
+}
+
+/// A server on a Mac (D-328) hands out its own programs, and Macs get those where they ask for
+/// theirs (`flow update` on a Mac fetches `/download/macos-aarch64/flow`).
+#[tokio::test]
+async fn a_server_on_a_mac_hands_macs_its_own_flow() {
+    let dir = tempfile::tempdir().unwrap();
+    let flow = dir.path().join("flow");
+    let mine = crate::clients::mac_program(env!("APP_VERSION"));
+    std::fs::write(&flow, &mine).unwrap();
+    let f = flow.clone();
+    let s = TestServer::start_with(move |c, _| c.flow_bin = f.display().to_string()).await;
+    let res = s.http.get(s.url("/download/macos-aarch64/flow")).send().await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.bytes().await.unwrap().as_ref(), &mine[..]);
+    let script = s.http.get(s.url("/install.sh")).send().await.unwrap().text().await.unwrap();
+    assert!(script.contains("  Darwin-arm64) dl=\"$url/download\" ;;"), "{script}");
+    assert!(script.contains("hands out flow for macOS on Apple silicon;"), "{script}");
+    let cookie = s.owner_cookie().await;
+    let page = owner_page(&s, &cookie, "/settings?s=clients").await;
+    assert!(page.contains(">macOS on Apple silicon</span>"), "{page}");
 }
 
 /// The install script and Settings › Clients ask for the glibc the `flow` handed out needs, not the

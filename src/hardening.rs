@@ -6,7 +6,12 @@
 
 use crate::config::Config;
 
-pub const PATH: &str = "/etc/claude-code/managed-settings.json";
+/// Where Claude Code reads its managed settings: /etc on Linux, /Library on a Mac.
+pub const PATH: &str = if cfg!(target_os = "macos") {
+    "/Library/Application Support/ClaudeCode/managed-settings.json"
+} else {
+    "/etc/claude-code/managed-settings.json"
+};
 
 /// The settings: deny reading and editing AgentFlow's tokens, its data and its config, and
 /// Claude Code's own config where MCP servers are registered.
@@ -50,18 +55,29 @@ pub fn managed_settings_command(config: &Config) -> anyhow::Result<String> {
     let mut out = format!(
         "These settings stop every Claude Code session's Read and Edit tools on AgentFlow's files:\n\n{json}\n\n"
     );
-    if std::path::Path::new(PATH).exists() {
-        out.push_str(&format!(
-            "{PATH} exists already. Add the \"deny\" entries above to its permissions by hand:\n\n  sudoedit {PATH}\n"
-        ));
-    } else {
-        out.push_str(&format!(
-            "They're in {}. Install them (needs root; run it yourself):\n\n  sudo install -D -m 644 {} {PATH}\n\nSessions pick them up when they start.\n",
-            file.display(),
-            file.display()
-        ));
-    }
+    out.push_str(&install_text(&file, std::path::Path::new(PATH).exists()));
     Ok(out)
+}
+
+/// How to install the settings file: GNU install makes the folder (-D); a Mac's doesn't, and its
+/// folder has a space in it.
+fn install_text(file: &std::path::Path, exists: bool) -> String {
+    let to = if PATH.contains(' ') { format!("'{PATH}'") } else { PATH.to_owned() };
+    if exists {
+        return format!(
+            "{PATH} exists already. Add the \"deny\" entries above to its permissions by hand:\n\n  sudoedit {to}\n"
+        );
+    }
+    let install = if cfg!(target_os = "macos") {
+        let dir = std::path::Path::new(PATH).parent().map(|d| d.display().to_string()).unwrap_or_default();
+        format!("sudo mkdir -p '{dir}' && sudo install -m 644 {} {to}", file.display())
+    } else {
+        format!("sudo install -D -m 644 {} {to}", file.display())
+    };
+    format!(
+        "They're in {}. Install them (needs root; run it yourself):\n\n  {install}\n\nSessions pick them up when they start.\n",
+        file.display()
+    )
 }
 
 #[cfg(test)]
@@ -84,5 +100,16 @@ mod tests {
         let text = super::managed_settings_command(&c).unwrap();
         assert!(text.contains("sudo") && !text.contains("echo '"), "the command names a file: {text}");
         assert!(dir.path().join("managed-settings.json").exists());
+    }
+
+    /// A Mac's Claude Code reads them from /Library (D-328), and its install has no -D.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_managed_settings_go_to_library() {
+        let text = super::install_text(std::path::Path::new("/d/managed-settings.json"), false);
+        assert!(
+            text.contains("sudo mkdir -p '/Library/Application Support/ClaudeCode' && sudo install -m 644 /d/managed-settings.json '/Library/Application Support/ClaudeCode/managed-settings.json'"),
+            "{text}"
+        );
     }
 }
