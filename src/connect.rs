@@ -178,7 +178,15 @@ pub fn status(config_path: &Path, args: &ClientArgs) -> anyhow::Result<()> {
                     "{}{}  {}",
                     key("version"),
                     theirs,
-                    paint(Tone::Commit, "differs from flow's: run flow update", on)
+                    paint(
+                        Tone::Commit,
+                        if SERVER_FLOW_RUNS_HERE {
+                            "differs from flow's: run flow update"
+                        } else {
+                            "differs from flow's: build it again (cargo install --force …, as you installed it)"
+                        },
+                        on
+                    )
                 );
             }
             println!(
@@ -226,8 +234,21 @@ fn loops_wrong(loops: &[Value]) -> Vec<(bool, String)> {
         .collect()
 }
 
+/// Whether the `flow` the server hands out (Linux, x86-64) runs on this machine.
+const SERVER_FLOW_RUNS_HERE: bool = cfg!(target_os = "linux") && cfg!(target_arch = "x86_64");
+
+/// How to update `flow` where the server's doesn't run: build it again.
+const BUILD_IT_YOURSELF: &str = "flow update only works on Linux x86-64: the server's flow is \
+built for that. This flow was built from source, so build it again to update it: cargo install \
+--locked --force --git https://github.com/giosuel/agent-flow --bin flow agentflow";
+
 /// Replaces this `flow` with the one the server hands out, checked against its checksum.
 pub fn update(config_path: &Path, args: &ClientArgs) -> anyhow::Result<()> {
+    // The server hands out one `flow`, for Linux on x86-64: anywhere else it would replace this
+    // one with a program that can't run here.
+    if !SERVER_FLOW_RUNS_HERE {
+        bail!("{}", BUILD_IT_YOURSELF);
+    }
     let url = server_url(config_path, args)?;
     let client = Client::anonymous(&url).with_timeout(Duration::from_secs(600));
     let me = std::env::current_exe().context("finding this program")?;
