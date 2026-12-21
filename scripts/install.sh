@@ -3,6 +3,8 @@
 # ~/.local/bin/flow, and (re)starts the user service. Also installs our own instance's daily backup
 # (scripts/backup.py as ~/.local/bin/agentflow-backup, with a timer); it isn't in the packages.
 # Run from a checkout on the server. Uses its own target dir and a memory cap (shared machine).
+# On a Mac (D-328) it builds here, without a cap (a Mac has none to give), and the server runs as a
+# launchd agent of this user (`agentflow launch-agent`); the daily backup's timer is Linux's only.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/agentflow-target}"
@@ -13,7 +15,12 @@ export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/agentflow-target}"
 # built here as before.
 T=x86_64-unknown-linux-gnu
 rel=""
-if [ -z "${LOCAL:-}" ] && [ -n "${AGENTFLOW_TOKEN_FILE:-}" ] && command -v flow >/dev/null; then
+mac=""
+if [ "$(uname -s)" = Darwin ]; then mac=1; fi
+if [ -n "$mac" ]; then
+  cargo build --release --locked
+  rel="$CARGO_TARGET_DIR/release"
+elif [ -z "${LOCAL:-}" ] && [ -n "${AGENTFLOW_TOKEN_FILE:-}" ] && command -v flow >/dev/null; then
   # Every job has a name (D-275); a flow from before names doesn't know --name yet.
   name=()
   if flow remote --help 2>/dev/null | grep -q -- '--name'; then name=(--name "AgentFlow for a live install"); fi
@@ -36,7 +43,8 @@ fi
 for bin in agentflow flow agentflow-builder; do
   "$rel/$bin" --version >/dev/null || { echo "$rel/$bin doesn't start here; nothing was installed" >&2; exit 1; }
 done
-install -d "$HOME/.local/bin" "$HOME/.config/systemd/user"
+install -d "$HOME/.local/bin"
+if [ -z "$mac" ]; then install -d "$HOME/.config/systemd/user"; fi
 # A backup before anything changes (scripts/backup.py: our own instance's backup, not shipped; it
 # opens the database read-only, and the old server keeps running until the restart below).
 if [ -n "${AGENTFLOW_CONFIG:-}" ] || [ -f "$HOME/.config/agentflow/config.toml" ]; then
@@ -50,6 +58,11 @@ for bin in agentflow flow agentflow-builder; do
 done
 # flow-run was the same program by another name; `flow run` replaces it.
 if [ -L "$HOME/.local/bin/flow-run" ]; then rm "$HOME/.local/bin/flow-run"; fi
+if [ -n "$mac" ]; then
+  # Written for the program just installed, and (re)started with it.
+  "$HOME/.local/bin/agentflow" launch-agent
+  exit 0
+fi
 install -m 644 packaging/agentflow.service "$HOME/.config/systemd/user/agentflow.service"
 # The daily backup, which the server no longer makes itself (D-315).
 install -m 755 scripts/backup.py "$HOME/.local/bin/agentflow-backup"

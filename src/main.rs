@@ -34,13 +34,17 @@ enum Command {
     /// tools away from AgentFlow's tokens and data (the packages will do this themselves).
     ManagedSettings,
     /// Make AgentFlow a system service running as its own user (run once with sudo after
-    /// installing; `--dry-run` shows the steps).
+    /// installing; `--dry-run` shows the steps). On a Mac too, with launchd.
     Setup(setup::SetupArgs),
+    /// On a Mac: run this program as your own server, a launchd agent that starts at your login
+    /// (scripts/install.sh runs it). On Linux, the install script's systemd user service does that.
+    #[cfg_attr(not(target_os = "macos"), command(hide = true))]
+    LaunchAgent(setup::LaunchAgentArgs),
     /// Do the server's jobs as the agents' user (run as that user, when AgentFlow runs as its own):
     /// the owner's buttons, gh, token files, new projects' folders, transcripts.
     Hands {
         /// Where to listen.
-        #[arg(long, default_value = "/run/agentflow-hands/hands.sock")]
+        #[arg(long, default_value = setup::HANDS_SOCKET)]
         socket: PathBuf,
         /// The only user allowed to send jobs: AgentFlow's own.
         #[arg(long, default_value = "agentflow")]
@@ -90,6 +94,7 @@ fn main() -> anyhow::Result<()> {
             Ok(())
         }
         Command::Setup(a) => setup::setup(a),
+        Command::LaunchAgent(a) => setup::launch_agent(a),
         Command::Hands { socket, server_user } => hands::serve(&socket, util::uid_of(&server_user)?),
         Command::Moved(rest) => moved(args.config, rest),
     }

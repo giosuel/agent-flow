@@ -1,9 +1,10 @@
 ---
 title: Self-hosting
-description: Running AgentFlow as its own user or as one user, https, passkeys, access, what to back up.
+description: Running AgentFlow as its own user or as one user, on Linux or a Mac, https, passkeys, access, what to back up.
 ---
 
-AgentFlow runs on one machine, usually the one the agents work on. There are two ways to run it.
+AgentFlow runs on one machine, usually the one the agents work on: Linux, or a Mac
+([below](#on-a-mac)). There are two ways to run it.
 
 ## As its own user
 
@@ -40,6 +41,62 @@ On a personal machine, `scripts/install.sh` in a checkout builds the release pro
 them as `~/.local/bin/agentflow`, `flow` and `agentflow-builder`, and runs the server as a systemd
 user service (`packaging/agentflow.service`). It backs up the database before it replaces anything.
 Everything runs as you, so agents running as you can read its files.
+
+## On a Mac
+
+The server runs on macOS too, both ways, with launchd where Linux has systemd. There are no
+packages for a Mac: build the programs there, with [Rust](https://rustup.rs) and Xcode's command
+line tools:
+
+```sh
+git clone https://github.com/giosuel/agent-flow && cd agent-flow
+cargo build --release --locked
+```
+
+**As its own user.** Install the programs where only root can change them, then run the same
+setup:
+
+```sh
+sudo install -m 755 target/release/agentflow target/release/flow target/release/agentflow-builder /usr/local/bin/
+sudo agentflow setup --public-url https://flow.example --agents-user <user> --dry-run  # the steps
+sudo agentflow setup --public-url https://flow.example --agents-user <user>
+# then, as the agents' user:
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/ch.giosuel.agentflow-hands.plist
+```
+
+Setup makes the user and group `agentflow` with `dscl` (hidden from the login window, without a
+password), writes `/etc/agentflow/config.toml`, keeps the data in `/Library/AgentFlow/data` (the
+user's home) and runs the server as the LaunchDaemon `ch.giosuel.agentflow`, from boot. Its log,
+with the first start's setup link, is `/Library/Logs/AgentFlow/agentflow.log`, readable only by
+`agentflow` and root. `sudo launchctl kickstart -k system/ch.giosuel.agentflow` restarts it, for
+instance after installing a new program.
+
+The helper, `agentflow hands`, is a LaunchAgent of the agents' user: it runs while they're logged
+in, since `gh` keeps its login in their keychain, which a background daemon can't open. On a Mac
+that runs AgentFlow around the clock, let that user log in automatically (System Settings › Users
+& Groups).
+
+**As one user.** `scripts/install.sh` in a checkout builds the programs on the Mac, installs them
+in `~/.local/bin` and runs the server as your LaunchAgent `ch.giosuel.agentflow`
+(`agentflow launch-agent`, which `--remove` stops), while you're logged in. Its log is
+`~/Library/Logs/agentflow.log`, and `sudo flow server setup` finds its admin socket in
+`~/Library/Application Support/AgentFlow/`.
+
+What's different on a Mac:
+
+- **No memory caps or scopes.** macOS has no counterpart to systemd's: the consultant's session
+  runs without a scope of its own (it outlives a restart all the same: launchd stops only the
+  server's own process group).
+- **No service sandbox.** The Linux service's `ProtectHome` and the like have no launchd
+  counterpart; the server's own user and the files' permissions keep the agents out.
+- **The Machines page** shows the Mac's load, memory and disks. A Mac tells a process's CPU time
+  and memory only to its own user and root, so with the server as its own user the shares by
+  project stay at zero; as one user they're counted.
+- **The `flow` handed out** is the server's own, a Mac's: the install script and Settings offer it
+  for that platform. Linux machines then build `flow` from source, or the config's `flow_bin`
+  names a Linux one.
+- **The daily backup** that `scripts/install.sh` sets up on Linux has no timer on a Mac; back up
+  the data folder as below.
 
 `agentflow managed-settings` prints Claude Code managed settings that keep every session's Read and
 Edit tools away from AgentFlow's tokens, data and config, and the root command to install them. Shell

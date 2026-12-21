@@ -70,12 +70,13 @@ These wait for your approval in the browser, every time. Agents' tokens can't as
 
 ## The server's commands
 
-`agentflow` is the server itself, started by systemd. Its commands:
+`agentflow` is the server itself, started by systemd (launchd on a Mac). Its commands:
 
 | Command | What it does |
 | --- | --- |
 | `agentflow serve` | Run the server. |
-| `agentflow setup --public-url U [--agents-user U] [--listen A] [--import DIR] [--dry-run]` | Make it a system service running as its own user. |
+| `agentflow setup --public-url U [--agents-user U] [--listen A] [--import DIR] [--dry-run]` | Make it a system service running as its own user (on a Mac, a LaunchDaemon). |
+| `agentflow launch-agent [--remove]` | On a Mac: run it as your own server, a LaunchAgent (`scripts/install.sh` runs this). |
 | `agentflow export [--to DIR]` | Write every project as Markdown (into `<data_dir>/export` by default); opens the database read-only, so the server may keep running. |
 | `agentflow managed-settings` | Print the root command that installs Claude Code managed settings keeping agents' file tools away from AgentFlow's files. |
 | `agentflow hands` | The helper that works as the agents' user (its service runs it). |

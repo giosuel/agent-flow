@@ -5,6 +5,12 @@
 //! Run once with sudo after installing (the deb and AUR packages bring the user, the units and
 //! the binary; from a plain binary it writes those too). Again later to see what's set; it never
 //! overwrites a config. `--dry-run` prints every step without doing it.
+//!
+//! On a Mac (D-328) the same command makes the same install with the Mac's own tools: the user
+//! and its group with dscl, the server as a LaunchDaemon run as that user from boot, the helper as
+//! a LaunchAgent of the agents' user, and its folders under /Library/AgentFlow (see `plan_mac`).
+//! `agentflow launch-agent` is a Mac's single-user install: the server as a LaunchAgent of this
+//! user's, as packaging/agentflow.service is on Linux.
 
 use crate::q;
 use std::path::{Path, PathBuf};
@@ -13,6 +19,28 @@ use anyhow::{Context, bail};
 
 const DATA: &str = "/var/lib/agentflow";
 const SOCKET_DIR: &str = "/run/agentflow-hands";
+
+/// A Mac's system install: AgentFlow's folder, with its data (the server user's home), the
+/// helper's socket and the admin socket each in a folder of its own, since each has another
+/// owner. A Mac has no /run that lasts (it empties /var/run at boot) and no tmpfiles.d.
+const MAC_ROOT: &str = "/Library/AgentFlow";
+const MAC_DATA: &str = "/Library/AgentFlow/data";
+const MAC_HANDS: &str = "/Library/AgentFlow/hands";
+const MAC_LOGS: &str = "/Library/Logs/AgentFlow";
+/// The server's launchd job, a LaunchDaemon of the system install or a LaunchAgent of a user's.
+pub const LABEL: &str = "ch.giosuel.agentflow";
+/// The helper's, a LaunchAgent of the agents' user.
+pub const HANDS_LABEL: &str = "ch.giosuel.agentflow-hands";
+/// The PATH the server and the helper run with on a Mac: Homebrew's programs (git, gh, tmux)
+/// and the system's; a user's own ~/.local/bin (flow, claude) goes first.
+const MAC_PATH: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+
+const MAC_HANDS_SOCKET: &str = "/Library/AgentFlow/hands/hands.sock";
+use crate::config::MAC_SYSTEM_ADMIN_SOCKET;
+
+/// Where `agentflow hands` listens unless told otherwise.
+pub const HANDS_SOCKET: &str =
+    if cfg!(target_os = "macos") { MAC_HANDS_SOCKET } else { "/run/agentflow-hands/hands.sock" };
 const UNIT: &str = include_str!("../packaging/system/agentflow.service");
 const HANDS_UNIT: &str = include_str!("../packaging/system/agentflow-hands.service");
 const SYSUSERS: &str = include_str!("../packaging/system/agentflow.sysusers");
@@ -42,9 +70,26 @@ pub struct SetupArgs {
 
 #[derive(Debug, PartialEq)]
 enum Step {
-    Write { path: PathBuf, text: String, mode: u32, why: String },
-    Run { argv: Vec<String>, why: String },
-    Import { from: PathBuf },
+    Write {
+        path: PathBuf,
+        text: String,
+        mode: u32,
+        why: String,
+    },
+    Run {
+        argv: Vec<String>,
+        why: String,
+    },
+    /// Loads a launchd job in place of one loaded before (`crate::launchd::load`).
+    Launch {
+        domain: String,
+        label: String,
+        plist: PathBuf,
+        why: String,
+    },
+    Import {
+        from: PathBuf,
+    },
 }
 
 /// A user from /etc/passwd: (uid, home).
@@ -62,13 +107,8 @@ fn run(argv: &[&str], why: &str) -> Step {
     Step::Run { argv: argv.iter().map(|s| s.to_string()).collect(), why: why.into() }
 }
 
-fn plan(
-    a: &SetupArgs,
-    agents: &str,
-    agents_home: &Path,
-    bin: &Path,
-    exists: &dyn Fn(&str) -> bool,
-) -> anyhow::Result<Vec<Step>> {
+/// The address to listen on, never a wildcard one, and a public URL that is one.
+fn check_args(a: &SetupArgs) -> anyhow::Result<std::net::SocketAddr> {
     let listen: std::net::SocketAddr = a.listen.parse().context("--listen must be an address like 127.0.0.1:8790")?;
     if listen.ip().is_unspecified() {
         bail!("--listen {listen} would be reachable from everywhere; use 127.0.0.1 behind your reverse proxy");
@@ -76,6 +116,17 @@ fn plan(
     if !(a.public_url.starts_with("https://") || a.public_url.starts_with("http://")) {
         bail!("--public-url must start with https:// (or http:// on a private network)");
     }
+    Ok(listen)
+}
+
+fn plan(
+    a: &SetupArgs,
+    agents: &str,
+    agents_home: &Path,
+    bin: &Path,
+    exists: &dyn Fn(&str) -> bool,
+) -> anyhow::Result<Vec<Step>> {
+    let listen = check_args(a)?;
     let mut steps = Vec::new();
     if !exists("/usr/lib/sysusers.d/agentflow.conf") {
         steps.push(Step::Write {
@@ -141,6 +192,255 @@ fn plan(
     steps.push(run(&["loginctl", "enable-linger", agents], "the helper runs without a login session"));
     steps.push(run(&["systemctl", "enable", "--now", "agentflow"], "start the server"));
     Ok(steps)
+}
+
+/// What a Mac knows of AgentFlow's user and group: whether they exist, and the ids they have or
+/// get (free ones from 401 to 499, hidden from the login window, as the builder's user).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct MacIds {
+    user: Option<u32>,
+    group: Option<u32>,
+    free_uid: u32,
+    free_gid: u32,
+}
+
+impl MacIds {
+    /// From `dscl . -list /Users UniqueID` and `dscl . -list /Groups PrimaryGroupID`.
+    fn from_listings(users: &str, groups: &str) -> anyhow::Result<Self> {
+        let find = |listing: &str| {
+            listing.lines().find_map(|l| {
+                let mut f = l.split_whitespace();
+                (f.next() == Some("agentflow")).then(|| f.last()?.parse().ok()).flatten()
+            })
+        };
+        let free = |listing: &str| crate::builder_cmd::free_mac_uid(listing).context("no free id from 401 to 499");
+        Ok(MacIds { user: find(users), group: find(groups), free_uid: free(users)?, free_gid: free(groups)? })
+    }
+
+    /// This Mac's, from dscl.
+    fn here() -> anyhow::Result<Self> {
+        let list = |what: &str, key: &str| -> anyhow::Result<String> {
+            let out = std::process::Command::new("dscl").args([".", "-list", what, key]).output()?;
+            if !out.status.success() {
+                bail!("dscl . -list {what} {key} failed");
+            }
+            Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        };
+        Self::from_listings(&list("/Users", "UniqueID")?, &list("/Groups", "PrimaryGroupID")?)
+    }
+}
+
+/// A Mac's system install, the same as `plan`'s with launchd and dscl: the user `agentflow` and
+/// its group (hidden, no password; a shell for the consultant's tmux session), its config,
+/// AgentFlow's folders, the server as a LaunchDaemon run as that user from boot, and the helper
+/// as a LaunchAgent of the agents' user, which runs while they're logged in: a LaunchDaemon
+/// couldn't reach their login keychain, where gh keeps its login.
+fn plan_mac(
+    a: &SetupArgs,
+    agents: &str,
+    agents_home: &Path,
+    bin: &Path,
+    exists: &dyn Fn(&str) -> bool,
+    ids: MacIds,
+) -> anyhow::Result<Vec<Step>> {
+    let listen = check_args(a)?;
+    let mut steps = Vec::new();
+    let dscl = |path: &str, key: &str, value: &str, why: &str| run(&["dscl", ".", "-create", path, key, value], why);
+    let gid = match ids.group {
+        Some(gid) => gid,
+        None => {
+            steps.push(run(&["dscl", ".", "-create", "/Groups/agentflow"], "AgentFlow's own group"));
+            steps.push(dscl("/Groups/agentflow", "PrimaryGroupID", &ids.free_gid.to_string(), "its id"));
+            steps.push(dscl("/Groups/agentflow", "RealName", "AgentFlow server", "its name"));
+            steps.push(dscl("/Groups/agentflow", "Password", "*", "no password"));
+            ids.free_gid
+        }
+    };
+    if ids.user.is_none() {
+        let uid = ids.free_uid.to_string();
+        let gid = gid.to_string();
+        steps.push(run(&["dscl", ".", "-create", "/Users/agentflow"], "AgentFlow's own user"));
+        for (key, value, why) in [
+            ("UniqueID", uid.as_str(), "its id"),
+            ("PrimaryGroupID", gid.as_str(), "in its group"),
+            ("UserShell", "/bin/bash", "a shell for the consultant's tmux session"),
+            ("RealName", "AgentFlow server", "its name"),
+            ("NFSHomeDirectory", MAC_DATA, "its home: AgentFlow's data"),
+            ("Password", "*", "no password: nobody logs in as it"),
+            ("IsHidden", "1", "not at the login window"),
+        ] {
+            steps.push(dscl("/Users/agentflow", key, value, why));
+        }
+    }
+    if exists("/etc/agentflow/config.toml") {
+        eprintln!("/etc/agentflow/config.toml exists: kept as it is.");
+    } else {
+        steps.push(Step::Write {
+            path: "/etc/agentflow/config.toml".into(),
+            text: format!(
+                "# Written by `agentflow setup`. AgentFlow runs as the user agentflow, the agents as {agents};\n\
+                 # `~/` in paths is the agents' home. Readable by all: it holds no secrets.\n\
+                 listen = \"{listen}\"\npublic_url = \"{url}\"\ndata_dir = \"{MAC_DATA}\"\n\
+                 agents_home = \"{home}\"\nhands_socket = \"{MAC_HANDS_SOCKET}\"\nadmin_socket = \"{MAC_SYSTEM_ADMIN_SOCKET}\"\n",
+                url = a.public_url.trim_end_matches('/'),
+                home = agents_home.display(),
+            ),
+            mode: 0o644,
+            why: "the server's settings".into(),
+        });
+    }
+    let admin_dir = Path::new(MAC_SYSTEM_ADMIN_SOCKET).parent().unwrap_or(Path::new(MAC_ROOT));
+    let admin_dir = admin_dir.to_string_lossy();
+    steps.push(run(&["install", "-d", "-o", "root", "-g", "wheel", "-m", "755", MAC_ROOT], "AgentFlow's folder"));
+    steps.push(run(
+        &["install", "-d", "-o", "agentflow", "-g", "agentflow", "-m", "700", MAC_DATA, &admin_dir, MAC_LOGS],
+        "its data, its admin socket and its log, AgentFlow's alone",
+    ));
+    // A Mac gives a new file its folder's group: the helper's socket is the group agentflow's,
+    // so the server can connect and no one else can (Linux's setgid folder).
+    steps.push(run(
+        &["install", "-d", "-o", agents, "-g", "agentflow", "-m", "750", MAC_HANDS],
+        "the helper's socket folder",
+    ));
+    if let Some(from) = &a.import {
+        if exists(&format!("{MAC_DATA}/flow.db")) {
+            bail!("{MAC_DATA}/flow.db exists already; not importing over it");
+        }
+        steps.push(Step::Import { from: from.clone() });
+        steps.push(run(&["chown", "-R", "agentflow:agentflow", MAC_DATA], "the imported data is AgentFlow's"));
+    }
+    let bin = bin.display().to_string();
+    let daemon = format!("/Library/LaunchDaemons/{LABEL}.plist");
+    steps.push(Step::Write {
+        path: daemon.clone().into(),
+        text: server_daemon(&bin),
+        mode: 0o644,
+        why: "the server's service".into(),
+    });
+    let agents_dir = agents_home.join("Library/LaunchAgents");
+    let agent = agents_dir.join(format!("{HANDS_LABEL}.plist"));
+    // Their own folders, made theirs when they're missing (and left as they are otherwise).
+    for dir in [agents_home.join("Library/Logs"), agents_dir.clone()] {
+        let dir = dir.to_string_lossy();
+        if !exists(&dir) {
+            steps.push(run(&["install", "-d", "-o", agents, "-g", "staff", "-m", "755", &dir], "a folder of theirs"));
+        }
+    }
+    steps.push(Step::Write {
+        path: agent.clone(),
+        text: hands_agent(&bin, agents_home),
+        mode: 0o644,
+        why: "the helper's service, for the agents' user".into(),
+    });
+    steps.push(run(&["chown", agents, &agent.to_string_lossy()], "theirs"));
+    steps.push(Step::Launch {
+        domain: "system".into(),
+        label: LABEL.into(),
+        plist: daemon.into(),
+        why: "start the server, in place of one running".into(),
+    });
+    Ok(steps)
+}
+
+/// The system install's server on a Mac: run as agentflow from boot, its log readable by it
+/// (and root) only, since its first start prints a setup link there.
+fn server_daemon(bin: &str) -> String {
+    crate::launchd::Job {
+        label: LABEL,
+        about: "AgentFlow's server (written by agentflow setup)",
+        args: vec![bin.into(), "--config".into(), "/etc/agentflow/config.toml".into(), "serve".into()],
+        user: Some(("agentflow", "agentflow")),
+        home: Path::new(MAC_DATA),
+        env: vec![("PATH", MAC_PATH.into()), ("RUST_LOG", "agentflow=info,warn".into())],
+        log: Path::new(MAC_LOGS).join("agentflow.log"),
+        umask: Some(0o077),
+    }
+    .plist()
+}
+
+/// The helper on a Mac: a LaunchAgent of the agents' user.
+fn hands_agent(bin: &str, home: &Path) -> String {
+    crate::launchd::Job {
+        label: HANDS_LABEL,
+        about: "AgentFlow's hands: jobs run as you for the AgentFlow server (written by agentflow setup)",
+        args: vec![bin.into(), "hands".into(), "--socket".into(), MAC_HANDS_SOCKET.into()],
+        user: None,
+        home,
+        env: vec![("PATH", format!("{}/.local/bin:{MAC_PATH}", home.display()))],
+        log: home.join("Library/Logs/agentflow-hands.log"),
+        umask: None,
+    }
+    .plist()
+}
+
+/// A Mac's single-user server: a LaunchAgent of this user's running this program, its data where
+/// the config says (by default ~/.local/state/agentflow), its log in ~/Library/Logs.
+fn user_agent(bin: &str, home: &Path) -> String {
+    crate::launchd::Job {
+        label: LABEL,
+        about: "AgentFlow's server for this user (written by agentflow launch-agent)",
+        args: vec![bin.into(), "serve".into()],
+        user: None,
+        home,
+        env: vec![
+            ("PATH", format!("{}/.local/bin:{MAC_PATH}", home.display())),
+            ("RUST_LOG", "agentflow=info,warn".into()),
+        ],
+        log: home.join("Library/Logs/agentflow.log"),
+        umask: Some(0o077),
+    }
+    .plist()
+}
+
+#[derive(clap::Args, Debug)]
+pub struct LaunchAgentArgs {
+    /// Stop it and remove its file instead.
+    #[arg(long)]
+    pub remove: bool,
+}
+
+/// `agentflow launch-agent`: on a Mac, runs this program as the server of this user, as a
+/// LaunchAgent that starts at their login and comes back when it ends (scripts/install.sh runs it
+/// after installing). Again, it takes the program anew; `--remove` stops it.
+pub fn launch_agent(a: LaunchAgentArgs) -> anyhow::Result<()> {
+    if !cfg!(target_os = "macos") {
+        bail!(
+            "launch-agent is for a Mac; on Linux, scripts/install.sh installs the systemd user service (packaging/agentflow.service)"
+        );
+    }
+    let home = PathBuf::from(std::env::var_os("HOME").context("no HOME")?);
+    let plist = home.join("Library/LaunchAgents").join(format!("{LABEL}.plist"));
+    let domains = crate::launchd::user_domains(rustix::process::getuid().as_raw());
+    if a.remove {
+        let was = crate::launchd::unload(&domains, LABEL);
+        let _ = std::fs::remove_file(&plist);
+        println!(
+            "{}",
+            if was { "AgentFlow's server is stopped and removed." } else { "It wasn't running; its file is removed." }
+        );
+        return Ok(());
+    }
+    let bin = std::env::current_exe()?;
+    std::fs::create_dir_all(home.join("Library/Logs"))?;
+    std::fs::create_dir_all(plist.parent().context("no folder")?)?;
+    std::fs::write(&plist, user_agent(&bin.display().to_string(), &home))?;
+    let domain = crate::launchd::load(&domains, LABEL, &plist)?;
+    println!(
+        "AgentFlow's server runs as {domain}/{LABEL}: {}\nIts log: ~/Library/Logs/agentflow.log. Stop it with agentflow launch-agent --remove.",
+        bin.display()
+    );
+    Ok(())
+}
+
+/// The agents' home on a Mac, from its directory service.
+#[cfg(target_os = "macos")]
+fn agents_home_mac(agents: &str) -> anyhow::Result<PathBuf> {
+    crate::macos::user(agents).map(|u| u.1).with_context(|| format!("no user {agents:?} on this machine"))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn agents_home_mac(_: &str) -> anyhow::Result<PathBuf> {
+    bail!("not a Mac")
 }
 
 /// The service runs this binary as agentflow: anyone who can replace it becomes AgentFlow. So it
@@ -223,20 +523,33 @@ pub fn setup(a: SetupArgs) -> anyhow::Result<()> {
         Some(u) if u != "root" => u,
         _ => bail!("which user do the agents run as? Give --agents-user"),
     };
-    let passwd = std::fs::read_to_string(under("/etc/passwd")).unwrap_or_default();
-    let passwd = if passwd.is_empty() { std::fs::read_to_string("/etc/passwd")? } else { passwd };
-    let (_, agents_home) = user(&agents, &passwd)?;
+    let mac = cfg!(target_os = "macos");
+    let agents_home = match (mac, &root) {
+        (true, None) => agents_home_mac(&agents)?,
+        _ => {
+            let passwd = std::fs::read_to_string(under("/etc/passwd")).unwrap_or_default();
+            let passwd = if passwd.is_empty() { std::fs::read_to_string("/etc/passwd")? } else { passwd };
+            user(&agents, &passwd)?.1
+        }
+    };
     if root.is_none() && !a.dry_run && std::net::TcpListener::bind(&a.listen).is_err() {
+        let stop = if mac { "agentflow launch-agent --remove" } else { "systemctl --user disable --now agentflow" };
         bail!(
-            "something listens on {} already (the single-user AgentFlow?). Stop it first, as {agents}: systemctl --user disable --now agentflow",
+            "something listens on {} already (the single-user AgentFlow?). Stop it first, as {agents}: {stop}",
             a.listen
         );
     }
     let bin = std::env::current_exe()?;
-    if root.is_none() && !under("/usr/lib/systemd/system/agentflow.service").exists() {
+    if root.is_none() && (mac || !under("/usr/lib/systemd/system/agentflow.service").exists()) {
         check_binary(&bin)?;
     }
-    let steps = plan(&a, &agents, &agents_home, &bin, &|p| under(p).exists())?;
+    let exists = |p: &str| under(p).exists();
+    let steps = if mac {
+        let ids = if root.is_some() { MacIds::from_listings("", "")? } else { MacIds::here()? };
+        plan_mac(&a, &agents, &agents_home, &bin, &exists, ids)?
+    } else {
+        plan(&a, &agents, &agents_home, &bin, &exists)?
+    };
     for step in &steps {
         match step {
             Step::Write { path, text, mode, why } => {
@@ -260,13 +573,32 @@ pub fn setup(a: SetupArgs) -> anyhow::Result<()> {
                     bail!("{} failed; fix that and run setup again", argv.join(" "));
                 }
             }
+            Step::Launch { domain, label, plist, why } => {
+                for argv in crate::launchd::reload(domain, label, plist) {
+                    println!("run   {} ({why})", argv.join(" "));
+                }
+                if a.dry_run || root.is_some() {
+                    continue;
+                }
+                crate::launchd::load(std::slice::from_ref(domain), label, plist)?;
+            }
             Step::Import { from } => {
-                println!("copy  {} → {DATA} (the database as a consistent copy)", from.display());
+                let data = if mac { MAC_DATA } else { DATA };
+                println!("copy  {} → {data} (the database as a consistent copy)", from.display());
                 if !a.dry_run {
-                    import(from, &under(DATA))?;
+                    import(from, &under(data))?;
                 }
             }
         }
+    }
+    if mac {
+        println!(
+            "\nNow, as {agents}, start the helper (it runs while {agents} is logged in):\n  \
+             launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/{HANDS_LABEL}.plist\n\
+             Then make the admin account and its passkey with the link it prints (valid 15 minutes):\n  \
+             sudo flow server setup\nThe server's log: {MAC_LOGS}/agentflow.log"
+        );
+        return Ok(());
     }
     println!(
         "\nNow, as {agents} (fish works too):\n  systemctl --user daemon-reload; systemctl --user enable --now agentflow-hands\n\
@@ -290,6 +622,8 @@ mod tests {
         }
     }
 
+    /// Linux's install (a Mac's: `macos_setup_writes_the_files`).
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn writes_the_system_files() {
         let root = tempfile::tempdir().unwrap();
@@ -325,6 +659,141 @@ mod tests {
         a.listen = "0.0.0.0:8790".into();
         assert!(plan(&a, "viber", Path::new("/home/viber"), Path::new("/usr/bin/agentflow"), &|_| false).is_err());
         assert!(user("nobody-here", "viber:x:1000:1000::/home/viber:/bin/sh\n").is_err());
+    }
+
+    fn mac_steps(ids: MacIds, exists: &dyn Fn(&str) -> bool) -> Vec<Step> {
+        let a = args(Path::new("/"));
+        plan_mac(&a, "viber", Path::new("/Users/viber"), Path::new("/usr/local/bin/agentflow"), exists, ids).unwrap()
+    }
+
+    fn argv(step: &Step) -> String {
+        match step {
+            Step::Run { argv, .. } => argv.join(" "),
+            Step::Launch { domain, label, plist, .. } => {
+                crate::launchd::reload(domain, label, plist).map(|a| a.join(" ")).join(" && ")
+            }
+            Step::Write { path, .. } => format!("write {}", path.display()),
+            Step::Import { from } => format!("import {}", from.display()),
+        }
+    }
+
+    fn written<'a>(steps: &'a [Step], file: &str) -> &'a str {
+        steps
+            .iter()
+            .find_map(|s| match s {
+                Step::Write { path, text, .. } if path == Path::new(file) => Some(text.as_str()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{file} isn't written"))
+    }
+
+    /// A Mac's system install (D-328): the same install as Linux's, made with dscl and launchd.
+    #[test]
+    fn a_macs_setup_plan() {
+        let ids = MacIds::from_listings("root 0\nviber 501\nagentflow-builder 401\n", "staff 20\n").unwrap();
+        assert_eq!(ids, MacIds { user: None, group: None, free_uid: 402, free_gid: 401 });
+        let steps = mac_steps(ids, &|_| false);
+        let all: Vec<String> = steps.iter().map(argv).collect();
+        for want in [
+            "dscl . -create /Groups/agentflow PrimaryGroupID 401",
+            "dscl . -create /Users/agentflow UniqueID 402",
+            "dscl . -create /Users/agentflow PrimaryGroupID 401",
+            "dscl . -create /Users/agentflow NFSHomeDirectory /Library/AgentFlow/data",
+            "dscl . -create /Users/agentflow UserShell /bin/bash",
+            "dscl . -create /Users/agentflow IsHidden 1",
+            "install -d -o agentflow -g agentflow -m 700 /Library/AgentFlow/data /Library/AgentFlow/run /Library/Logs/AgentFlow",
+            "install -d -o viber -g agentflow -m 750 /Library/AgentFlow/hands",
+            "write /Library/LaunchDaemons/ch.giosuel.agentflow.plist",
+            "write /Users/viber/Library/LaunchAgents/ch.giosuel.agentflow-hands.plist",
+            "chown viber /Users/viber/Library/LaunchAgents/ch.giosuel.agentflow-hands.plist",
+            "install -d -o viber -g staff -m 755 /Users/viber/Library/LaunchAgents",
+        ] {
+            assert!(all.iter().any(|s| s == want), "{want} is missing:\n{all:#?}");
+        }
+        // The user is made after its group, the server started last, in place of one running.
+        let at = |s: &str| all.iter().position(|x| x.starts_with(s)).unwrap();
+        assert!(at("dscl . -create /Groups/agentflow") < at("dscl . -create /Users/agentflow"));
+        assert_eq!(
+            all.last().unwrap(),
+            "launchctl bootout system/ch.giosuel.agentflow && launchctl bootstrap system /Library/LaunchDaemons/ch.giosuel.agentflow.plist"
+        );
+        let config: crate::config::Config = toml::from_str(written(&steps, "/etc/agentflow/config.toml")).unwrap();
+        assert_eq!((config.data_dir.as_str(), config.agents_home.as_str()), (MAC_DATA, "/Users/viber"));
+        assert_eq!(config.hands_socket, "/Library/AgentFlow/hands/hands.sock");
+        assert_eq!(config.admin_socket, "/Library/AgentFlow/run/admin.sock");
+        let daemon = written(&steps, "/Library/LaunchDaemons/ch.giosuel.agentflow.plist");
+        for want in [
+            "<key>UserName</key><string>agentflow</string>\n  <key>GroupName</key><string>agentflow</string>",
+            "<array><string>/usr/local/bin/agentflow</string><string>--config</string><string>/etc/agentflow/config.toml</string><string>serve</string></array>",
+            "<key>HOME</key><string>/Library/AgentFlow/data</string>",
+            "<key>Umask</key><integer>63</integer>",
+            "<string>/Library/Logs/AgentFlow/agentflow.log</string>",
+        ] {
+            assert!(daemon.contains(want), "{want} is missing:\n{daemon}");
+        }
+        let hands = written(&steps, "/Users/viber/Library/LaunchAgents/ch.giosuel.agentflow-hands.plist");
+        for want in [
+            "<array><string>/usr/local/bin/agentflow</string><string>hands</string><string>--socket</string><string>/Library/AgentFlow/hands/hands.sock</string></array>",
+            "<key>PATH</key><string>/Users/viber/.local/bin:/opt/homebrew/bin:",
+            "<string>/Users/viber/Library/Logs/agentflow-hands.log</string>",
+        ] {
+            assert!(hands.contains(want), "{want} is missing:\n{hands}");
+        }
+        assert!(!hands.contains("UserName"), "a LaunchAgent runs as the user it's loaded for");
+
+        // Again, with the user there and a config kept: neither is made anew.
+        let again =
+            mac_steps(MacIds { user: Some(402), group: Some(401), ..ids }, &|p| p == "/etc/agentflow/config.toml");
+        let all: Vec<String> = again.iter().map(argv).collect();
+        assert!(!all.iter().any(|s| s.starts_with("dscl") || s == "write /etc/agentflow/config.toml"), "{all:#?}");
+
+        let mut public = args(Path::new("/"));
+        public.listen = "0.0.0.0:8790".into();
+        assert!(plan_mac(&public, "viber", Path::new("/Users/viber"), Path::new("/a"), &|_| false, ids).is_err());
+    }
+
+    #[test]
+    fn a_macs_single_user_agent() {
+        let p = user_agent("/Users/me/.local/bin/agentflow", Path::new("/Users/me"));
+        for want in [
+            "<key>Label</key><string>ch.giosuel.agentflow</string>",
+            "<array><string>/Users/me/.local/bin/agentflow</string><string>serve</string></array>",
+            "<key>PATH</key><string>/Users/me/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>",
+            "<key>RUST_LOG</key><string>agentflow=info,warn</string>",
+            "<key>Umask</key><integer>63</integer>",
+            "<string>/Users/me/Library/Logs/agentflow.log</string>",
+        ] {
+            assert!(p.contains(want), "{want} is missing:\n{p}");
+        }
+        assert!(!p.contains("UserName"));
+    }
+
+    /// The Mac's setup writes its files (under a folder, running nothing), and plutil, the Mac's
+    /// own checker, takes its launchd jobs. Not run: dscl and launchctl, which need root.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_setup_writes_the_files() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("etc")).unwrap();
+        std::fs::write(root.path().join("etc/passwd"), "viber:*:501:20::/Users/viber:/bin/zsh\n").unwrap();
+        setup(args(root.path())).unwrap();
+        let config: crate::config::Config =
+            toml::from_str(&std::fs::read_to_string(root.path().join("etc/agentflow/config.toml")).unwrap()).unwrap();
+        assert_eq!(config.data_dir, MAC_DATA);
+        for plist in [
+            "Library/LaunchDaemons/ch.giosuel.agentflow.plist",
+            "Users/viber/Library/LaunchAgents/ch.giosuel.agentflow-hands.plist",
+        ] {
+            let out = std::process::Command::new("/usr/bin/plutil")
+                .arg("-lint")
+                .arg(root.path().join(plist))
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{plist}: {}", String::from_utf8_lossy(&out.stdout));
+        }
+        let user = root.path().join("me.plist");
+        std::fs::write(&user, user_agent("/Users/me/.local/bin/agentflow", Path::new("/Users/me"))).unwrap();
+        assert!(std::process::Command::new("/usr/bin/plutil").arg("-lint").arg(&user).status().unwrap().success());
     }
 
     #[tokio::test]
