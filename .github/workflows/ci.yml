@@ -29,6 +29,24 @@ jobs:
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
 
+  # Builders on a Mac (D-326): their scripts run there for real. The tests named macs_ run
+  # everywhere and here on macOS too (a job's process group, paused and stopped); macos_ ones only
+  # here: the probe on this machine, the sandbox that keeps the builder's token from a job. And
+  # flow and agentflow-builder build and link for a Mac.
+  macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo build --locked --bin flow --bin agentflow-builder
+      - run: cargo test --locked --lib -- macs_ macos_
+
   # The website's build reads the app's icons, stylesheet and logo (site/src/components/Icon.astro,
   # ../static), so a PR can break it: build it as the Pages workflow does, without deploying.
   site:

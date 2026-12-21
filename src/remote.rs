@@ -1478,10 +1478,16 @@ const MAC_JOBS: &str = r#"P="$HOME/.local/state/agentflow-builder/jobs""#;
 /// nor can `~/Library/LaunchAgents`, where a job could leave an agent that runs outside the
 /// sandbox at the next login, and `launchctl` doesn't start. What it doesn't fence: launchd itself
 /// (a program of the job's own talking to it); the token is safer on Linux.
-const HIDE_MAC: &str = r#"C="$HOME/.config/agentflow"
+///
+/// The sandbox matches real paths (a home under /var is under /private/var), so the profile's are
+/// resolved first; a token whose folder can't be resolved is left as it is, and the check finds it
+/// isn't hidden.
+const HIDE_MAC: &str = r#"H=$(cd "$HOME" && pwd -P)
+C="$H/.config/agentflow"
 T=${AGENTFLOW_BUILDER_TOKEN_FILE:-$C/builder.token}
-P="$HOME/.local/state/agentflow-builder/jobs"
-S="(version 1)(allow default)(deny file-read* file-write* (subpath \"$C\") (literal \"$T\"))(deny file-write* (subpath \"$P\") (subpath \"$HOME/Library/LaunchAgents\"))(deny process-exec (literal \"/bin/launchctl\"))"
+D=$(cd "$(dirname "$T")" 2>/dev/null && pwd -P) && T="$D/$(basename "$T")"
+P="$H/.local/state/agentflow-builder/jobs"
+S="(version 1)(allow default)(deny file-read* file-write* (subpath \"$C\") (literal \"$T\"))(deny file-write* (subpath \"$P\") (subpath \"$H/Library/LaunchAgents\"))(deny process-exec (literal \"/bin/launchctl\"))"
 "#;
 
 /// The check before a job (T-168): one line, for `Guard::from_answer`.
@@ -1566,8 +1572,9 @@ W=$(PATH="$J" command -v sccache 2>/dev/null || true)
 /// Its programs come by full path, never from the folders jobs write to (`J`, the job's PATH).
 fn job_script_mac(server: &BuildServer, job: &Job, threads: i64, hide: bool) -> String {
     let (workdir, base) = job_dirs(server, job);
+    // The builder's own PATH has the system's programs first; a job's has Homebrew's before them.
     format!(
-        r#"J="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
+        r#"J="$HOME/.local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 cd "$HOME"/{workdir} || exit 97
 W=$(PATH="$J" command -v sccache 2>/dev/null || true)
 {hide}/bin/mkdir -p "$P" && echo $$ > "$P/af-job-{id}.pid" || exit 97
@@ -2639,6 +2646,68 @@ mod tests {
         assert!(run(stop_script(7, true)).0, "stopping an ended job succeeds");
     }
 
+    /// On a Mac (the CI job on macOS): the probe reads this machine.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_probe_reads_this_mac() {
+        let run = || {
+            String::from_utf8_lossy(&std::process::Command::new("sh").arg("-c").arg(PROBE).output().unwrap().stdout)
+                .into_owned()
+        };
+        let text = run();
+        let (p, c) = parse_probe(&text, None, 1_000);
+        assert!(p.mac() && p.threads >= 1.0 && !p.model.is_empty(), "{text}");
+        assert!(p.mem_total_gb > 1.0 && p.mem_free_gb > 0.0 && p.mem_free_gb < p.mem_total_gb, "{text}");
+        assert!(p.mem_builds_gb > 0.0 && p.disk_total_gb > 1.0 && p.disk_free_gb > 0.0, "{text}");
+        assert!(p.busy >= 0.0 && p.busy <= p.threads && p.builds <= p.busy, "{text}");
+        let (again, _) = parse_probe(&run(), Some(c), 6_000);
+        assert!(again.mac() && again.busy <= again.threads);
+    }
+
+    /// On a Mac (the CI job on macOS): the check finds the sandbox hides the builder's token, and
+    /// a job in it can't read the token or write the pid files, but works in its folder.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_a_job_cant_read_the_builders_token() {
+        use std::os::unix::process::CommandExt;
+        let home = tempfile::tempdir().unwrap();
+        // Under /var, which is /private/var: the profile must resolve it.
+        let h = home.path();
+        std::fs::create_dir_all(h.join(".config/agentflow")).unwrap();
+        std::fs::create_dir_all(h.join("agentflow/p/work")).unwrap();
+        let token = h.join(".config/agentflow/builder.token");
+        std::fs::write(&token, "af_bld_secret\n").unwrap();
+        let guard = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(guard_script(7, true))
+            .env("HOME", h)
+            .env("AGENTFLOW_BUILDER_TOKEN_FILE", &token)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&guard.stdout);
+        assert_eq!(Guard::from_answer(&said), Some(Guard::Hidden), "{said}");
+
+        let server = BuildServer { name: "mac".into(), root: "agentflow".into(), ..Default::default() };
+        let mut job = test_job(7, 1);
+        let try_all = r#"cat "$HOME/.config/agentflow/builder.token" || echo no-token
+echo x > "$HOME/.local/state/agentflow-builder/jobs/af-job-7.pid" || echo no-pid-write
+launchctl list >/dev/null 2>&1 || echo no-launchctl
+echo built > out.txt && cat out.txt"#;
+        job.command = vec!["sh".into(), "-c".into(), try_all.into()];
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(job_script_mac(&server, &job, 2, true))
+            .env("HOME", h)
+            .env("AGENTFLOW_BUILDER_TOKEN_FILE", &token)
+            .process_group(0)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{text}");
+        assert!(!text.contains("af_bld_secret") && text.contains("no-token"), "{text}");
+        assert!(text.contains("no-pid-write") && text.contains("no-launchctl") && text.contains("built"), "{text}");
+    }
+
     /// A Mac's job script: programs by full path, the job's PATH only for the job, the sandbox
     /// where the check found it works, and no systemd.
     #[test]
@@ -2650,7 +2719,7 @@ mod tests {
         assert!(!script.contains("systemd"), "{script}");
         for want in [
             r#"(deny file-read* file-write* (subpath \"$C\") (literal \"$T\"))"#,
-            r#"(subpath \"$HOME/Library/LaunchAgents\")"#,
+            r#"(subpath \"$H/Library/LaunchAgents\")"#,
             r#"[ -n "$S" ] && set -- /usr/bin/sandbox-exec -p "$S" "$@""#,
             r#"/usr/bin/nice -n 10 "$@" /bin/sh -c 'exec 2>&1; cargo test'"#,
             r#"set -- /usr/bin/env PATH="$J" "#,
