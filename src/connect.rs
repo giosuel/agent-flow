@@ -226,8 +226,18 @@ fn loops_wrong(loops: &[Value]) -> Vec<(bool, String)> {
         .collect()
 }
 
+/// How to get or update `flow` where the server's (Linux, x86-64) doesn't run: build it.
+pub const BUILD_IT_YOURSELF: &str = "The server hands out flow for Linux on x86-64 only. Here, \
+build it with Rust (https://rustup.rs): cargo install --locked --git \
+https://github.com/giosuel/agent-flow --bin flow agentflow";
+
 /// Replaces this `flow` with the one the server hands out, checked against its checksum.
 pub fn update(config_path: &Path, args: &ClientArgs) -> anyhow::Result<()> {
+    // The server hands out one `flow`, for Linux on x86-64: anywhere else it would replace this
+    // one with a program that can't run here.
+    if !(cfg!(target_os = "linux") && cfg!(target_arch = "x86_64")) {
+        bail!("{}", BUILD_IT_YOURSELF);
+    }
     let url = server_url(config_path, args)?;
     let client = Client::anonymous(&url).with_timeout(Duration::from_secs(600));
     let me = std::env::current_exe().context("finding this program")?;

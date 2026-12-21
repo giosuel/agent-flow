@@ -577,7 +577,11 @@ need='@GLIBC@'
 say() { printf '%s\n' "$*" >&2; }
 case "$(uname -s)-$(uname -m)" in
   Linux-x86_64) ;;
-  *) say "flow is built for Linux on x86-64 only so far; this is $(uname -s) $(uname -m)."; exit 1 ;;
+  *) say "This server hands out flow for Linux on x86-64 only; this is $(uname -s) $(uname -m)."
+     say "Build it with Rust (https://rustup.rs), then connect it:"
+     say "  cargo install --locked --git https://github.com/giosuel/agent-flow --bin flow agentflow"
+     say "  flow connect $url"
+     exit 1 ;;
 esac
 have=$(ldd --version 2>/dev/null | head -n1 | grep -oE '[0-9]+\.[0-9]+$' || true)
 if [ -n "$have" ] && [ -n "$need" ] && [ "$(printf '%s\n%s\n' "$need" "$have" | sort -V | head -n1)" != "$need" ]; then

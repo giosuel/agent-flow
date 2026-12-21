@@ -324,13 +324,27 @@ pub fn serve(socket: &Path, allow_uid: u32) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The uid and pid of the process at the other end of the socket (SO_PEERCRED).
+#[cfg(target_os = "linux")]
+fn peer(stream: &UnixStream) -> anyhow::Result<(u32, i32)> {
+    let peer = rustix::net::sockopt::socket_peercred(stream)?;
+    Ok((peer.uid.as_raw(), peer.pid.as_raw_nonzero().get()))
+}
+
+/// `agentflow hands` runs only where `agentflow setup` makes it, on Linux: anywhere else (`flow`
+/// is also built for macOS, which shares this crate) it refuses every connection.
+#[cfg(not(target_os = "linux"))]
+fn peer(_: &UnixStream) -> anyhow::Result<(u32, i32)> {
+    bail!("agentflow hands runs on Linux only")
+}
+
 /// Requests are small; a setup's text is the largest.
 const MAX_REQUEST: u64 = 4 * 1024 * 1024;
 
 fn handle(mut stream: UnixStream, allow_uid: u32) -> anyhow::Result<()> {
-    let peer = rustix::net::sockopt::socket_peercred(&stream)?;
-    if peer.uid.as_raw() != allow_uid {
-        bail!("refused a connection from uid {} (pid {})", peer.uid.as_raw(), peer.pid.as_raw_nonzero());
+    let (uid, pid) = peer(&stream)?;
+    if uid != allow_uid {
+        bail!("refused a connection from uid {uid} (pid {pid})");
     }
     stream.set_read_timeout(Some(Duration::from_secs(30)))?;
     let mut line = Vec::new();
