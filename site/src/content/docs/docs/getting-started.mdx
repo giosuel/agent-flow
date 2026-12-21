@@ -99,6 +99,17 @@ notifications need one), [Claude Code](https://claude.com/claude-code) where the
    machine in the browser, which shows the same short code as the terminal. With `flow` already
    installed, `flow connect https://flow.example` does the same. `flow status` checks it.
 
+   The server hands out `flow` for Linux on x86-64. On a Mac (or another system), build it with
+   [Rust](https://rustup.rs) and connect it:
+
+   ```sh
+   cargo install --locked --git https://github.com/giosuel/agent-flow --bin flow --bin agentflow-builder agentflow
+   flow connect https://flow.example
+   ```
+
+   Run the same `cargo install` with `--force` to update it there: `flow update` only replaces the
+   Linux program.
+
 6. **Add a project.** In the project's folder (a new one, or an existing repository):
 
    ```sh

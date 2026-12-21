@@ -15,6 +15,99 @@ use crate::cli::{Client, ClientArgs};
 
 const UNIT: &str = "agentflow-builder.service";
 
+/// A Mac: the builder is a launchd job there (no systemd), its own user made with dscl.
+const MAC: bool = cfg!(target_os = "macos");
+
+/// The builder's launchd label on a Mac: one per user, as the systemd unit is on Linux.
+fn label(user: &str) -> String {
+    format!("ch.giosuel.agentflow-builder.{user}")
+}
+
+/// The PATH a Mac's builder runs its scripts with: the system's programs first, so nothing a job
+/// leaves in a folder it can write to stands in for one (a job's own PATH adds those).
+const MAC_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin";
+
+/// Text for an XML property list.
+fn xml(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+/// The launchd job of a Mac's builder: a LaunchAgent of this user's (`user` None: it runs while
+/// they're logged in), or a LaunchDaemon run as the builder's own user, from boot with nobody
+/// logged in (Linux's linger). Restarted when it ends; its output in ~/Library/Logs.
+fn plist_text(label: &str, program: &Path, home: &Path, user: Option<&str>) -> String {
+    let home = xml(&home.display().to_string());
+    let user = user
+        .map(|u| {
+            format!("  <key>UserName</key><string>{}</string>\n  <key>GroupName</key><string>staff</string>\n", xml(u))
+        })
+        .unwrap_or_default();
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- AgentFlow's builder (written by flow builder add). -->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>{label}</string>
+{user}  <key>ProgramArguments</key><array><string>{program}</string></array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key><string>{home}</string>
+    <key>PATH</key><string>{MAC_PATH}</string>
+  </dict>
+  <key>WorkingDirectory</key><string>{home}</string>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>5</integer>
+  <key>ProcessType</key><string>Standard</string>
+  <key>StandardOutPath</key><string>{home}/Library/Logs/agentflow-builder.log</string>
+  <key>StandardErrorPath</key><string>{home}/Library/Logs/agentflow-builder.log</string>
+</dict>
+</plist>
+"#,
+        label = xml(label),
+        program = xml(&program.display().to_string()),
+    )
+}
+
+/// The first user id free for a builder's user on a Mac: below 500, so it isn't offered at the
+/// login window, above the system's role accounts.
+fn free_mac_uid(listing: &str) -> Option<u32> {
+    let used: std::collections::HashSet<u32> =
+        listing.lines().filter_map(|l| l.split_whitespace().last()?.parse().ok()).collect();
+    (401..500).find(|u| !used.contains(u))
+}
+
+/// This user's launchd domain for an agent: their login session's, or without one (over ssh) the
+/// user's own.
+fn mac_domains() -> [String; 2] {
+    let uid = rustix::process::getuid().as_raw();
+    [format!("gui/{uid}"), format!("user/{uid}")]
+}
+
+/// Restarts (`kickstart -k`) or stops (`bootout`) this user's launchd builder, in whichever domain
+/// it runs.
+fn mac_agent(verb: &str) {
+    let label = label(&me());
+    for d in mac_domains() {
+        let target = format!("{d}/{label}");
+        let args: Vec<&str> = if verb == "kickstart" { vec!["kickstart", "-k", &target] } else { vec![verb, &target] };
+        let ok = std::process::Command::new("launchctl")
+            .args(&args)
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if ok {
+            return;
+        }
+    }
+}
+
+/// This user's builder agent's file on a Mac.
+fn mac_agent_plist() -> PathBuf {
+    crate::util::home_dir().join("Library/LaunchAgents").join(format!("{}.plist", label(&me())))
+}
+
 fn ask(question: &str, default: &str) -> anyhow::Result<String> {
     use std::io::BufRead;
     if default.is_empty() {
@@ -50,8 +143,19 @@ fn check_user(u: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A user's home, from the system's user database.
+/// A user's home, from the system's user database (dscl's on a Mac).
 fn home_of(user: &str) -> Option<PathBuf> {
+    if MAC {
+        let path = format!("/Users/{user}");
+        let out = std::process::Command::new("dscl").args([".", "-read", &path, "NFSHomeDirectory"]).output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        return String::from_utf8_lossy(&out.stdout)
+            .split_once(':')
+            .map(|(_, h)| PathBuf::from(h.trim()))
+            .filter(|h| h.is_absolute());
+    }
     let out = std::process::Command::new("getent").args(["passwd", user]).output().ok()?;
     if !out.status.success() {
         return None;
@@ -83,21 +187,6 @@ fn run_shown(argv: &[&str], input: Option<&[u8]>) -> anyhow::Result<()> {
         bail!("{} failed", argv.join(" "));
     }
     Ok(())
-}
-
-/// The machine's threads and memory, for the starting limits.
-fn machine() -> (u64, f64) {
-    let threads = std::thread::available_parallelism().map(|n| n.get() as u64).unwrap_or(1);
-    let mem = std::fs::read_to_string("/proc/meminfo")
-        .ok()
-        .and_then(|t| {
-            t.lines()
-                .find(|l| l.starts_with("MemTotal:"))
-                .and_then(|l| l.split_whitespace().nth(1)?.parse::<f64>().ok())
-        })
-        .map(|kb| kb / 1024.0 / 1024.0)
-        .unwrap_or(0.0);
-    (threads, (mem * 10.0).round() / 10.0)
 }
 
 /// The agentflow-builder program to run: a package's, else the one next to this flow.
@@ -168,7 +257,7 @@ pub fn add(config_path: &Path, args: &ClientArgs, a: AddArgs) -> anyhow::Result<
     };
     // One builder per user.
     let home = if new_user {
-        home_of(&user).unwrap_or_else(|| PathBuf::from(format!("/home/{user}")))
+        home_of(&user).unwrap_or_else(|| PathBuf::from(format!("{}/{user}", if MAC { "/Users" } else { "/home" })))
     } else {
         crate::util::home_dir()
     };
@@ -196,8 +285,11 @@ pub fn add(config_path: &Path, args: &ClientArgs, a: AddArgs) -> anyhow::Result<
     let program = builder_program()?;
     // As this user: its systemd must be reachable, and keep running after logout (linger), before
     // anything is created (the owner, 2026-11-17, from a shell entered with su: "Failed to connect
-    // to user scope bus … $XDG_RUNTIME_DIR not defined").
-    if !new_user {
+    // to user scope bus … $XDG_RUNTIME_DIR not defined"). A Mac has neither: its agent runs while
+    // the user is logged in.
+    if !new_user && MAC {
+        eprintln!("{user}'s builder runs while {user} is logged in; one with a user of its own runs from boot.");
+    } else if !new_user {
         let runtime = PathBuf::from(format!("/run/user/{}", rustix::process::getuid().as_raw()));
         if std::env::var_os("XDG_RUNTIME_DIR").is_none() {
             if runtime.is_dir() {
@@ -218,7 +310,7 @@ pub fn add(config_path: &Path, args: &ClientArgs, a: AddArgs) -> anyhow::Result<
             }
         }
     }
-    let (threads, memory_gb) = machine();
+    let (threads, memory_gb) = crate::machine::threads_and_memory();
     let result = crate::connect::approve(
         &client,
         "builder_create",
@@ -259,6 +351,12 @@ pub fn add(config_path: &Path, args: &ClientArgs, a: AddArgs) -> anyhow::Result<
         }
         std::thread::sleep(Duration::from_secs(1));
     }
+    if MAC {
+        bail!(
+            "{name} didn't come online within 30 s; see {}",
+            home.join("Library/Logs/agentflow-builder.log").display()
+        )
+    }
     bail!("{name} didn't come online within 30 s; see journalctl --user -u agentflow-builder (as {user})")
 }
 
@@ -281,6 +379,24 @@ fn set_up_here(program: &Path, toml_text: &str, token: &str) -> anyhow::Result<(
     let home = crate::util::home_dir();
     write_mode(&home.join(".config/agentflow/builder.toml"), toml_text, 0o600)?;
     write_mode(&home.join(".config/agentflow/builder.token"), &format!("{token}\n"), 0o600)?;
+    if MAC {
+        std::fs::create_dir_all(home.join("Library/Logs"))?;
+        let label = label(&me());
+        let plist = mac_agent_plist();
+        write_mode(&plist, &plist_text(&label, program, &home, None), 0o644)?;
+        // One loaded from before (a builder removed and added again) gives way to the new one.
+        mac_agent("bootout");
+        let [gui, user] = mac_domains();
+        let p = plist.display().to_string();
+        if run_shown(&["launchctl", "bootstrap", &gui, &p], None).is_err() {
+            run_shown(&["launchctl", "bootstrap", &user, &p], None)?;
+        }
+        eprintln!(
+            "{}",
+            crate::ui::ok(&format!("config and token in ~/.config/agentflow, launchd agent {label} running"))
+        );
+        return Ok(());
+    }
     if !packaged_unit() {
         write_mode(&home.join(".config/systemd/user").join(UNIT), &unit_text(program), 0o644)?;
     }
@@ -290,9 +406,78 @@ fn set_up_here(program: &Path, toml_text: &str, token: &str) -> anyhow::Result<(
     Ok(())
 }
 
+/// Writes `data` into a file of another user's with sudo, through stdin, so a token is in no
+/// command line. Linux's `install` reads /dev/stdin; a Mac's (BSD) makes an empty file from
+/// /dev/null with the mode set, and `cat` fills it.
+fn sudo_put(path: &Path, owner: &str, group: &str, mode: &str, data: &[u8]) -> anyhow::Result<()> {
+    let p = path.display().to_string();
+    if MAC {
+        run_shown(&["sudo", "install", "-o", owner, "-g", group, "-m", mode, "/dev/null", &p], None)?;
+        run_shown(&["sudo", "sh", "-c", "cat > \"$1\"", "sh", &p], Some(data))
+    } else {
+        run_shown(&["sudo", "install", "-o", owner, "-g", group, "-m", mode, "/dev/stdin", &p], Some(data))
+    }
+}
+
+/// A Mac's user for the builder: hidden from the login window, no password, no shell; its group
+/// is staff, as a Mac's users' is.
+fn make_mac_user(user: &str) -> anyhow::Result<()> {
+    let listing = std::process::Command::new("dscl").args([".", "-list", "/Users", "UniqueID"]).output()?;
+    let uid = free_mac_uid(&String::from_utf8_lossy(&listing.stdout)).context("no free user id from 401 to 499")?;
+    let path = format!("/Users/{user}");
+    run_shown(&["sudo", "dscl", ".", "-create", &path], None)?;
+    for (key, value) in [
+        ("UniqueID", uid.to_string()),
+        ("PrimaryGroupID", "20".into()),
+        ("UserShell", "/usr/bin/false".into()),
+        ("RealName", "AgentFlow builder".into()),
+        ("NFSHomeDirectory", path.clone()),
+        ("Password", "*".into()),
+        ("IsHidden", "1".into()),
+    ] {
+        run_shown(&["sudo", "dscl", ".", "-create", &path, key, &value], None)?;
+    }
+    run_shown(&["sudo", "install", "-d", "-o", user, "-g", "staff", "-m", "700", &path], None)
+}
+
+/// A Mac's builder with a user of its own: the user (dscl), the program, config and token in its
+/// home, and a LaunchDaemon that runs it as that user from boot.
+fn set_up_other_user_mac(user: &str, program: &Path, toml_text: &str, token: &str) -> anyhow::Result<()> {
+    if home_of(user).is_none() {
+        make_mac_user(user)?;
+    } else {
+        eprintln!("{}", crate::ui::ok(&format!("the user {user} exists already")));
+    }
+    let home = home_of(user).context("the new user has no home")?;
+    let h = |p: &str| home.join(p).display().to_string();
+    let dirs = [h(".config"), h(".config/agentflow"), h(".local"), h(".local/bin"), h("Library"), h("Library/Logs")];
+    let mut argv = vec!["sudo", "install", "-d", "-o", user, "-g", "staff", "-m", "700"];
+    argv.extend(dirs.iter().map(String::as_str));
+    run_shown(&argv, None)?;
+    let to = home.join(".local/bin/agentflow-builder");
+    let (from, to_s) = (program.display().to_string(), to.display().to_string());
+    run_shown(&["sudo", "install", "-o", user, "-g", "staff", "-m", "755", &from, &to_s], None)?;
+    sudo_put(&home.join(".config/agentflow/builder.toml"), user, "staff", "600", toml_text.as_bytes())?;
+    eprintln!("  (the token goes in through stdin, so it's in no command line)");
+    sudo_put(&home.join(".config/agentflow/builder.token"), user, "staff", "600", format!("{token}\n").as_bytes())?;
+    let label = label(user);
+    let plist = PathBuf::from(format!("/Library/LaunchDaemons/{label}.plist"));
+    sudo_put(&plist, "root", "wheel", "644", plist_text(&label, &to, &home, Some(user)).as_bytes())?;
+    let _ = std::process::Command::new("sudo")
+        .args(["launchctl", "bootout", &format!("system/{label}")])
+        .stderr(std::process::Stdio::null())
+        .status();
+    run_shown(&["sudo", "launchctl", "bootstrap", "system", &plist.display().to_string()], None)?;
+    eprintln!("{}", crate::ui::ok(&format!("user {user}, its config, token and launchd daemon {label} running")));
+    Ok(())
+}
+
 /// A user of its own: made with sudo (every command shown first), linger on, the program, config,
 /// token and service in its home, the service started as that user.
 fn set_up_other_user(user: &str, program: &Path, toml_text: &str, token: &str) -> anyhow::Result<()> {
+    if MAC {
+        return set_up_other_user_mac(user, program, toml_text, token);
+    }
     if home_of(user).is_none() {
         run_shown(&["sudo", "useradd", "--create-home", "--shell", "/usr/sbin/nologin", user], None)?;
     } else {
@@ -342,32 +527,12 @@ fn set_up_other_user(user: &str, program: &Path, toml_text: &str, token: &str) -
         )?;
         to
     };
-    run_shown(
-        &["sudo", "install", "-o", user, "-g", user, "-m", "600", "/dev/stdin", &h(".config/agentflow/builder.toml")],
-        Some(toml_text.as_bytes()),
-    )?;
+    sudo_put(&home.join(".config/agentflow/builder.toml"), user, user, "600", toml_text.as_bytes())?;
     eprintln!("  (the token goes in through stdin, so it's in no command line)");
-    run_shown(
-        &["sudo", "install", "-o", user, "-g", user, "-m", "600", "/dev/stdin", &h(".config/agentflow/builder.token")],
-        Some(format!("{token}\n").as_bytes()),
-    )?;
+    sudo_put(&home.join(".config/agentflow/builder.token"), user, user, "600", format!("{token}\n").as_bytes())?;
     if !packaged_unit() {
         let unit = unit_text(&program_there);
-        run_shown(
-            &[
-                "sudo",
-                "install",
-                "-o",
-                user,
-                "-g",
-                user,
-                "-m",
-                "644",
-                "/dev/stdin",
-                &h(&format!(".config/systemd/user/{UNIT}")),
-            ],
-            Some(unit.as_bytes()),
-        )?;
+        sudo_put(&home.join(".config/systemd/user").join(UNIT), user, user, "644", unit.as_bytes())?;
     }
     let machine = format!("{user}@");
     run_shown(&["sudo", "systemctl", "--user", "-M", &machine, "daemon-reload"], None)?;
@@ -459,7 +624,11 @@ pub fn edit(config_path: &Path, args: &ClientArgs, e: EditArgs) -> anyhow::Resul
         let path = home.join(".config/agentflow/builder.toml");
         let text = std::fs::read_to_string(&path)?.replace(&format!("name = \"{name}\""), &format!("name = \"{now}\""));
         write_mode(&path, &text, 0o600)?;
-        let _ = std::process::Command::new("systemctl").args(["--user", "restart", UNIT]).status();
+        if MAC {
+            mac_agent("kickstart");
+        } else {
+            let _ = std::process::Command::new("systemctl").args(["--user", "restart", UNIT]).status();
+        }
     }
     println!("Saved{}.", if now != name { format!(" ({name} is now {now})") } else { String::new() });
     Ok(())
@@ -476,13 +645,17 @@ pub fn remove(config_path: &Path, args: &ClientArgs, name: Option<String>) -> an
     if local {
         let (n, url, token) = here.context("this user's builder")?;
         Client::with_token(&url, &token).delete("/api/builders/self")?;
-        let _ = std::process::Command::new("systemctl").args(["--user", "disable", "--now", UNIT]).status();
         let home = crate::util::home_dir();
+        if MAC {
+            mac_agent("bootout");
+            let _ = std::fs::remove_file(mac_agent_plist());
+        } else {
+            let _ = std::process::Command::new("systemctl").args(["--user", "disable", "--now", UNIT]).status();
+            let _ = std::fs::remove_file(home.join(".config/systemd/user").join(UNIT));
+        }
         for f in [".config/agentflow/builder.toml", ".config/agentflow/builder.token"] {
             let _ = std::fs::remove_file(home.join(f));
         }
-        let unit = home.join(".config/systemd/user").join(UNIT);
-        let _ = std::fs::remove_file(&unit);
         let delete = if std::io::stdin().is_terminal() {
             yes("Delete its work folders and stored files (they can be rebuilt)?", true)?
         } else {
@@ -505,4 +678,42 @@ pub fn remove(config_path: &Path, args: &ClientArgs, name: Option<String>) -> an
         "{name} is removed: its token no longer works. On that machine, its service keeps trying until you stop it."
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A Mac's builder (D-326): its launchd job runs the program as its user, with the system's
+    /// programs first on its PATH and its home set, and comes back when it ends.
+    #[test]
+    fn a_macs_launchd_job() {
+        let daemon = plist_text(
+            &label("agentflow-builder"),
+            Path::new("/Users/agentflow-builder/.local/bin/agentflow-builder"),
+            Path::new("/Users/agentflow-builder"),
+            Some("agentflow-builder"),
+        );
+        for want in [
+            "<key>Label</key><string>ch.giosuel.agentflow-builder.agentflow-builder</string>",
+            "<key>UserName</key><string>agentflow-builder</string>",
+            "<array><string>/Users/agentflow-builder/.local/bin/agentflow-builder</string></array>",
+            "<key>HOME</key><string>/Users/agentflow-builder</string>",
+            "<key>PATH</key><string>/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin</string>",
+            "<key>KeepAlive</key><true/>",
+            "<string>/Users/agentflow-builder/Library/Logs/agentflow-builder.log</string>",
+        ] {
+            assert!(daemon.contains(want), "{want} is missing:\n{daemon}");
+        }
+        let agent = plist_text("l", Path::new("/a&b/agentflow-builder"), Path::new("/Users/me"), None);
+        assert!(!agent.contains("UserName") && agent.contains("/a&amp;b/agentflow-builder"), "{agent}");
+    }
+
+    #[test]
+    fn a_macs_builder_user_gets_a_free_hidden_id() {
+        let listing = "_www                     70\nroot                     0\nme                       501\nold-builder              401\n";
+        assert_eq!(free_mac_uid(listing), Some(402));
+        let full: String = (401..500).map(|u| format!("u{u} {u}\n")).collect();
+        assert_eq!(free_mac_uid(&full), None);
+    }
 }

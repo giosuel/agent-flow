@@ -155,7 +155,7 @@ async fn session(me: &Arc<Builder>) -> anyhow::Result<()> {
     let (socket, _) = tokio_tungstenite::connect_async(req).await.context("connecting")?;
     eprintln!("connected to {} as {}", me.cfg.url, me.cfg.name);
     let (mut sink, mut stream) = socket.split();
-    let (threads, memory_gb) = machine();
+    let (threads, memory_gb) = crate::machine::threads_and_memory();
     let hello = Reply::Hello { name: me.cfg.name.clone(), version: env!("APP_VERSION").into(), threads, memory_gb };
     sink.send(Message::Text(serde_json::to_string(&hello)?.into())).await?;
     loop {
@@ -186,21 +186,6 @@ async fn session(me: &Arc<Builder>) -> anyhow::Result<()> {
             }
         }
     }
-}
-
-/// Threads and memory, for the server's page.
-fn machine() -> (u64, f64) {
-    let threads = std::thread::available_parallelism().map(|n| n.get() as u64).unwrap_or(1);
-    let mem = std::fs::read_to_string("/proc/meminfo")
-        .ok()
-        .and_then(|t| {
-            t.lines()
-                .find(|l| l.starts_with("MemTotal:"))
-                .and_then(|l| l.split_whitespace().nth(1)?.parse::<f64>().ok())
-        })
-        .map(|kb| kb / 1024.0 / 1024.0)
-        .unwrap_or(0.0);
-    (threads, (mem * 10.0).round() / 10.0)
 }
 
 fn handle(me: Arc<Builder>, req: Request) {
@@ -304,6 +289,10 @@ async fn next_line<R: tokio::io::AsyncBufRead + Unpin>(
 
 async fn sh(me: &Arc<Builder>, id: u64, script: &str, stream: bool, timeout_s: u64) -> anyhow::Result<Reply> {
     let mut cmd = tokio::process::Command::new("sh");
+    // On a Mac every script leads a process group of its own: a job's is how the server pauses
+    // and stops it there (`remote::job_script_mac`), as a systemd unit is on Linux.
+    #[cfg(target_os = "macos")]
+    cmd.process_group(0);
     cmd.arg("-s")
         .current_dir(me.cfg.home())
         .env("HOME", me.cfg.home())

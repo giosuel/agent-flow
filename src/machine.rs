@@ -45,6 +45,28 @@ pub fn snapshot() -> Snapshot {
     Snapshot { cores, load1, mem_total_kb: field("MemTotal:"), mem_available_kb: field("MemAvailable:") }
 }
 
+/// This machine's threads and memory in GB (one decimal), for a builder's starting limits and
+/// the server's page: from /proc/meminfo on Linux, `sysctl hw.memsize` on a Mac.
+pub fn threads_and_memory() -> (u64, f64) {
+    let threads = std::thread::available_parallelism().map(|n| n.get() as u64).unwrap_or(1);
+    let bytes = if cfg!(target_os = "macos") {
+        std::process::Command::new("/usr/sbin/sysctl")
+            .args(["-n", "hw.memsize"])
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<f64>().ok())
+    } else {
+        std::fs::read_to_string("/proc/meminfo").ok().and_then(|t| {
+            t.lines()
+                .find(|l| l.starts_with("MemTotal:"))
+                .and_then(|l| l.split_whitespace().nth(1)?.parse::<f64>().ok())
+                .map(|kb| kb * 1024.0)
+        })
+    };
+    let gb = bytes.unwrap_or(0.0) / 1024.0 / 1024.0 / 1024.0;
+    (threads, (gb * 10.0).round() / 10.0)
+}
+
 /// This machine's name, e.g. "giosuelio".
 pub fn hostname() -> String {
     std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default().trim().to_owned()
