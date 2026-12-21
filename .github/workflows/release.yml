@@ -68,7 +68,9 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
-  # The Mac programs (Apple silicon, D-328): flow, agentflow-builder and the server, agentflow.
+  # The Mac programs (Apple silicon, D-328): flow, agentflow-builder and the server, agentflow. A
+  # server of this version that has no Mac programs of its own takes flow and agentflow-builder
+  # from this tarball for the Macs it serves (src/clients.rs).
   macos:
     runs-on: macos-15
     steps:
@@ -100,6 +102,9 @@ jobs:
             lipo -archs target/release/$b | grep -qx arm64 || { echo "::error::$b isn't arm64 only"; exit 1; }
             codesign --verify --strict target/release/$b || { echo "::error::$b isn't signed"; exit 1; }
           done
+      - name: A server hands them out
+        # their kind and the version stamped in them, as a server checks them
+        run: target/release/agentflow clients add --check macos-aarch64 target/release/flow target/release/agentflow-builder
       - name: Package
         env:
           VERSION: ${{ steps.v.outputs.version }}

@@ -38,7 +38,9 @@ in.
 
 On a personal machine, `scripts/install.sh` in a checkout builds the release programs, installs
 them as `~/.local/bin/agentflow`, `flow` and `agentflow-builder`, and runs the server as a systemd
-user service (`packaging/agentflow.service`). It backs up the database before it replaces anything.
+user service (`packaging/agentflow.service`). Run with a project's token (`AGENTFLOW_TOKEN_FILE`),
+it builds on the project's builder, and builds the Mac programs on the Mac builder `MAC_BUILDER`
+and hands them to the server (`agentflow clients add`); `NO_MAC=1` skips that. It backs up the database before it replaces anything.
 Everything runs as you, so agents running as you can read its files.
 
 `agentflow managed-settings` prints Claude Code managed settings that keep every session's Read and

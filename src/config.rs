@@ -44,6 +44,9 @@ pub struct Config {
     /// The `flow` program the server hands out for download and writes into hooks; empty: the one
     /// installed next to the server.
     pub flow_bin: String,
+    /// Where a released server takes the Mac programs of its version from when it has none of its
+    /// own (`<releases_url>/v<version>/`, as on GitHub Releases). Empty: never.
+    pub releases_url: String,
     /// No longer used (the handbook left git, 2026-11-18); kept so older configs still load.
     pub git_author: String,
     /// No longer used (the handbook left git, 2026-11-18); kept so older configs still load.
@@ -138,6 +141,7 @@ impl Default for Config {
             handbook_dir: "~/ai-handbook".into(),
             handbook_repo: "giosuel/ai-handbook".into(),
             flow_bin: String::new(),
+            releases_url: concat!(env!("CARGO_PKG_REPOSITORY"), "/releases/download").into(),
             admin_socket: String::new(),
             git_author: "giosuel <me@giosuel.ch>".into(),
             github_writes: true,

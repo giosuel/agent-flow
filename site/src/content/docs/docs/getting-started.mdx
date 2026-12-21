@@ -17,7 +17,7 @@ notifications need one), [Claude Code](https://claude.com/claude-code) where the
 1. **Install the server.**
 
    <Aside type="note" title="From v0.1.0">
-   Releases start with v0.1.0: Linux x86_64 programs and `.deb` packages on
+   Releases start with v0.1.0: Linux x86_64 programs, Mac (Apple silicon) programs and `.deb` packages on
    [GitHub Releases](https://github.com/giosuel/agent-flow/releases), and AUR packages. Until then,
    build from source.
    </Aside>
@@ -99,16 +99,28 @@ notifications need one), [Claude Code](https://claude.com/claude-code) where the
    machine in the browser, which shows the same short code as the terminal. With `flow` already
    installed, `flow connect https://flow.example` does the same. `flow status` checks it.
 
-   The server hands out `flow` for Linux on x86-64. On a Mac (or another system), build it with
-   [Rust](https://rustup.rs) and connect it:
+   The same command works on a Mac with Apple silicon. `flow update` replaces `flow` with the
+   server's, on Linux and on a Mac.
+
+   The server hands Macs only programs of its own version. A released server takes them from its
+   GitHub release the first time a Mac asks (`releases_url` in the config). A server built from
+   source has none until you give it some: on a Mac, in a checkout of the server's commit, build
+   them, copy them to the server, and add them there as the server's user:
+
+   ```sh
+   cargo build --release --locked --bin flow --bin agentflow-builder   # on the Mac
+   agentflow clients add macos-aarch64 flow agentflow-builder          # on the server
+   ```
+
+   On another system, or while the server has no Mac programs (the install command says so), build
+   `flow` with [Rust](https://rustup.rs) and connect it:
 
    ```sh
    cargo install --locked --git https://github.com/giosuel/agent-flow --bin flow --bin agentflow-builder agentflow
    flow connect https://flow.example
    ```
 
-   Run the same `cargo install` with `--force` to update it there: `flow update` only replaces the
-   Linux program.
+   Run the same `cargo install` with `--force` to update it there.
 
 6. **Add a project.** In the project's folder (a new one, or an existing repository):
 
