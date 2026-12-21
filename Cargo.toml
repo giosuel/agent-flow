@@ -22,6 +22,8 @@ axum-extra = { version = "0.12", features = ["cookie"] }
 base64 = "0.23"
 clap = { version = "4.6", features = ["derive", "env", "wrap_help"] }
 futures = "0.3"
+# A release's Mac programs, taken from its .tar.gz (src/clients.rs).
+flate2 = "1"
 hkdf = "0.13"
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 p256 = { version = "0.14", features = ["ecdh", "ecdsa"] }

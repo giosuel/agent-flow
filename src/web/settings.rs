@@ -137,6 +137,8 @@ struct SettingsPage {
     glibc: String,
     /// What the `flow` handed out runs on, e.g. "Linux x86-64".
     flow_platform: &'static str,
+    /// Whether the server hands out `flow` for Macs too (see [`crate::clients`]).
+    mac: bool,
     passkeys: Vec<PasskeyView>,
     push_key: String,
     push_devices: Vec<DeviceView>,
@@ -671,6 +673,9 @@ async fn render_page(
         build_servers: super::remote::servers_card(state, bs).await?,
         passkeys_available: state.passkeys.available(),
         public_url: state.config.public_url.clone(),
+        // A server whose own flow is a Mac's names Macs once, as its own platform.
+        mac: !super::approvals::flow_is_mac(&state.config.flow_bin())
+            && crate::clients::offered(&state.config, crate::clients::MAC),
         glibc: {
             let flow = state.config.flow_bin();
             tokio::task::spawn_blocking(move || super::approvals::flow_glibc(&flow)).await.unwrap_or_default()

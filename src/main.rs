@@ -9,7 +9,7 @@ use agentflow::{config, db, github, hands, push, setup, util, web};
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
-#[command(name = "agentflow", version = env!("APP_VERSION"), about = "The AgentFlow server (people and agents use `flow`)")]
+#[command(name = "agentflow", version = agentflow::clients::version(), about = "The AgentFlow server (people and agents use `flow`)")]
 struct Args {
     /// The server's config file.
     #[arg(long, global = true, env = "AGENTFLOW_CONFIG")]
@@ -40,6 +40,10 @@ enum Command {
     /// (scripts/install.sh runs it). On Linux, the install script's systemd user service does that.
     #[cfg_attr(not(target_os = "macos"), command(hide = true))]
     LaunchAgent(setup::LaunchAgentArgs),
+    /// The programs handed out to Macs (Apple silicon): `flow` and `agentflow-builder` built on a
+    /// Mac, of this server's version. A released server takes them from its GitHub release itself.
+    #[command(subcommand)]
+    Clients(ClientsCommand),
     /// Do the server's jobs as the agents' user (run as that user, when AgentFlow runs as its own):
     /// the owner's buttons, gh, token files, new projects' folders, transcripts.
     Hands {
@@ -54,6 +58,22 @@ enum Command {
     /// `publish` and the others are handed to `flow`, so hooks written before keep working.
     #[command(external_subcommand)]
     Moved(Vec<OsString>),
+}
+
+#[derive(Subcommand)]
+enum ClientsCommand {
+    /// Hand these programs out: files named flow and agentflow-builder, built for the platform
+    /// from this server's commit (`cargo build --release --bin flow --bin agentflow-builder`).
+    Add {
+        /// The only one so far: macos-aarch64.
+        platform: String,
+        /// The programs.
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+        /// Only check them (their kind and version).
+        #[arg(long)]
+        check: bool,
+    },
 }
 
 fn main() -> anyhow::Result<()> {
@@ -91,6 +111,17 @@ fn main() -> anyhow::Result<()> {
         Command::ManagedSettings => {
             let config = config::Config::load(&config_path)?;
             print!("{}", agentflow::hardening::managed_settings_command(&config)?);
+            Ok(())
+        }
+        Command::Clients(ClientsCommand::Add { platform, files, check }) => {
+            let config = config::Config::load(&config_path)?;
+            let names = agentflow::clients::add(&config, &platform, &files, check)?;
+            let what = format!("{} for {platform}, version {}", names.join(" and "), agentflow::clients::version());
+            if check {
+                println!("{what}: fine");
+            } else {
+                println!("handing out {what}");
+            }
             Ok(())
         }
         Command::Setup(a) => setup::setup(a),

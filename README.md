@@ -36,7 +36,7 @@ Everything that happens is logged.
 
 ## Install
 
-From v0.1.0, releases publish Linux x86_64 programs and `.deb` packages on
+From v0.1.0, releases publish Linux x86_64 programs, Mac (Apple silicon) programs and `.deb` packages on
 [GitHub Releases](https://github.com/giosuel/agent-flow/releases), and AUR packages. Until then,
 build from source.
 

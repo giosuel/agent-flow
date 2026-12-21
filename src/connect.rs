@@ -180,7 +180,7 @@ pub fn status(config_path: &Path, args: &ClientArgs) -> anyhow::Result<()> {
                     theirs,
                     paint(
                         Tone::Commit,
-                        if SERVER_FLOW_RUNS_HERE {
+                        if SERVER_FLOW.is_some() {
                             "differs from flow's: run flow update"
                         } else {
                             "differs from flow's: build it again (cargo install --force …, as you installed it)"
@@ -234,28 +234,43 @@ fn loops_wrong(loops: &[Value]) -> Vec<(bool, String)> {
         .collect()
 }
 
-/// Whether the `flow` the server hands out (Linux, x86-64) runs on this machine.
-const SERVER_FLOW_RUNS_HERE: bool = cfg!(target_os = "linux") && cfg!(target_arch = "x86_64");
+/// Where the server hands out the `flow` for this machine's system: Linux on x86-64, and Macs with
+/// Apple silicon (D-328; see [`crate::clients`]). None elsewhere.
+const SERVER_FLOW: Option<&str> = if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+    Some("/download/flow")
+} else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+    Some("/download/macos-aarch64/flow")
+} else {
+    None
+};
 
-/// How to update `flow` where the server's doesn't run: build it again.
-const BUILD_IT_YOURSELF: &str = "flow update only works on Linux x86-64: the server's flow is \
-built for that. This flow was built from source, so build it again to update it: cargo install \
---locked --force --git https://github.com/giosuel/agent-flow --bin flow --bin agentflow-builder agentflow";
+/// How to update `flow` where the server hands out none: build it again.
+const BUILD_IT_YOURSELF: &str = "build it again to update it: cargo install --locked --force --git \
+https://github.com/giosuel/agent-flow --bin flow --bin agentflow-builder agentflow";
 
 /// Replaces this `flow` with the one the server hands out, checked against its checksum.
 pub fn update(config_path: &Path, args: &ClientArgs) -> anyhow::Result<()> {
-    // The server hands out one `flow`, for Linux on x86-64: anywhere else it would replace this
-    // one with a program that can't run here.
-    if !SERVER_FLOW_RUNS_HERE {
-        bail!("{}", BUILD_IT_YOURSELF);
-    }
+    // Only the server's flow for this system: another would replace this one with a program
+    // that can't run here.
+    let Some(path) = SERVER_FLOW else {
+        bail!("the server hands out flow for Linux on x86-64 and Macs with Apple silicon only; {BUILD_IT_YOURSELF}");
+    };
     let url = server_url(config_path, args)?;
     let client = Client::anonymous(&url).with_timeout(Duration::from_secs(600));
     let me = std::env::current_exe().context("finding this program")?;
     let dir = me.parent().context("this program's folder")?;
     let tmp = dir.join(".flow.update");
-    client.download("/download/flow", &tmp)?;
-    let want = client_text(&client, "/download/flow.sha256")?;
+    if let Err(e) = client.download(path, &tmp) {
+        let _ = std::fs::remove_file(&tmp);
+        // A server hands Macs only programs of its own version, and may have none yet.
+        if cfg!(target_os = "macos") && e.to_string().starts_with("404") {
+            bail!(
+                "the server has no flow for Macs of its version (it gets one with each live install or release); {BUILD_IT_YOURSELF}"
+            );
+        }
+        return Err(e);
+    }
+    let want = client_text(&client, &format!("{path}.sha256"))?;
     let have = crate::builds::sha256_of(std::fs::File::open(&tmp)?)?.0;
     if want.split_whitespace().next() != Some(have.as_str()) {
         let _ = std::fs::remove_file(&tmp);

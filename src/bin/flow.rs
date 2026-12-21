@@ -10,7 +10,7 @@ use clap::{Parser, Subcommand};
 #[derive(Parser)]
 #[command(
     name = "flow",
-    version = env!("APP_VERSION"),
+    version = agentflow::clients::version(),
     about = "AgentFlow: test builds, projects and the agents' commands",
     disable_version_flag = true,
     styles = agentflow::ui::clap_styles(),
@@ -353,7 +353,7 @@ fn real_main() -> anyhow::Result<()> {
     use agentflow::connect;
     match args.command {
         Command::Version => {
-            println!("flow {}", env!("APP_VERSION"));
+            println!("flow {}", agentflow::clients::version());
             Ok(())
         }
         Command::Connect { url } => connect::connect(&url),

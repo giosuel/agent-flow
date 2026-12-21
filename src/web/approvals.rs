@@ -36,7 +36,7 @@ pub fn routes() -> Router<AppState> {
 }
 
 /// Paths anyone may call: asking to connect, polling with the secret only `flow` has, the install
-/// script and the `flow` program with its checksum.
+/// script and the programs it installs (for Linux and for Macs) with their checksums.
 pub fn is_public(path: &str) -> bool {
     matches!(
         path,
@@ -49,6 +49,10 @@ pub fn is_public(path: &str) -> bool {
             | "/download/flow.sha256"
             | "/download/agentflow-builder"
             | "/download/agentflow-builder.sha256"
+            | "/download/macos-aarch64/flow"
+            | "/download/macos-aarch64/flow.sha256"
+            | "/download/macos-aarch64/agentflow-builder"
+            | "/download/macos-aarch64/agentflow-builder.sha256"
     )
 }
 
@@ -426,7 +430,7 @@ async fn builder_sum(State(state): State<AppState>) -> Response {
 
 /// A file's checksum, worked out again only when the file changed (another file, length or time):
 /// these are public, and hashing the whole program on every request costs a core's time for each.
-async fn sum_of(path: std::path::PathBuf) -> Response {
+pub(super) async fn sum_of(path: std::path::PathBuf) -> Response {
     use std::os::unix::fs::MetadataExt;
     type Sums = std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, ((u64, u64, i64, i64), String)>>;
     static SUMS: std::sync::LazyLock<Sums> = std::sync::LazyLock::new(Default::default);
@@ -461,7 +465,7 @@ async fn install_script(State(state): State<AppState>) -> Response {
         .replace("@URL@", &url)
         .replace("@GLIBC@", &glibc)
         .replace("@UNAME@", platform.uname)
-        .replace("@PLATFORM@", platform.name);
+        .replace("@OFFERED@", &offered(platform));
     ([(header::CONTENT_TYPE, "text/x-shellscript; charset=utf-8")], script).into_response()
 }
 
@@ -483,6 +487,12 @@ pub(crate) fn flow_glibc(path: &std::path::Path) -> String {
     let v = std::fs::read(path).ok().and_then(|b| glibc_needed(&b)).unwrap_or_default();
     *last = Some((key, v.clone()));
     v
+}
+
+/// The platforms the install script serves, in words: the server's own `flow`, and Macs with
+/// Apple silicon (from the clients folder or the release) when that isn't already its own.
+fn offered(own: Platform) -> String {
+    if own == Platform::MAC_ARM { own.name.to_owned() } else { format!("{} and Macs with Apple silicon", own.name) }
 }
 
 /// What a program handed out runs on: as `uname -s`-`uname -m` say it, and in words.
@@ -517,6 +527,15 @@ pub(crate) fn flow_platform(path: &std::path::Path) -> Platform {
         return Platform::HERE;
     }
     platform_of(&head).unwrap_or(Platform::HERE)
+}
+
+/// Whether the `flow` handed out is itself a Mac's (a server on a Mac, D-328): then it's also what
+/// Macs get at `/download/macos-aarch64/`. Only from the file's header, never this server's guess.
+pub(crate) fn flow_is_mac(path: &std::path::Path) -> bool {
+    use std::io::Read;
+    let mut head = [0u8; 20];
+    std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut head)).is_ok()
+        && platform_of(&head) == Some(Platform::MAC_ARM)
 }
 
 /// ELF's machine (at 18) or a 64-bit Mach-O's CPU type (at 4).
@@ -628,13 +647,23 @@ set -eu
 url='@URL@'
 need='@GLIBC@'
 say() { printf '%s\n' "$*" >&2; }
-case "$(uname -s)-$(uname -m)" in
-  @UNAME@) ;;
-  *) say "This server hands out flow for @PLATFORM@ only; this is $(uname -s) $(uname -m)."
-     say "Build it with Rust (https://rustup.rs), then connect it:"
-     say "  cargo install --locked --git https://github.com/giosuel/agent-flow --bin flow --bin agentflow-builder agentflow"
-     say "  flow connect $url"
-     exit 1 ;;
+build_it() {
+  say "Build it with Rust (https://rustup.rs), then connect it:"
+  say "  cargo install --locked --git https://github.com/giosuel/agent-flow --bin flow --bin agentflow-builder agentflow"
+  say "  flow connect $url"
+  exit 1
+}
+os=$(uname -s) arch=$(uname -m)
+# A terminal under Rosetta says x86_64 on Apple silicon too.
+if [ "$os-$arch" = Darwin-x86_64 ] && [ "$(sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ]; then arch=arm64; fi
+mac=
+if [ "$os" = Darwin ]; then mac=1; fi
+# The server's own platform first (its own flow), then Macs (the programs added for them).
+case "$os-$arch" in
+  @UNAME@) dl="$url/download" ;;
+  Darwin-arm64) dl="$url/download/macos-aarch64" need= ;;
+  *) say "This server hands out flow for @OFFERED@; this is $os $arch."
+     build_it ;;
 esac
 have=$(ldd --version 2>/dev/null | head -n1 | grep -oE '[0-9]+\.[0-9]+$' || true)
 if [ -n "$have" ] && [ -n "$need" ] && [ "$(printf '%s\n%s\n' "$need" "$have" | sort -V | head -n1)" != "$need" ]; then
@@ -645,33 +674,50 @@ fetch() {
   elif command -v wget >/dev/null 2>&1; then wget -qO "$2" "$1"
   else say "This needs curl or wget."; exit 1; fi
 }
-# An older Mac has shasum, not sha256sum.
-sum256() {
+sum() {
   if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1
 }
 bin="$HOME/.local/bin"
 mkdir -p "$bin"
-# One program: downloaded, checked against its checksum, then moved into place.
+# One program: downloaded, checked against its checksum, then moved into place. (curl and wget
+# mark nothing as downloaded from the internet, so a Mac's Gatekeeper lets it run as it is: signed
+# ad hoc, as every program built for Apple silicon is.)
 get() {
   tmp=$(mktemp "$bin/.$1.XXXXXX")
-  if ! fetch "$url/download/$1" "$tmp" || ! fetch "$url/download/$1.sha256" "$tmp.sum"; then
+  if ! fetch "$dl/$1" "$tmp" || ! fetch "$dl/$1.sha256" "$tmp.sum"; then
     rm -f "$tmp" "$tmp.sum"; return 1
   fi
-  if [ "$(sum256 "$tmp")" != "$(cut -d' ' -f1 "$tmp.sum")" ]; then
+  if [ "$(sum "$tmp")" != "$(cut -d' ' -f1 "$tmp.sum")" ]; then
     rm -f "$tmp" "$tmp.sum"; say "$1 doesn't match its checksum; it wasn't installed."; exit 1
   fi
   chmod 755 "$tmp"
   mv "$tmp" "$bin/$1"
   rm -f "$tmp.sum"
 }
-get flow || { say "Couldn't download flow from $url."; exit 1; }
+if ! get flow; then
+  if [ -n "$mac" ]; then
+    say "This server has no flow for Macs of its own version (it gets one with each live install or release)."
+    build_it
+  fi
+  say "Couldn't download flow from $url."; exit 1
+fi
 say "Installed $("$bin/flow" --version) in $bin."
 if get agentflow-builder; then
   say "Installed agentflow-builder (for flow builder add) in $bin."
   # A builder of this user's that runs: it takes the new program now.
-  [ -n "${XDG_RUNTIME_DIR:-}" ] || { [ -d "/run/user/$(id -u)" ] && export XDG_RUNTIME_DIR="/run/user/$(id -u)"; } || true
-  if systemctl --user is-active --quiet agentflow-builder.service 2>/dev/null; then
-    systemctl --user restart agentflow-builder.service && say "Restarted this user's builder with it."
+  if [ -n "$mac" ]; then
+    label="ch.giosuel.agentflow-builder.${USER:-$(id -un)}"
+    for d in "gui/$(id -u)" "user/$(id -u)"; do
+      if launchctl print "$d/$label" >/dev/null 2>&1; then
+        launchctl kickstart -k "$d/$label" && say "Restarted this user's builder with it."
+        break
+      fi
+    done
+  else
+    [ -n "${XDG_RUNTIME_DIR:-}" ] || { [ -d "/run/user/$(id -u)" ] && export XDG_RUNTIME_DIR="/run/user/$(id -u)"; } || true
+    if systemctl --user is-active --quiet agentflow-builder.service 2>/dev/null; then
+      systemctl --user restart agentflow-builder.service && say "Restarted this user's builder with it."
+    fi
   fi
 else
   say "This server doesn't offer agentflow-builder; flow builder add needs it."

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Builds the release programs (on the builder when it can), installs the server as ~/.local/bin/agentflow and the client as
-# ~/.local/bin/flow, and (re)starts the user service. Also installs our own instance's daily backup
+# ~/.local/bin/flow, hands the server flow and agentflow-builder for Macs (built on the Mac builder
+# when it's online), and (re)starts the user service. Also installs our own instance's daily backup
 # (scripts/backup.py as ~/.local/bin/agentflow-backup, with a timer); it isn't in the packages.
 # Run from a checkout on the server. Uses its own target dir and a memory cap (shared machine).
 # On a Mac (D-328) it builds here, without a cap (a Mac has none to give), and the server runs as a
@@ -15,15 +16,18 @@ export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/agentflow-target}"
 # built here as before.
 T=x86_64-unknown-linux-gnu
 rel=""
-mac=""
-if [ "$(uname -s)" = Darwin ]; then mac=1; fi
-if [ -n "$mac" ]; then
-  cargo build --release --locked
-  rel="$CARGO_TARGET_DIR/release"
-elif [ -z "${LOCAL:-}" ] && [ -n "${AGENTFLOW_TOKEN_FILE:-}" ] && command -v flow >/dev/null; then
+# A Mac that is the server (D-328) builds here; the Mac programs for other Macs are then its own.
+darwin=""
+if [ "$(uname -s)" = Darwin ]; then darwin=1; fi
+remote="" named=""
+if [ -z "$darwin" ] && [ -n "${AGENTFLOW_TOKEN_FILE:-}" ] && command -v flow >/dev/null; then
+  remote=1
   # Every job has a name (D-275); a flow from before names doesn't know --name yet.
+  if flow remote --help 2>/dev/null | grep -q -- '--name'; then named=1; fi
+fi
+if [ -z "${LOCAL:-}" ] && [ -n "$remote" ]; then
   name=()
-  if flow remote --help 2>/dev/null | grep -q -- '--name'; then name=(--name "AgentFlow for a live install"); fi
+  if [ -n "$named" ]; then name=(--name "AgentFlow for a live install"); fi
   set +e
   flow remote "${name[@]}" --fetch "target/$T/release/agentflow" --fetch "target/$T/release/flow" --fetch "target/$T/release/agentflow-builder" \
     -- cargo zigbuild --release --locked --features vendored-openssl --target "$T.2.35"
@@ -35,7 +39,10 @@ elif [ -z "${LOCAL:-}" ] && [ -n "${AGENTFLOW_TOKEN_FILE:-}" ] && command -v flo
     *) echo "the build on the builder failed (exit $code); nothing was installed" >&2; exit "$code" ;;
   esac
 fi
-if [ -z "$rel" ]; then
+if [ -z "$rel" ] && [ -n "$darwin" ]; then
+  cargo build --release --locked
+  rel="$CARGO_TARGET_DIR/release"
+elif [ -z "$rel" ]; then
   systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 \
     cargo build --release --locked -j "${JOBS:-2}"
   rel="$CARGO_TARGET_DIR/release"
@@ -43,8 +50,29 @@ fi
 for bin in agentflow flow agentflow-builder; do
   "$rel/$bin" --version >/dev/null || { echo "$rel/$bin doesn't start here; nothing was installed" >&2; exit 1; }
 done
+# flow and agentflow-builder for Macs with Apple silicon (D-328): the server hands them out (the
+# install script, flow update), if they're of its version. Built on the Mac builder, MAC_BUILDER
+# (the owner's spaceship by default). When it's offline or the build fails, the install goes on
+# and Macs are told to build flow themselves until the next install. NO_MAC=1 skips it.
+M=aarch64-apple-darwin
+mac=""
+if [ -z "${NO_MAC:-}" ] && [ -n "$remote" ]; then
+  name=()
+  if [ -n "$named" ]; then name=(--name "AgentFlow for Macs, for a live install"); fi
+  set +e
+  flow remote --server "${MAC_BUILDER:-spaceship}" "${name[@]}" \
+    --fetch "target/$M/release/flow" --fetch "target/$M/release/agentflow-builder" \
+    -- cargo build --release --locked --target "$M" --bin flow --bin agentflow-builder
+  code=$?
+  set -e
+  case $code in
+    0) mac=1 ;;
+    75 | 78) echo "warning: the Mac builder ${MAC_BUILDER:-spaceship} is offline; Macs get no flow of this version" >&2 ;;
+    *) echo "warning: the Mac build failed (exit $code); Macs get no flow of this version" >&2 ;;
+  esac
+fi
 install -d "$HOME/.local/bin"
-if [ -z "$mac" ]; then install -d "$HOME/.config/systemd/user"; fi
+if [ -z "$darwin" ]; then install -d "$HOME/.config/systemd/user"; fi
 # A backup before anything changes (scripts/backup.py: our own instance's backup, not shipped; it
 # opens the database read-only, and the old server keeps running until the restart below).
 if [ -n "${AGENTFLOW_CONFIG:-}" ] || [ -f "$HOME/.config/agentflow/config.toml" ]; then
@@ -58,7 +86,13 @@ for bin in agentflow flow agentflow-builder; do
 done
 # flow-run was the same program by another name; `flow run` replaces it.
 if [ -L "$HOME/.local/bin/flow-run" ]; then rm "$HOME/.local/bin/flow-run"; fi
+# Checked (a program for a Mac, of this version) and put in the server's data folder, before it
+# starts: it then hands out these and no older ones.
 if [ -n "$mac" ]; then
+  "$HOME/.local/bin/agentflow" clients add macos-aarch64 "target/$M/release/flow" "target/$M/release/agentflow-builder" ||
+    echo "warning: the server doesn't take the Mac programs; Macs get no flow of this version" >&2
+fi
+if [ -n "$darwin" ]; then
   # Written for the program just installed, and (re)started with it.
   "$HOME/.local/bin/agentflow" launch-agent
   exit 0

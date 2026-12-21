@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use clap::Parser;
 
 #[derive(Parser)]
-#[command(name = "agentflow-builder", version = env!("APP_VERSION"), about = "AgentFlow's builder: runs builds and tests for agents (flow builder add sets it up)")]
+#[command(name = "agentflow-builder", version = agentflow::clients::version(), about = "AgentFlow's builder: runs builds and tests for agents (flow builder add sets it up)")]
 struct Args {
     /// Its config (default ~/.config/agentflow/builder.toml, written by flow builder add).
     #[arg(long, env = "AGENTFLOW_BUILDER_CONFIG")]
