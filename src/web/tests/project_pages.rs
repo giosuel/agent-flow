@@ -661,7 +661,7 @@ async fn the_owner_edits_a_projects_details() {
     // All or nothing (NEW-3, 03-6): a build server that's gone keeps the rest from being saved too,
     // and is named as the reason.
     let html =
-        refused(vec![("description", "Typed, not saved"), ("checkout", "~/elsewhere"), ("build_server", "gone")]).await;
+        refused(vec![("description", "Typed, not saved"), ("checkout", "~/elsewhere"), ("builders", "gone")]).await;
     assert!(html.contains("there any more. Nothing was saved."), "{html}");
     assert!(html.contains(r#"value="~/elsewhere""#), "{html}");
     let p = s.state.db.run(async |c| crate::projects::require(c, "vinculum").await).await.unwrap();

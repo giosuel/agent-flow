@@ -105,12 +105,12 @@ async fn jobs_run_on_a_builder_and_bring_back_what_was_asked() {
                 .unwrap()
         }
     };
-    // A project without a build server picked is told which builders are online (not "offline").
+    // A project without a build server is told so (78, not "offline": it builds here), and may
+    // not use one that's online but not its own (D-327).
     let res = start(work.join("crate"), agent.clone()).await;
     assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
     let v: Value = res.json().await.unwrap();
     assert_eq!(v["none_picked"], true, "{v}");
-    assert!(v["online"].as_array().unwrap().iter().any(|n| n == name), "{v}");
     let hint =
         s.db.run(async |c| {
             let id = crate::projects::get(c, "imaginarium").await?.unwrap().id;
@@ -118,10 +118,10 @@ async fn jobs_run_on_a_builder_and_bring_back_what_was_asked() {
         })
         .await
         .unwrap();
-    assert!(hint["how"].as_str().unwrap().contains("--server"), "{hint}");
+    assert!(hint["how"].as_str().unwrap().contains("build here"), "{hint}");
     s.db.run(async |c| {
         let p = crate::projects::get(c, "imaginarium").await?.unwrap();
-        crate::remote::set_project_server(c, p.id, name).await
+        crate::remote::set_project_builders(c, p.id, &[name.to_owned()], name).await
     })
     .await
     .unwrap();
@@ -520,7 +520,7 @@ async fn builders_are_taken_over_and_picked_per_project() {
     // A project picks it in its Settings; the Settings card lists the project.
     let page =
         s.http.get(s.url("/p/vinculum/settings")).header(COOKIE, &cookie).send().await.unwrap().text().await.unwrap();
-    assert!(page.contains("<option value=\"hq\""));
+    assert!(page.contains(r#"name="builders" value="hq""#), "the builder as a checkbox");
     let form = vec![
         ("name", "Vinculum".into()),
         ("description", String::new()),
@@ -535,7 +535,8 @@ async fn builders_are_taken_over_and_picked_per_project() {
         ("git_rules", String::new()),
         ("ports", String::new()),
         ("build_product", String::new()),
-        ("build_server", "hq".into()),
+        ("builders", "hq".into()),
+        ("default_builder", "hq".into()),
     ];
     assert!(post("/p/vinculum/settings", form).await.contains("settings=saved"));
     let pick =
@@ -850,7 +851,7 @@ async fn builder_home(
             crate::remote::add_daemon(&mut tx, &b).await?;
             let (_, secret) = crate::auth::create_token(&mut tx, TokenKind::Builder, name, None).await?;
             let p = crate::projects::get(&mut tx, project).await?.unwrap();
-            crate::remote::set_project_server(&mut tx, p.id, name).await?;
+            crate::remote::set_project_builders(&mut tx, p.id, &[name.to_owned()], name).await?;
             tx.commit().await?;
             Ok(secret)
         })
@@ -1359,4 +1360,128 @@ async fn a_job_is_its_own_timing_on_what_it_names() {
         )),
         "{page}"
     );
+}
+
+/// D-327 (the owner, 2026-12-21: "Let's just allow any number of builders and an optional
+/// description per builder for what it can be used. The agents are then only allowed to use their
+/// assigned builders"): a project has several builders and a default, its agent sees each with its
+/// system and what it's for, and a job on any other builder is refused.
+#[tokio::test]
+async fn a_projects_agent_uses_only_its_own_builders() {
+    let s = TestServer::start().await;
+    let cookie = s.owner_cookie().await;
+    let agent = s.token(TokenKind::Project, Some("vinculum")).await;
+    s.db.run(async |c| {
+        for n in ["own-linux", "own-mac", "theirs"] {
+            crate::remote::add_daemon(c, &crate::config::BuildServer { name: n.into(), ..Default::default() }).await?;
+        }
+        crate::remote::set_description(c, "own-mac", "  macOS and iOS builds: Xcode, Swift  ").await?;
+        crate::remote::remember_os(c, "own-mac", "Darwin").await?;
+        crate::remote::remember_os(c, "own-linux", "Linux").await?;
+        assert!(crate::remote::set_description(c, "own-mac", &"x".repeat(301)).await.is_err(), "300 at most");
+        let p = crate::projects::require(c, "vinculum").await?;
+        crate::remote::set_project_builders(c, p.id, &["own-mac".into(), "own-linux".into()], "own-linux").await?;
+        assert!(
+            crate::remote::set_project_builders(c, p.id, &["nowhere".into()], "").await.is_err(),
+            "only builders there are"
+        );
+        Ok(())
+    })
+    .await
+    .unwrap();
+    crate::remote::reload(&s.state).await;
+    let pid = s.db.run(async |c| Ok(crate::projects::require(c, "vinculum").await?.id)).await.unwrap();
+    let mine = s.db.run(async move |c| crate::remote::project_builders(c, pid).await).await.unwrap();
+    let names: Vec<_> =
+        mine.iter().map(|b| (b.name.as_str(), b.default, b.os.as_str(), b.description.as_str())).collect();
+    assert_eq!(
+        names,
+        [("own-linux", true, "Linux", ""), ("own-mac", false, "macOS", "macOS and iOS builds: Xcode, Swift")],
+        "the default first, the system as people say it, the description trimmed"
+    );
+    // What its agent reads in hello.
+    let hint = s.db.run(async move |c| crate::remote::build_hint(c, pid).await).await.unwrap();
+    let how = hint["how"].as_str().unwrap();
+    assert!(how.contains("own-linux (default, Linux, offline)"), "{how}");
+    assert!(how.contains("own-mac (macOS, offline): macOS and iOS builds: Xcode, Swift"), "{how}");
+    assert!(how.contains("--server own-mac") && !how.contains("theirs"), "{how}");
+    assert_eq!(hint["builders"].as_array().unwrap().len(), 2, "{hint}");
+    assert_eq!(hint["server"], "own-linux");
+    let start = |server: Option<&'static str>| {
+        let (s, agent) = (&s, agent.clone());
+        async move {
+            let res = s
+                .http
+                .post(s.url("/api/remote/jobs"))
+                .bearer_auth(&agent)
+                .json(&json!({"name": "Check", "dir": "/x", "command": ["true"], "setup": true, "server": server}))
+                .send()
+                .await
+                .unwrap();
+            (res.status(), res.json::<Value>().await.unwrap())
+        }
+    };
+    // Another project's builder is refused, naming its own; its own ones are only offline here.
+    let (status, v) = start(Some("theirs")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{v}");
+    assert_eq!(v["not_assigned"], true);
+    assert!(v["error"].as_str().unwrap().contains("yours: own-linux, own-mac"), "{v}");
+    let (status, v) = start(Some("own-mac")).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{v}");
+    assert!(v["error"].as_str().unwrap().starts_with("own-mac is offline"), "{v}");
+    let (_, v) = start(None).await;
+    assert!(v["error"].as_str().unwrap().starts_with("own-linux is offline"), "the default: {v}");
+    // The Settings: every builder a checkbox with what it's for, its own checked; a save takes
+    // several, and a default that isn't checked falls back to the first checked.
+    let page =
+        s.http.get(s.url("/p/vinculum/settings")).header(COOKIE, &cookie).send().await.unwrap().text().await.unwrap();
+    assert!(page.contains(r#"name="builders" value="own-mac" checked"#), "{page}");
+    assert!(page.contains(r#"name="builders" value="theirs">"#), "not checked");
+    assert!(page.contains("macOS and iOS builds: Xcode, Swift") && page.contains("offline · macOS"), "{page}");
+    assert!(page.contains("<option selected>own-linux</option>"), "the default picked");
+    let save = |pairs: Vec<(&'static str, &'static str)>| {
+        let (s, cookie) = (&s, cookie.clone());
+        async move {
+            let mut form = vec![("name", "Vinculum")];
+            form.extend(pairs);
+            let res = s
+                .http
+                .post(s.url("/p/vinculum/settings"))
+                .header(COOKIE, &cookie)
+                .header(ORIGIN, &s.base)
+                .form(&form)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::SEE_OTHER);
+        }
+    };
+    save(vec![("builders", "own-mac"), ("builders", "theirs"), ("default_builder", "own-linux")]).await;
+    let mine = s.db.run(async move |c| crate::remote::project_builders(c, pid).await).await.unwrap();
+    let names: Vec<_> = mine.iter().map(|b| (b.name.as_str(), b.default)).collect();
+    assert_eq!(names, [("own-mac", true), ("theirs", false)], "own-linux unchecked: the first checked is the default");
+    save(vec![("builders", "own-mac"), ("builders", "theirs"), ("default_builder", "theirs")]).await;
+    let mine = s.db.run(async move |c| crate::remote::project_builders(c, pid).await).await.unwrap();
+    assert_eq!(mine[0].name, "theirs");
+    // What a builder is for, on Settings › Build servers and its page.
+    let res = s
+        .http
+        .post(s.url("/settings/build-servers/own-linux/description"))
+        .header(COOKIE, &cookie)
+        .header(ORIGIN, &s.base)
+        .form(&[("description", "Linux builds and tests")])
+        .send()
+        .await
+        .unwrap();
+    assert!(res.headers()[LOCATION].to_str().unwrap().contains("bs=described"));
+    let card =
+        s.http.get(s.url("/settings?s=builders")).header(COOKIE, &cookie).send().await.unwrap().text().await.unwrap();
+    assert!(card.contains(">Linux builds and tests</textarea>"), "the field holds it");
+    let machine =
+        s.http.get(s.url("/machines/own-mac")).header(COOKIE, &cookie).send().await.unwrap().text().await.unwrap();
+    assert!(machine.contains("macOS and iOS builds: Xcode, Swift"), "on its page");
+    // A removed builder leaves the project; its default falls to the next.
+    s.db.run(async |c| crate::remote::remove_server(c, "theirs").await).await.unwrap();
+    let mine = s.db.run(async move |c| crate::remote::project_builders(c, pid).await).await.unwrap();
+    assert_eq!(mine.iter().map(|b| (b.name.as_str(), b.default)).collect::<Vec<_>>(), [("own-mac", true)]);
 }

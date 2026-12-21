@@ -715,7 +715,7 @@ const FROZEN_BY_OWNER: &str = "builds are paused";
 const FROZEN_FOR_MEMORY: &str = "memory is short: you're using it";
 
 pub async fn load_servers(conn: &mut Conn) -> anyhow::Result<Vec<BuildServer>> {
-    let rows = q!("SELECT name, root, min_threads, min_memory_gb, reserve_memory_gb, keep_days, slots
+    let rows = q!("SELECT name, root, min_threads, min_memory_gb, reserve_memory_gb, keep_days, slots, description
          FROM build_servers ORDER BY created_at, name")
     .rows(conn)
     .await
@@ -730,6 +730,7 @@ pub async fn load_servers(conn: &mut Conn) -> anyhow::Result<Vec<BuildServer>> {
                 reserve_memory_gb: r.get(4)?,
                 keep_days: r.get(5)?,
                 slots: r.get(6)?,
+                description: r.get(7)?,
             })
         })
     })?;
@@ -785,7 +786,25 @@ pub async fn set_limits(conn: &mut Conn, name: &str, b: &BuildServer) -> anyhow:
     Ok(())
 }
 
-/// Removes a server; refused while jobs wait or run on it. Projects that picked it build locally.
+/// What a builder is for, in the owner's words: its agents read it to choose (D-327).
+pub async fn set_description(conn: &mut Conn, name: &str, description: &str) -> anyhow::Result<()> {
+    let description = description.trim();
+    if description.chars().count() > 300 {
+        bail!("say what {name} is for in 300 characters at most");
+    }
+    if q!("UPDATE build_servers SET description = ?2 WHERE name = ?1", name, description).exec(conn).await? == 0 {
+        bail!("no builder called {name}");
+    }
+    Ok(())
+}
+
+/// Keeps a builder's system as its probe last said, so agents see it before the next probe.
+pub async fn remember_os(conn: &mut Conn, name: &str, os: &str) -> anyhow::Result<()> {
+    q!("UPDATE build_servers SET os = ?2 WHERE name = ?1 AND os != ?2", name, os).exec(conn).await?;
+    Ok(())
+}
+
+/// Removes a server; refused while jobs wait or run on it. Projects lose it from their builders.
 pub async fn remove_server(conn: &mut Conn, name: &str) -> anyhow::Result<()> {
     let busy: i64 =
         q!("SELECT count(*) FROM remote_jobs WHERE server = ?1 AND state IN ('queued', 'running', 'paused')", name)
@@ -794,7 +813,7 @@ pub async fn remove_server(conn: &mut Conn, name: &str) -> anyhow::Result<()> {
     if busy > 0 {
         bail!("{name} has jobs waiting or running; cancel them first");
     }
-    q!("DELETE FROM project_build_server WHERE server = ?1", name).exec(conn).await?;
+    q!("DELETE FROM project_builders WHERE server = ?1", name).exec(conn).await?;
     q!("DELETE FROM build_servers WHERE name = ?1", name).exec(conn).await?;
     // A builder that connected itself loses its token with it.
     q!("UPDATE tokens SET revoked_at = ?2 WHERE kind = 'builder' AND name = ?1 AND revoked_at IS NULL", name, now_ms())
@@ -824,68 +843,142 @@ pub async fn rename_server(conn: &mut Conn, old: &str, new: &str) -> anyhow::Res
     if q!("UPDATE build_servers SET name = ?2 WHERE name = ?1", old, new).exec(&mut tx).await? == 0 {
         bail!("no builder called {old}");
     }
-    q!("UPDATE project_build_server SET server = ?2 WHERE server = ?1", old, new).exec(&mut tx).await?;
+    q!("UPDATE project_builders SET server = ?2 WHERE server = ?1", old, new).exec(&mut tx).await?;
     q!("UPDATE remote_jobs SET server = ?2 WHERE server = ?1", old, new).exec(&mut tx).await?;
     q!("UPDATE tokens SET name = ?2 WHERE kind = 'builder' AND name = ?1", old, new).exec(&mut tx).await?;
     tx.commit().await?;
     Ok(())
 }
 
-/// The build server a project picked, if any.
-pub async fn project_server(conn: &mut Conn, project_id: i64) -> anyhow::Result<Option<String>> {
-    q!("SELECT server FROM project_build_server WHERE project_id = ?1", project_id).opt_one(conn).await
+/// A builder a project's agent may use (D-327), as its Settings and its agent see it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ProjectBuilder {
+    pub name: String,
+    /// Where a job without `--server` goes.
+    pub default: bool,
+    /// What it's for, in the owner's words ("" if not said).
+    pub description: String,
+    /// Its system as it last said: "Linux", "macOS", or "" before it ever answered.
+    pub os: String,
 }
 
-/// Where a project's agent builds, for `hello` and `flow remote` (the owner, 2026-11-17: agents
-/// kept building locally while a builder was online): the picked builder and whether it's online,
-/// or, with none picked, the builders that are online.
+/// A system as people call it, from `uname -s`.
+pub fn os_label(uname: &str) -> String {
+    match uname {
+        "Darwin" => "macOS".into(),
+        o => o.to_owned(),
+    }
+}
+
+/// The builders a project's agent may use, its default first, then by name. A project whose
+/// default was removed still has one: the first by name.
+pub async fn project_builders(conn: &mut Conn, project_id: i64) -> anyhow::Result<Vec<ProjectBuilder>> {
+    let rows = q!(
+        "SELECT p.server, p.is_default, COALESCE(b.description, ''), COALESCE(b.os, '')
+         FROM project_builders p LEFT JOIN build_servers b ON b.name = p.server
+         WHERE p.project_id = ?1 ORDER BY p.is_default DESC, p.server",
+        project_id
+    )
+    .rows(conn)
+    .await?;
+    let mut list = rows
+        .iter()
+        .map(|r| -> anyhow::Result<_> {
+            Ok(ProjectBuilder {
+                name: r.get(0)?,
+                default: r.get::<i64>(1)? != 0,
+                description: r.get(2)?,
+                os: os_label(&r.get::<String>(3)?),
+            })
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    if let Some(first) = list.first_mut() {
+        first.default = true;
+    }
+    Ok(list)
+}
+
+/// Where a project's job without `--server` goes, if it has any builder.
+pub async fn project_server(conn: &mut Conn, project_id: i64) -> anyhow::Result<Option<String>> {
+    Ok(project_builders(conn, project_id).await?.into_iter().next().map(|b| b.name))
+}
+
+/// Where a project's agent builds, for `hello` (the owner, 2026-11-17: agents kept building
+/// locally while a builder was online): the builders it may use, each with its system, whether
+/// it's online and what it's for (D-327), and which one a job goes to by default.
 pub async fn build_hint(conn: &mut Conn, project_id: i64) -> anyhow::Result<serde_json::Value> {
     let hub = crate::builders::hub();
-    let online: Vec<String> =
-        load_servers(conn).await?.into_iter().map(|b| b.name).filter(|n| hub.is_online(n)).collect();
-    Ok(match project_server(conn, project_id).await? {
-        Some(name) => {
-            let up = hub.is_online(&name);
-            serde_json::json!({
-                "server": name,
-                "online": up,
-                "how": if up {
-                    format!("Heavy builds and tests go to {name}: flow remote --name \"Release build\" [--fetch target/release/app] -- cargo build --release. Programs that must run on this machine (a different glibc) are built here.")
-                } else {
-                    format!("{name} is offline: build here (flow remote exits 75).")
-                },
-            })
-        }
-        None => serde_json::json!({
+    let list = project_builders(conn, project_id).await?;
+    let Some(first) = list.first() else {
+        return Ok(serde_json::json!({
             "server": null,
-            "online_builders": online,
-            "how": if online.is_empty() {
-                "No build server is picked for this project and none is online: build here.".to_owned()
-            } else {
-                format!("No build server is picked for this project (the owner picks one in its Settings), but {} online: flow remote --server {} --name \"…\" -- …", online.join(", "), online[0])
-            },
-        }),
-    })
+            "builders": [],
+            "how": "No build server is assigned to this project (the owner checks them in its Settings): build here.",
+        }));
+    };
+    let builders: Vec<serde_json::Value> = list
+        .iter()
+        .map(|b| {
+            serde_json::json!({"name": b.name, "default": b.default, "online": hub.is_online(&b.name), "os": b.os, "for": b.description})
+        })
+        .collect();
+    let line = |b: &ProjectBuilder| {
+        let mut facts = Vec::new();
+        if b.default {
+            facts.push("default".to_owned());
+        }
+        if !b.os.is_empty() {
+            facts.push(b.os.clone());
+        }
+        facts.push(if hub.is_online(&b.name) { "online" } else { "offline" }.to_owned());
+        let what = if b.description.is_empty() { String::new() } else { format!(": {}", b.description) };
+        format!("{} ({}){what}", b.name, facts.join(", "))
+    };
+    let mut how = format!(
+        "Heavy builds and tests go to your build servers, the only ones you may use: {}. flow remote --name \"Release build\" [--fetch target/release/app] -- cargo build --release runs on {}",
+        list.iter().map(line).collect::<Vec<_>>().join(" · "),
+        first.name
+    );
+    if list.len() > 1 {
+        how.push_str(&format!("; --server {} picks another", list[1].name));
+    }
+    how.push_str(". If it's offline, flow remote exits 75: build here. Programs that must run on this machine (a different glibc) are built here.");
+    Ok(serde_json::json!({
+        "server": first.name,
+        "online": hub.is_online(&first.name),
+        "builders": builders,
+        "how": how,
+    }))
 }
 
-/// Picks a project's build server ("" for none).
-pub async fn set_project_server(conn: &mut Conn, project_id: i64, server: &str) -> anyhow::Result<()> {
-    if server.is_empty() {
-        q!("DELETE FROM project_build_server WHERE project_id = ?1", project_id).exec(conn).await?;
-        return Ok(());
+/// Sets the builders a project's agent may use, and its default (the first if `default` isn't one
+/// of them). An empty list: it builds where its agent is.
+pub async fn set_project_builders(
+    conn: &mut Conn,
+    project_id: i64,
+    servers: &[String],
+    default: &str,
+) -> anyhow::Result<()> {
+    for s in servers {
+        let known: bool = q!("SELECT EXISTS (SELECT 1 FROM build_servers WHERE name = ?1)", s).one(conn).await?;
+        if !known {
+            bail!("there's no build server called {s}");
+        }
     }
-    let known: bool = q!("SELECT EXISTS (SELECT 1 FROM build_servers WHERE name = ?1)", server).one(conn).await?;
-    if !known {
-        bail!("there's no build server called {server}");
+    let default =
+        if servers.iter().any(|s| s == default) { default } else { servers.first().map_or("", |s| s.as_str()) };
+    q!("DELETE FROM project_builders WHERE project_id = ?1", project_id).exec(conn).await?;
+    let mut seen = std::collections::HashSet::new();
+    for s in servers.iter().filter(|s| seen.insert(s.as_str())) {
+        q!(
+            "INSERT INTO project_builders (project_id, server, is_default) VALUES (?1, ?2, ?3)",
+            project_id,
+            s,
+            i64::from(s == default)
+        )
+        .exec(conn)
+        .await?;
     }
-    q!(
-        "INSERT INTO project_build_server (project_id, server) VALUES (?1, ?2)
-         ON CONFLICT (project_id) DO UPDATE SET server = excluded.server",
-        project_id,
-        server
-    )
-    .exec(conn)
-    .await?;
     Ok(())
 }
 
@@ -1005,6 +1098,7 @@ async fn round(
     last_probe.insert(server.name.clone(), now);
     let data_dir = state.config.data_dir();
     let probe = run_script(&data_dir, server, PROBE, Duration::from_secs(15)).await;
+    let mut new_os = None;
     let had_prev = {
         let mut live = state.remote.lock().unwrap_or_else(|e| e.into_inner());
         let s = live.servers.entry(server.name.clone()).or_default();
@@ -1015,6 +1109,9 @@ async fn round(
                     tracing::info!("build server {} is online", server.name);
                 }
                 let (p, c) = parse_probe(text, s.counters, now_ms());
+                if !p.os.is_empty() && p.os != s.probe.os {
+                    new_os = Some(p.os.clone());
+                }
                 s.probe = p;
                 s.counters = Some(c);
             }
@@ -1029,6 +1126,12 @@ async fn round(
         }
         had_prev
     };
+    if let Some(os) = new_os {
+        let name = server.name.clone();
+        if let Err(e) = state.db.run(async move |c| remember_os(c, &name, &os).await).await {
+            tracing::warn!("build server {}: couldn't keep its system: {e:#}", server.name);
+        }
+    }
     // The folders' sizes, every 10 minutes while it's online.
     let measure = probe.is_ok() && {
         let mut live = state.remote.lock().unwrap_or_else(|e| e.into_inner());
