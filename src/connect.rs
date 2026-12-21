@@ -240,7 +240,7 @@ const SERVER_FLOW_RUNS_HERE: bool = cfg!(target_os = "linux") && cfg!(target_arc
 /// How to update `flow` where the server's doesn't run: build it again.
 const BUILD_IT_YOURSELF: &str = "flow update only works on Linux x86-64: the server's flow is \
 built for that. This flow was built from source, so build it again to update it: cargo install \
---locked --force --git https://github.com/giosuel/agent-flow --bin flow agentflow";
+--locked --force --git https://github.com/giosuel/agent-flow --bin flow --bin agentflow-builder agentflow";
 
 /// Replaces this `flow` with the one the server hands out, checked against its checksum.
 pub fn update(config_path: &Path, args: &ClientArgs) -> anyhow::Result<()> {

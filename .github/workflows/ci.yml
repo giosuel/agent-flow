@@ -45,7 +45,7 @@ jobs:
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo build --locked --bin flow --bin agentflow-builder
-      - run: cargo test --locked --lib -- macs_ macos_
+      - run: cargo test --locked --lib -- macs_ macos_ --show-output
 
   # The website's build reads the app's icons, stylesheet and logo (site/src/components/Icon.astro,
   # ../static), so a PR can break it: build it as the Pages workflow does, without deploying.

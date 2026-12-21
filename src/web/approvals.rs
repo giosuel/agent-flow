@@ -579,7 +579,7 @@ case "$(uname -s)-$(uname -m)" in
   Linux-x86_64) ;;
   *) say "This server hands out flow for Linux on x86-64 only; this is $(uname -s) $(uname -m)."
      say "Build it with Rust (https://rustup.rs), then connect it:"
-     say "  cargo install --locked --git https://github.com/giosuel/agent-flow --bin flow agentflow"
+     say "  cargo install --locked --git https://github.com/giosuel/agent-flow --bin flow --bin agentflow-builder agentflow"
      say "  flow connect $url"
      exit 1 ;;
 esac

@@ -2692,6 +2692,7 @@ mod tests {
         let try_all = r#"cat "$HOME/.config/agentflow/builder.token" || echo no-token
 echo x > "$HOME/.local/state/agentflow-builder/jobs/af-job-7.pid" || echo no-pid-write
 launchctl list >/dev/null 2>&1 || echo no-launchctl
+/usr/bin/sandbox-exec -p "(version 1)(allow default)" /usr/bin/true 2>/dev/null && echo nested-sandbox-ok || echo nested-sandbox-fails
 echo built > out.txt && cat out.txt"#;
         job.command = vec!["sh".into(), "-c".into(), try_all.into()];
         let out = std::process::Command::new("sh")
@@ -2703,6 +2704,8 @@ echo built > out.txt && cat out.txt"#;
             .output()
             .unwrap();
         let text = String::from_utf8_lossy(&out.stdout);
+        // What the docs say of a job's own sandbox (Swift packages, Bazel), in the CI's log.
+        println!("{text}");
         assert!(out.status.success(), "{text}");
         assert!(!text.contains("af_bld_secret") && text.contains("no-token"), "{text}");
         assert!(text.contains("no-pid-write") && text.contains("no-launchctl") && text.contains("built"), "{text}");

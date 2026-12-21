@@ -35,6 +35,17 @@ tests never see your files), its name, and your approval in the browser; then it
 service. A builder keeps running while its user isn't logged in only with linger on:
 `sudo loginctl enable-linger <user>`. One builder per user.
 
+On a Mac, `flow builder add` sets up launchd instead: a builder with a user of its own (hidden,
+without a password or shell) is a LaunchDaemon that runs from boot; one with your own user
+(`--current-user`) is a LaunchAgent that runs while you're logged in. Its output is in
+`~/Library/Logs/agentflow-builder.log` of its user. The server hands out programs for Linux only,
+so build both on the Mac first (with [Rust](https://rustup.rs) and Xcode's command line tools):
+
+```sh
+cargo install --locked --git https://github.com/giosuel/agent-flow --bin flow --bin agentflow-builder agentflow
+flow connect https://flow.example
+```
+
 Each project picks its build server in its own Settings. A project without one builds where its
 agent is.
 
@@ -47,6 +58,10 @@ agent is.
   stays between jobs, and sccache is used when it's installed there.
 - Jobs run in a systemd unit of their own at low CPU and IO weight: they take what the machine's
   user isn't using, run several at once when there's room, and pause when memory runs short.
+- On a Mac, a job runs in a process group of its own at niceness 10, in a sandbox that keeps the
+  builder's token from it, and pauses when memory runs short. macOS can't cap a job's memory, so
+  that pause is the only limit there. A job that starts a sandbox of its own (Swift packages'
+  manifests, Bazel) fails inside it: `swift build --disable-sandbox` builds without one.
 - A job keeps running when the network drops; its output and end are sent when the builder is
   back. `flow remote --cancel 338`, or Ctrl-C, stops it with all its processes.
 - Output streams to the agent and the job's page; the Log gets the job's start and end, with its
