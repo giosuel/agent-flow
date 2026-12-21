@@ -3,7 +3,7 @@
    2026-11-17, D-190, the "Build servers and clients" mockups); all folded, even a lone one (the owner, 2026-11-23). #}
 <section aria-labelledby="h-sec">
   <div class="sl-head"><div><h2 id="h-sec">Build servers</h2>
-    <p class="sub set-lead">Machines agents build and test on with <span class="mono">flow remote</span>. Each project picks one in its own Settings.</p></div>
+    <p class="sub set-lead">Machines agents build and test on with <span class="mono">flow remote</span>. Each project picks the ones its agent may use, in its own Settings.</p></div>
     <button class="btn sm sl-add-btn" type="button" data-open="add-builder">{{ crate::web::icons::icon("plus")|safe }} Add a builder</button></div>
   {% if let Some((ok, text)) = notice %}{% call ui::toast(crate::web::tone::outcome(*ok), text, "bs") %}{% endcall %}{% endif %}
   <div class="slist">
@@ -11,7 +11,7 @@
   <details class="sl-item">
     <summary>
       <span class="dot{% if s.online %} ok{% else if s.waiting %} warn{% endif %}" aria-hidden="true"></span>
-      <span class="sl-name"><strong>{{ s.name }}</strong><span class="sub">{{ s.state }}</span></span>
+      <span class="sl-name"><strong>{{ s.name }}</strong><span class="sub">{% if s.online && !s.description.is_empty() %}{{ s.description }}{% else %}{{ s.state }}{% endif %}</span></span>
       <span class="sub sl-machine">{{ s.machine }}</span>
       <span class="sl-chips">{% if s.waiting %}<span class="chip warn">waiting for flow builder add</span>{% else if s.running + s.queued == 0 %}{% if s.online %}<span class="chip">idle</span>{% endif %}{% else %}{% if s.running > 0 %}<span class="chip ok">{{ s.running }} running</span>{% endif %}{% if s.queued > 0 %}<span class="chip warn">{{ s.queued }} waiting</span>{% endif %}{% endif %}</span>
       <span class="sub sl-proj">{% for p in s.projects %}{% if !loop.first %}, {% endif %}{{ p }}{% endfor %}</span>
@@ -29,9 +29,14 @@
           <p class="sub"><a href="/machines/{{ s.name }}">Its builds on its page</a> · in a terminal: <span class="mono">flow builder status {{ s.name }}</span></p>{% endif %}
           <h3 class="label">Used by</h3>
           {% if s.projects.is_empty() %}<p class="sub">No project uses it yet.</p>{% else %}<p class="sl-chiprow">{% for p in s.projects %}<span class="chip">{{ p }}</span>{% endfor %}</p>{% endif %}
-          <p class="sub">A project picks its build server in its own Settings.</p>
+          <p class="sub">Each project picks the build servers its agent may use, in its own Settings.</p>
         </div>
         <div class="sl-col">
+          <h3 class="label">What it's for</h3>
+          <form method="post" action="/settings/build-servers/{{ s.name }}/description" class="stack-sm">
+            <textarea name="description" rows="3" maxlength="300" aria-label="What {{ s.name }} is for" placeholder="e.g. macOS and iOS builds: Xcode, Swift, codesigning">{{ s.description }}</textarea>
+            <div class="row wrap"><span class="sub grow">Agents see it next to its name, to choose where a job goes.</span><button class="btn sm" type="submit">Save</button></div>
+          </form>
           <h3 class="label">Limits</h3>
           <form method="post" action="/settings/build-servers/{{ s.name }}/limits" class="lim-form">
             <div class="lim-row"><label class="lim-t" for="sl-{{ s.name }}"><strong>Jobs of one project at once</strong><span class="sub">Each in a work folder of its own; the first build in a new one is a full build.</span></label>
@@ -54,14 +59,14 @@
         </div>
       </div>
       <form method="post" action="/settings/build-servers/{{ s.name }}/remove" class="sl-danger">
-        <div><strong>Remove this builder</strong><span class="sub">Projects that use it build where their agent is. Its folders there stay until you delete them.</span></div>
-        <button class="btn sm danger" type="submit" data-confirm="Remove {{ s.name }}? Projects that use it build where their agent is. Its work folders there stay until you delete them.">Remove</button>
+        <div><strong>Remove this builder</strong><span class="sub">Projects that use it lose it from their build servers. Its folders there stay until you delete them.</span></div>
+        <button class="btn sm danger" type="submit" data-confirm="Remove {{ s.name }}? Projects that use it lose it from their build servers. Its work folders there stay until you delete them.">Remove</button>
       </form>
     </div>
   </details>
   {% endfor %}
   <details class="sl-item sl-add" id="add-builder"{% if servers.is_empty() %} open{% endif %}>
-    <summary><span class="sl-plus" aria-hidden="true">{{ crate::web::icons::icon("plus")|safe }}</span><span class="sl-name acc-ink">Add a builder</span><span class="sub sl-proj">any Linux machine that reaches this server</span></summary>
+    <summary><span class="sl-plus" aria-hidden="true">{{ crate::web::icons::icon("plus")|safe }}</span><span class="sl-name acc-ink">Add a builder</span><span class="sub sl-proj">any Linux machine or Mac that reaches this server</span></summary>
     <div class="sl-body">
       <p class="sub">Run this on that machine. It asks whether the builder gets a user of its own (recommended) and its name, then asks for your approval here.</p>
       <pre class="cmd mono">flow builder add</pre>
