@@ -114,6 +114,8 @@ pub struct BuildServer {
     pub keep_days: i64,
     /// How many jobs of one project run at once, each in a work folder (slot) of its own.
     pub slots: i64,
+    /// What it's for, in the owner's words; its projects' agents read it to choose (D-327).
+    pub description: String,
 }
 
 impl Default for BuildServer {
@@ -126,6 +128,7 @@ impl Default for BuildServer {
             reserve_memory_gb: 8.0,
             keep_days: 14,
             slots: 1,
+            description: String::new(),
         }
     }
 }

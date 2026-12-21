@@ -973,6 +973,7 @@ const ROUTES: &[(&str, &str, Rule, Rule, Rule)] = &[
     ("POST", "/machine/servers/{name}/resume", No, No, No),
     ("POST", "/settings/build-servers/{name}/limits", No, No, No),
     ("POST", "/settings/build-servers/{name}/rename", No, No, No),
+    ("POST", "/settings/build-servers/{name}/description", No, No, No),
     ("POST", "/settings/build-servers/{name}/remove", No, No, No),
     ("POST", "/settings/passkeys/start", No, No, No),
     ("POST", "/settings/passkeys/finish", No, No, No),
@@ -1018,6 +1019,7 @@ fn route_input(method: &str, route: &str) -> (&'static str, &'static str) {
             ("", "min_threads=1&min_memory_gb=1&reserve_memory_gb=1&keep_days=1")
         }
         ("POST", "/settings/build-servers/{name}/rename") => ("", "name=x"),
+        ("POST", "/settings/build-servers/{name}/description") => ("", "description=x"),
         ("POST", "/settings/github" | "/settings/github/remove") => ("", "which=own"),
         ("POST", "/api/builders/pause/{name}") => ("", r#"{"paused":true}"#),
         ("POST", "/api/builders/blobs") => ("", r#"{"shas":[]}"#),

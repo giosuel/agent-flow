@@ -803,7 +803,8 @@ pub struct RemoteArgs {
     /// What the job is, in a few words, e.g. "Tests for PR #170": its title in AgentFlow.
     #[arg(long, required_unless_present = "cancel")]
     pub name: Option<String>,
-    /// Which build server, if not the one picked in the project's Settings.
+    /// Which of the project's build servers, if not its default (the owner assigns them in the
+    /// project's Settings; any other is refused).
     #[arg(long)]
     pub server: Option<String>,
     /// What it's on, for its row in Timings: a task (T-12), a step (P9.3d) or a PR (#58). Left out:
@@ -837,8 +838,7 @@ pub struct RemoteArgs {
 
 /// Runs a build or test on a build server and prints its output as it comes; exits with its exit
 /// code. Exit code 75 means the build server (or AgentFlow) can't be reached: build here instead.
-/// Exit code 78 means the project has no build server picked; the message names the builders that
-/// are online, for `--server`.
+/// Exit code 78 means the project has no build server assigned: build here too.
 #[derive(Args)]
 pub struct NoteArgs {
     #[command(flatten)]
@@ -1148,7 +1148,7 @@ pub fn remote(config_path: &Path, a: RemoteArgs) -> anyhow::Result<i32> {
             "{}",
             crate::ui::note(&format!("· {}", v["error"].as_str().unwrap_or("the build server is offline")))
         );
-        // 78: nothing picked (a builder may be online: --server names it); 75: offline.
+        // 78: none assigned to the project; 75: offline.
         return Ok(if v["none_picked"].as_bool() == Some(true) { 78 } else { 75 });
     }
     if !status.is_success() {

@@ -503,6 +503,9 @@ fn hist_row(j: &Job, tz: &crate::tz::Tz, today: i64) -> HistRow {
 /// What the page knows of the machine, beside its jobs.
 fn machine_facts(m: &BuildMachine, tz: &crate::tz::Tz, now: i64) -> Vec<(&'static str, String, bool)> {
     let mut f = Vec::new();
+    if !m.server.description.is_empty() {
+        f.push(("For", m.server.description.clone(), false));
+    }
     if m.threads > 0.0 {
         f.push(("Threads", num(m.threads), false));
         f.push(("Memory", format!("{:.0} GB", m.memory_gb), false));
