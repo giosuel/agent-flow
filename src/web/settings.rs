@@ -135,6 +135,8 @@ struct SettingsPage {
     public_url: String,
     /// The newest glibc the `flow` handed out needs ("" if it can't be told).
     glibc: String,
+    /// Whether the server hands out `flow` for Macs too (see [`crate::clients`]).
+    mac: bool,
     passkeys: Vec<PasskeyView>,
     push_key: String,
     push_devices: Vec<DeviceView>,
@@ -669,6 +671,7 @@ async fn render_page(
         build_servers: super::remote::servers_card(state, bs).await?,
         passkeys_available: state.passkeys.available(),
         public_url: state.config.public_url.clone(),
+        mac: crate::clients::offered(&state.config, crate::clients::MAC),
         glibc: {
             let flow = state.config.flow_bin();
             tokio::task::spawn_blocking(move || super::approvals::flow_glibc(&flow)).await.unwrap_or_default()

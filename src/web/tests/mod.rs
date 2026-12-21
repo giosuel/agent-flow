@@ -77,6 +77,8 @@ impl TestServer {
             transcripts_dir: data.path().join("transcripts").display().to_string(),
             // "GitHub" is a folder of bare repositories.
             git_host: format!("file://{}", data.path().join("gh").display()),
+            // Never GitHub's releases: a test built from a tag would fetch them.
+            releases_url: String::new(),
             ..Config::default()
         };
         let mut config = config;

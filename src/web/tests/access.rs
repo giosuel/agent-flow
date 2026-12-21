@@ -361,6 +361,42 @@ async fn devices_download_flow() {
     assert_eq!(res.bytes().await.unwrap().as_ref(), b"\x7fELF flow 2");
 }
 
+/// Macs get their own `flow` and `agentflow-builder` (D-328), once the server has them of its
+/// version (`agentflow clients add`); until then the downloads are 404 and the install script
+/// says to build it.
+#[tokio::test]
+async fn macs_get_their_own_programs_once_the_server_has_them() {
+    let s = TestServer::start().await;
+    let script = s.http.get(s.url("/install.sh")).send().await.unwrap().text().await.unwrap();
+    assert!(script.contains("Darwin-arm64) dl=\"$url/download/macos-aarch64\""), "{script}");
+    let cookie = s.owner_cookie().await;
+    assert!(!owner_page(&s, &cookie, "/settings?s=clients").await.contains("Apple silicon"));
+    for path in ["/download/macos-aarch64/flow", "/download/macos-aarch64/agentflow-builder.sha256"] {
+        let res = s.http.get(s.url(path)).send().await.unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND, "{path}");
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut files = Vec::new();
+    for (name, extra) in [("flow", "f"), ("agentflow-builder", "b")] {
+        let p = dir.path().join(name);
+        std::fs::write(&p, [crate::clients::mac_program(env!("APP_VERSION")), extra.as_bytes().to_vec()].concat())
+            .unwrap();
+        files.push(p);
+    }
+    crate::clients::add(&s.state.config, crate::clients::MAC, &files, false).unwrap();
+    for (name, file) in [("flow", &files[0]), ("agentflow-builder", &files[1])] {
+        let want = std::fs::read(file).unwrap();
+        let res = s.http.get(s.url(&format!("/download/macos-aarch64/{name}"))).send().await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "{name}");
+        assert!(res.headers()["content-disposition"].to_str().unwrap().contains(&format!("\"{name}\"")));
+        assert_eq!(res.bytes().await.unwrap().as_ref(), &want[..], "{name}");
+        let sum = s.http.get(s.url(&format!("/download/macos-aarch64/{name}.sha256"))).send().await.unwrap();
+        assert_eq!(sum.text().await.unwrap().trim(), crate::builds::sha256_of(&want[..]).unwrap().0);
+    }
+    assert!(owner_page(&s, &cookie, "/settings?s=clients").await.contains("Macs with Apple silicon"));
+}
+
 /// The install script and Settings › Clients ask for the glibc the `flow` handed out needs, not the
 /// server machine's own, which is often newer (R1 06-14).
 #[tokio::test]
@@ -805,6 +841,10 @@ const ROUTES: &[(&str, &str, Rule, Rule, Rule)] = &[
     ("GET", "/download/flow.sha256", Yes, Any, Any),
     ("GET", "/download/agentflow-builder", Yes, Any, Any),
     ("GET", "/download/agentflow-builder.sha256", Yes, Any, Any),
+    ("GET", "/download/macos-aarch64/flow", Yes, Any, Any),
+    ("GET", "/download/macos-aarch64/flow.sha256", Yes, Any, Any),
+    ("GET", "/download/macos-aarch64/agentflow-builder", Yes, Any, Any),
+    ("GET", "/download/macos-aarch64/agentflow-builder.sha256", Yes, Any, Any),
     // Builders' own endpoints: the only ones a builder's token opens. (`Any` for the builder: the
     // test's builder token has no build server behind it, so these refuse it too.)
     ("GET", "/api/builders/connect", No, Any, No),

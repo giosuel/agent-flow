@@ -1,7 +1,8 @@
 name: Release
 
 # A v* tag publishes a release (the owner, 2026-11-24, Q-13): on GitHub Releases the Linux x86_64
-# programs as a tarball, the two .deb packages and SHA256SUMS, with the tag's message as the title
+# programs as a tarball, the Mac (Apple silicon) programs as another (D-328), the two .deb packages
+# and SHA256SUMS, with the tag's message as the title
 # and notes (D-254); then the AUR packages agentflow (built from the tag's source) and
 # agentflow-bin (the release's programs). A tag with a "-" is a pre-release: no AUR.
 #
@@ -67,8 +68,62 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  # The Mac programs (Apple silicon, D-328): flow, agentflow-builder and the server, agentflow. A
+  # server of this version that has no Mac programs of its own takes flow and agentflow-builder
+  # from this tarball for the Macs it serves (src/clients.rs).
+  macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Fetch the tag itself
+        if: github.ref_type == 'tag'
+        run: git fetch --force origin "refs/tags/${GITHUB_REF_NAME}:refs/tags/${GITHUB_REF_NAME}"
+      - id: v
+        run: echo "version=$(scripts/version.sh)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: false
+      - run: cargo build --release --locked
+      - name: The programs say their version
+        env:
+          VERSION: ${{ steps.v.outputs.version }}
+        run: |
+          for b in agentflow flow agentflow-builder; do
+            target/release/$b --version | tee /dev/stderr | grep -qF " $VERSION" || { echo "::error::$b isn't $VERSION"; exit 1; }
+          done
+      - name: The programs are signed for Apple silicon
+        # The arm64 linker signs ad hoc, which is all a program that curl downloaded needs: curl
+        # sets no quarantine, so Gatekeeper doesn't look at it.
+        run: |
+          for b in agentflow flow agentflow-builder; do
+            lipo -archs target/release/$b | grep -qx arm64 || { echo "::error::$b isn't arm64 only"; exit 1; }
+            codesign --verify --strict target/release/$b || { echo "::error::$b isn't signed"; exit 1; }
+          done
+      - name: A server hands them out
+        # their kind and the version stamped in them, as a server checks them
+        run: target/release/agentflow clients add --check macos-aarch64 target/release/flow target/release/agentflow-builder
+      - name: Package
+        env:
+          VERSION: ${{ steps.v.outputs.version }}
+        run: |
+          name="agentflow-${VERSION}-macos-aarch64"
+          mkdir -p dist "$name"
+          cp target/release/agentflow target/release/flow target/release/agentflow-builder LICENSE README.md "$name/"
+          # without macOS's ._ files of extended attributes
+          COPYFILE_DISABLE=1 tar -czf "dist/$name.tar.gz" "$name"
+          tar -tzf "dist/$name.tar.gz"
+          ls -l dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: dist/*
+          if-no-files-found: error
+
   github-release:
-    needs: linux
+    needs: [linux, macos]
     if: github.ref_type == 'tag'
     runs-on: ubuntu-24.04
     permissions:
@@ -78,6 +133,10 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: linux
+          path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos
           path: dist
       - name: Create the release
         env:

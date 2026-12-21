@@ -13,6 +13,7 @@ pub mod builder_tui;
 pub mod builders;
 pub mod builds;
 pub mod cli;
+pub mod clients;
 pub mod config;
 pub mod connect;
 pub mod consultant;

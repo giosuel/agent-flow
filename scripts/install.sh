@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Builds the release programs (on the builder when it can), installs the server as ~/.local/bin/agentflow and the client as
-# ~/.local/bin/flow, and (re)starts the user service. Also installs our own instance's daily backup
+# ~/.local/bin/flow, hands the server flow and agentflow-builder for Macs (built on the Mac builder
+# when it's online), and (re)starts the user service. Also installs our own instance's daily backup
 # (scripts/backup.py as ~/.local/bin/agentflow-backup, with a timer); it isn't in the packages.
 # Run from a checkout on the server. Uses its own target dir and a memory cap (shared machine).
 set -euo pipefail
@@ -13,10 +14,15 @@ export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/agentflow-target}"
 # built here as before.
 T=x86_64-unknown-linux-gnu
 rel=""
-if [ -z "${LOCAL:-}" ] && [ -n "${AGENTFLOW_TOKEN_FILE:-}" ] && command -v flow >/dev/null; then
+remote="" named=""
+if [ -n "${AGENTFLOW_TOKEN_FILE:-}" ] && command -v flow >/dev/null; then
+  remote=1
   # Every job has a name (D-275); a flow from before names doesn't know --name yet.
+  if flow remote --help 2>/dev/null | grep -q -- '--name'; then named=1; fi
+fi
+if [ -z "${LOCAL:-}" ] && [ -n "$remote" ]; then
   name=()
-  if flow remote --help 2>/dev/null | grep -q -- '--name'; then name=(--name "AgentFlow for a live install"); fi
+  if [ -n "$named" ]; then name=(--name "AgentFlow for a live install"); fi
   set +e
   flow remote "${name[@]}" --fetch "target/$T/release/agentflow" --fetch "target/$T/release/flow" --fetch "target/$T/release/agentflow-builder" \
     -- cargo zigbuild --release --locked --features vendored-openssl --target "$T.2.35"
@@ -36,6 +42,27 @@ fi
 for bin in agentflow flow agentflow-builder; do
   "$rel/$bin" --version >/dev/null || { echo "$rel/$bin doesn't start here; nothing was installed" >&2; exit 1; }
 done
+# flow and agentflow-builder for Macs with Apple silicon (D-328): the server hands them out (the
+# install script, flow update), if they're of its version. Built on the Mac builder, MAC_BUILDER
+# (the owner's spaceship by default). When it's offline or the build fails, the install goes on
+# and Macs are told to build flow themselves until the next install. NO_MAC=1 skips it.
+M=aarch64-apple-darwin
+mac=""
+if [ -z "${NO_MAC:-}" ] && [ -n "$remote" ]; then
+  name=()
+  if [ -n "$named" ]; then name=(--name "AgentFlow for Macs, for a live install"); fi
+  set +e
+  flow remote --server "${MAC_BUILDER:-spaceship}" "${name[@]}" \
+    --fetch "target/$M/release/flow" --fetch "target/$M/release/agentflow-builder" \
+    -- cargo build --release --locked --target "$M" --bin flow --bin agentflow-builder
+  code=$?
+  set -e
+  case $code in
+    0) mac=1 ;;
+    75 | 78) echo "warning: the Mac builder ${MAC_BUILDER:-spaceship} is offline; Macs get no flow of this version" >&2 ;;
+    *) echo "warning: the Mac build failed (exit $code); Macs get no flow of this version" >&2 ;;
+  esac
+fi
 install -d "$HOME/.local/bin" "$HOME/.config/systemd/user"
 # A backup before anything changes (scripts/backup.py: our own instance's backup, not shipped; it
 # opens the database read-only, and the old server keeps running until the restart below).
@@ -50,6 +77,12 @@ for bin in agentflow flow agentflow-builder; do
 done
 # flow-run was the same program by another name; `flow run` replaces it.
 if [ -L "$HOME/.local/bin/flow-run" ]; then rm "$HOME/.local/bin/flow-run"; fi
+# Checked (a program for a Mac, of this version) and put in the server's data folder, before it
+# starts: it then hands out these and no older ones.
+if [ -n "$mac" ]; then
+  "$HOME/.local/bin/agentflow" clients add macos-aarch64 "target/$M/release/flow" "target/$M/release/agentflow-builder" ||
+    echo "warning: the server doesn't take the Mac programs; Macs get no flow of this version" >&2
+fi
 install -m 644 packaging/agentflow.service "$HOME/.config/systemd/user/agentflow.service"
 # The daily backup, which the server no longer makes itself (D-315).
 install -m 755 scripts/backup.py "$HOME/.local/bin/agentflow-backup"

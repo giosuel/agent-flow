@@ -38,8 +38,11 @@ service. A builder keeps running while its user isn't logged in only with linger
 On a Mac, `flow builder add` sets up launchd instead: a builder with a user of its own (hidden,
 without a password or shell) is a LaunchDaemon that runs from boot; one with your own user
 (`--current-user`) is a LaunchAgent that runs while you're logged in. Its output is in
-`~/Library/Logs/agentflow-builder.log` of its user. The server hands out programs for Linux only,
-so build both on the Mac first (with [Rust](https://rustup.rs) and Xcode's command line tools):
+`~/Library/Logs/agentflow-builder.log` of its user. The install command (`curl -fsSL
+https://flow.example/install.sh | sh`) puts both programs on a Mac with Apple silicon as it does on
+Linux, and running it again updates them and restarts your user's builder. When the server has no
+Mac programs of its version ([Getting started](/docs/getting-started/) says where they come from),
+build both on the Mac (with [Rust](https://rustup.rs) and Xcode's command line tools):
 
 ```sh
 cargo install --locked --git https://github.com/giosuel/agent-flow --bin flow --bin agentflow-builder agentflow
