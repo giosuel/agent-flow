@@ -18,7 +18,7 @@ The output streams back as it comes, and `flow remote` exits with the command's 
 | Exit code | Meaning |
 | --- | --- |
 | `75` | The build server is offline: build here instead. |
-| `78` | No build server is picked for the project; the message names the online ones for `--server`. |
+| `78` | No build server is assigned to the project: build where you are. |
 
 ## Adding one
 
@@ -46,8 +46,12 @@ cargo install --locked --git https://github.com/giosuel/agent-flow --bin flow --
 flow connect https://flow.example
 ```
 
-Each project picks its build server in its own Settings. A project without one builds where its
-agent is.
+Each project picks the build servers its agent may use in its own Settings: any number, say a
+Linux machine and a Mac, and the one a job goes to without `--server`. Its agent may use only
+those; `flow remote --server` naming any other is refused. Under Settings › Build servers, each
+builder has an optional "What it's for" ("macOS and iOS builds: Xcode, Swift"), which the agent
+reads with each builder's system and whether it's online, to choose where a job goes. A project
+without any builds where its agent is.
 
 ## How a job runs
 
@@ -70,7 +74,7 @@ agent is.
 | Option | What it does |
 | --- | --- |
 | `--name TEXT` | The job's name, its title in AgentFlow (required). |
-| `--server NAME` | Which build server, if not the project's. |
+| `--server NAME` | Which of the project's build servers, if not its default. |
 | `--fetch PATH` | Bring a file or folder back when it succeeds (repeat for more). `target/…` comes from the project's target folder there. |
 | `--gpu` | Wait until the GPU there is idle. |
 | `--dir DIR` | Run it in a folder of the checkout. |

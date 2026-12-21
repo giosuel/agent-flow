@@ -39,7 +39,7 @@ pub fn routes() -> Router<AppState> {
 /// The Settings tab's form: every detail an agent can set with update_project, the owner here (the
 /// owner, 2026-11-11: "a settings tab for projects where the user can archive it or rename it in
 /// agent flow, or add / edit other metadata"). Lists are one per line; the stack is comma-separated.
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct SettingsForm {
     name: String,
     description: String,
@@ -52,9 +52,37 @@ struct SettingsForm {
     build_product: String,
     #[serde(default)]
     merge_method: String,
-    /// The build server for `flow remote` ("" for none).
+    /// The builders its agent may use (D-327), each a checkbox named `builders`.
     #[serde(default)]
-    build_server: String,
+    builders: Vec<String>,
+    /// Where a job without `--server` goes; the first checked one if it isn't checked.
+    #[serde(default)]
+    default_builder: String,
+}
+
+impl SettingsForm {
+    /// From the form's pairs: `builders` comes once per checked builder, which a struct can't take.
+    fn from_pairs(pairs: Vec<(String, String)>) -> Self {
+        let mut f = Self::default();
+        for (k, v) in pairs {
+            match k.as_str() {
+                "name" => f.name = v,
+                "description" => f.description = v,
+                "repo" => f.repo = v,
+                "checkout" => f.checkout = v,
+                "machine" => f.machine = v,
+                "model" => f.model = v,
+                "effort" => f.effort = v,
+                "ports" => f.ports = v,
+                "build_product" => f.build_product = v,
+                "merge_method" => f.merge_method = v,
+                "builders" => f.builders.push(v),
+                "default_builder" => f.default_builder = v,
+                _ => {}
+            }
+        }
+        f
+    }
 }
 
 async fn save_settings(
@@ -62,9 +90,10 @@ async fn save_settings(
     Extension(actor): Extension<Actor>,
     Extension(ip): Extension<ClientIp>,
     Path(slug): Path<String>,
-    Form(f): Form<SettingsForm>,
+    Form(pairs): Form<Vec<(String, String)>>,
 ) -> AppResult<Response> {
     actor.require_owner()?;
+    let f = SettingsForm::from_pairs(pairs);
     if f.name.trim().is_empty() {
         return settings_refused(&state, &actor, &slug, f, "name").await;
     }
@@ -86,20 +115,27 @@ async fn save_settings(
         ..Default::default()
     };
     let (s, who) = (slug.clone(), actor.name());
-    let server = f.build_server.trim().to_owned();
+    let (builders, default) = (f.builders.clone(), f.default_builder.clone());
     let result = state
         .db
         .run(async move |c| {
             // All or nothing (NEW-3, 03-6): a check that refuses leaves every field as it was.
             let mut tx = crate::sql::tx(c).await?;
             let p = projects::require(&mut tx, &s).await?;
-            let new_server = crate::remote::project_server(&mut tx, p.id).await?.unwrap_or_default() != server;
-            if new_server
-                && !server.is_empty()
-                && !crate::remote::load_servers(&mut tx).await?.iter().any(|b| b.name == server)
-            {
+            let known = crate::remote::load_servers(&mut tx).await?;
+            if builders.iter().any(|b| !known.iter().any(|k| &k.name == b)) {
                 return Ok(Err("server"));
             }
+            let before = crate::remote::project_builders(&mut tx, p.id).await?;
+            let default =
+                if builders.contains(&default) { default } else { builders.first().cloned().unwrap_or_default() };
+            let mut sorted = builders.clone();
+            sorted.sort();
+            sorted.dedup();
+            let mut had: Vec<String> = before.iter().map(|b| b.name.clone()).collect();
+            had.sort();
+            let new_default = before.first().map(|b| b.name.as_str()).unwrap_or("") != default;
+            let new_server = had != sorted || new_default;
             let mut changed = match projects::update(&mut tx, p.id, &patch, &who).await {
                 Ok(changed) => changed,
                 Err(e) if format!("{e:#}").contains("build") || format!("{e:#}").contains("product") => {
@@ -108,8 +144,8 @@ async fn save_settings(
                 Err(e) => return Err(e),
             };
             if new_server {
-                crate::remote::set_project_server(&mut tx, p.id, &server).await?;
-                changed.push("build server");
+                crate::remote::set_project_builders(&mut tx, p.id, &sorted, &default).await?;
+                changed.push("build servers");
             }
             tx.commit().await?;
             Ok(Ok(changed))
@@ -146,13 +182,14 @@ async fn settings_refused(
         .db
         .run(async move |c| {
             let p = projects::require(c, &s).await?;
-            let servers = crate::remote::load_servers(c).await?.into_iter().map(|b| b.name).collect::<Vec<_>>();
+            let servers = builder_picks(c, &[]).await?;
             Ok((p, servers))
         })
         .await?;
+    let builders = servers.into_iter().map(|b| BuilderPick { on: f.builders.contains(&b.name), ..b }).collect();
     let edit = EditView {
-        build_server: f.build_server.trim().to_owned(),
-        servers,
+        default_builder: f.default_builder.clone(),
+        builders,
         models: super::new_project::choices(super::new_project::MODELS, &f.model),
         efforts: super::new_project::choices(super::new_project::EFFORTS, &f.effort),
         name: f.name,
@@ -263,10 +300,37 @@ async fn settings_page(
     })
 }
 
+/// Every builder, as a row of a project's Settings, those in `on` checked.
+async fn builder_picks(c: &mut Conn, on: &[String]) -> anyhow::Result<Vec<BuilderPick>> {
+    let hub = crate::builders::hub();
+    let os: std::collections::HashMap<String, String> = q!("SELECT name, os FROM build_servers")
+        .rows(c)
+        .await?
+        .iter()
+        .map(|r| Ok((r.get(0)?, crate::remote::os_label(&r.get::<String>(1)?))))
+        .collect::<anyhow::Result<_>>()?;
+    Ok(crate::remote::load_servers(c)
+        .await?
+        .into_iter()
+        .map(|b| {
+            let online = hub.is_online(&b.name);
+            let os = os.get(&b.name).cloned().unwrap_or_default();
+            let state = if os.is_empty() {
+                (if online { "online" } else { "offline" }).to_owned()
+            } else {
+                format!("{} · {os}", if online { "online" } else { "offline" })
+            };
+            BuilderPick { on: on.contains(&b.name), online, state, description: b.description, name: b.name }
+        })
+        .collect())
+}
+
 async fn edit_view(c: &mut Conn, p: &Project) -> anyhow::Result<EditView> {
+    let mine = crate::remote::project_builders(c, p.id).await?;
+    let on: Vec<String> = mine.iter().map(|b| b.name.clone()).collect();
     Ok(EditView {
-        build_server: crate::remote::project_server(c, p.id).await?.unwrap_or_default(),
-        servers: crate::remote::load_servers(c).await?.into_iter().map(|b| b.name).collect(),
+        default_builder: on.first().cloned().unwrap_or_default(),
+        builders: builder_picks(c, &on).await?,
         name: p.name.clone(),
         description: p.description.clone(),
         repo: p.repo.clone(),
@@ -806,10 +870,23 @@ struct AgentCard {
     strip: Vec<(u32, String)>,
 }
 
+/// A builder as a row of a project's Settings.
+pub struct BuilderPick {
+    name: String,
+    /// Its agent may use it.
+    on: bool,
+    online: bool,
+    /// "online · macOS".
+    state: String,
+    /// What it's for, in the owner's words.
+    description: String,
+}
+
 pub struct EditView {
-    /// The build server its `flow remote` uses ("" for none), and the ones there are.
-    build_server: String,
-    servers: Vec<String>,
+    /// Every builder, those its agent may use checked (D-327), and where a job without
+    /// `--server` goes.
+    builders: Vec<BuilderPick>,
+    default_builder: String,
     name: String,
     description: String,
     repo: String,
@@ -1724,7 +1801,7 @@ async fn build_project_page(
         ms_counts,
         qcards,
         server: if tab == "overview" {
-            crate::remote::project_server(c, p.id).await?.unwrap_or_default()
+            crate::remote::project_builders(c, p.id).await?.into_iter().map(|b| b.name).collect::<Vec<_>>().join(", ")
         } else {
             String::new()
         },

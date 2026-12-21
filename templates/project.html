@@ -53,7 +53,7 @@
           {% if !agent.working_on.is_empty() %}<div><dt>Working on</dt><dd>{{ agent.working_on }}</dd></div>{% endif %}
           {% if !repo.is_empty() %}<div><dt>Repository</dt><dd><a href="https://github.com/{{ repo }}">{{ repo }}</a></dd></div>{% endif %}
           {% for m in about %}{% if m.label == "AI model" && agent.model.is_empty() %}<div><dt>Model</dt><dd>{{ m.value }}</dd></div>{% else if m.label == "Machine" %}<div><dt>Set up in</dt><dd class="mono">{{ m.value }}</dd></div>{% else if m.label == "Ports" %}<div><dt>Ports</dt><dd class="mono">{{ m.value }}</dd></div>{% endif %}{% endfor %}
-          {% if !server.is_empty() %}<div><dt>Build server</dt><dd>{{ server }}</dd></div>{% endif %}
+          {% if !server.is_empty() %}<div><dt>Build servers</dt><dd>{{ server }}</dd></div>{% endif %}
           <div><dt>Tokens, 7 days</dt><dd><span class="strip" role="img" aria-label="new tokens per day, the last 7 days">{% for (h, t) in agent.strip %}<span style="height: {{ h }}%" data-tip="{{ t }}"></span>{% endfor %}</span><span class="mono">{{ agent.tokens_week }}</span> <a class="sub" href="/usage">Usage</a></dd></div>
         </dl>
     <div class="info-links pcard-links">
