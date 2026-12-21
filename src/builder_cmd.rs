@@ -85,21 +85,6 @@ fn run_shown(argv: &[&str], input: Option<&[u8]>) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The machine's threads and memory, for the starting limits.
-fn machine() -> (u64, f64) {
-    let threads = std::thread::available_parallelism().map(|n| n.get() as u64).unwrap_or(1);
-    let mem = std::fs::read_to_string("/proc/meminfo")
-        .ok()
-        .and_then(|t| {
-            t.lines()
-                .find(|l| l.starts_with("MemTotal:"))
-                .and_then(|l| l.split_whitespace().nth(1)?.parse::<f64>().ok())
-        })
-        .map(|kb| kb / 1024.0 / 1024.0)
-        .unwrap_or(0.0);
-    (threads, (mem * 10.0).round() / 10.0)
-}
-
 /// The agentflow-builder program to run: a package's, else the one next to this flow.
 fn builder_program() -> anyhow::Result<PathBuf> {
     let packaged = PathBuf::from("/usr/bin/agentflow-builder");
@@ -218,7 +203,7 @@ pub fn add(config_path: &Path, args: &ClientArgs, a: AddArgs) -> anyhow::Result<
             }
         }
     }
-    let (threads, memory_gb) = machine();
+    let (threads, memory_gb) = crate::machine::threads_and_memory();
     let result = crate::connect::approve(
         &client,
         "builder_create",
