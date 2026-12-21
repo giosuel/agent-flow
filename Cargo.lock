@@ -61,6 +61,7 @@ dependencies = [
  "futures",
  "hkdf",
  "jiff",
+ "libc",
  "openssl-sys",
  "p256",
  "pulldown-cmark",

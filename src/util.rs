@@ -110,10 +110,15 @@ pub fn home_dir() -> std::path::PathBuf {
     std::env::var_os("HOME").map(Into::into).unwrap_or_else(|| "/".into())
 }
 
-/// A user's id by name, from /etc/passwd ("agentflow" → 997), or a plain number.
+/// A user's id by name, from /etc/passwd ("agentflow" → 997), or a plain number. A Mac's users
+/// are in its directory service, not /etc/passwd.
 pub fn uid_of(user: &str) -> anyhow::Result<u32> {
     if let Ok(n) = user.parse() {
         return Ok(n);
+    }
+    #[cfg(target_os = "macos")]
+    if let Some((uid, _)) = crate::macos::user(user) {
+        return Ok(uid);
     }
     let passwd = std::fs::read_to_string("/etc/passwd")?;
     passwd

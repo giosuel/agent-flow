@@ -32,7 +32,9 @@ jobs:
   # Builders on a Mac (D-326): their scripts run there for real. The tests named macs_ run
   # everywhere and here on macOS too (a job's process group, paused and stopped); macos_ ones only
   # here: the probe on this machine, the sandbox that keeps the builder's token from a job. And
-  # flow and agentflow-builder build and link for a Mac.
+  # flow and agentflow-builder build and link for a Mac. The server too (D-328): macos_ tests
+  # read the process table, load and memory, a socket's peer and check its launchd jobs with
+  # plutil; tests/serve.rs starts the real program and asks it over http and its admin socket.
   macos:
     runs-on: macos-15
     steps:
@@ -44,8 +46,9 @@ jobs:
         with:
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo build --locked --bin flow --bin agentflow-builder
+      - run: cargo build --locked --bin flow --bin agentflow-builder --bin agentflow
       - run: cargo test --locked --lib -- macs_ macos_ --show-output
+      - run: cargo test --locked --test serve
 
   # The website's build reads the app's icons, stylesheet and logo (site/src/components/Icon.astro,
   # ../static), so a PR can break it: build it as the Pages workflow does, without deploying.

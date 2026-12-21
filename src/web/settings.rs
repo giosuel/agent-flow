@@ -135,6 +135,8 @@ struct SettingsPage {
     public_url: String,
     /// The newest glibc the `flow` handed out needs ("" if it can't be told).
     glibc: String,
+    /// What the `flow` handed out runs on, e.g. "Linux x86-64".
+    flow_platform: &'static str,
     passkeys: Vec<PasskeyView>,
     push_key: String,
     push_devices: Vec<DeviceView>,
@@ -673,6 +675,7 @@ async fn render_page(
             let flow = state.config.flow_bin();
             tokio::task::spawn_blocking(move || super::approvals::flow_glibc(&flow)).await.unwrap_or_default()
         },
+        flow_platform: super::approvals::flow_platform(&state.config.flow_bin()).name,
         passkeys: passkeys
             .into_iter()
             .map(|p| PasskeyView { id: p.id, name: p.name, added: ago(p.created_at, now), used: when(p.last_used_at) })

@@ -26,6 +26,8 @@ pub mod hands;
 pub mod hardening;
 pub mod logview;
 pub mod machine;
+#[cfg(target_os = "macos")]
+pub mod macos;
 pub mod markdown;
 pub mod mcp;
 pub mod notes;

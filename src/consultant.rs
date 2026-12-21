@@ -224,6 +224,14 @@ fn trust_in(file: &Path, folder: &Path) -> anyhow::Result<bool> {
 }
 
 /// Is a Claude Code of this user running (it rewrites ~/.claude.json)?
+#[cfg(target_os = "macos")]
+fn claude_running() -> bool {
+    let me = rustix::process::getuid().as_raw();
+    crate::macos::processes().values().any(|p| p.uid == me && p.comm == "claude")
+}
+
+/// Is a Claude Code of this user running (it rewrites ~/.claude.json)?
+#[cfg(not(target_os = "macos"))]
 fn claude_running() -> bool {
     let me = own_uid();
     let Ok(rd) = std::fs::read_dir("/proc") else { return true };
@@ -240,6 +248,7 @@ fn claude_running() -> bool {
     })
 }
 
+#[cfg(not(target_os = "macos"))]
 fn own_uid() -> u32 {
     std::fs::metadata("/proc/self").map(|m| std::os::unix::fs::MetadataExt::uid(&m)).unwrap_or(u32::MAX)
 }
@@ -281,7 +290,9 @@ pub async fn start(data_dir: &Path, folder: &Path, resume: Option<&str>, has_his
     cmd.extend(["--name".into(), NAME.into(), "--remote-control".into(), NAME.into(), "--model".into(), MODEL.into()]);
     let shell = cmd.iter().map(|w| crate::remote::sh_quote(w)).collect::<Vec<_>>().join(" ");
     // In a scope of its own, so restarting AgentFlow's service doesn't end it (systemd stops
-    // everything in a service's group); plain when there's no user manager.
+    // everything in a service's group); plain when there's no user manager. A Mac has no systemd:
+    // launchd ends only a job's own process group when it stops, and tmux's server starts a
+    // session of its own, so it outlives a restart there too.
     let tmux_args = |c: &mut tokio::process::Command| {
         // tmux runs the command with $SHELL; a server user made before it had a shell has
         // nologin there, which would end the session at once.
@@ -298,8 +309,9 @@ pub async fn start(data_dir: &Path, folder: &Path, resume: Option<&str>, has_his
     let mut scoped = tokio::process::Command::new("systemd-run");
     scoped.args(["--user", "--scope", "--quiet", "--collect", "--unit", "agentflow-consultant"]);
     tmux_args(&mut scoped);
-    let out = match scoped.output().await {
-        Ok(o) if o.status.success() => o,
+    let scoped = if cfg!(target_os = "linux") { scoped.output().await.ok() } else { None };
+    let out = match scoped {
+        Some(o) if o.status.success() => o,
         _ => {
             let mut plain = tokio::process::Command::new("env");
             tmux_args(&mut plain);

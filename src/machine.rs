@@ -1,5 +1,6 @@
-//! This machine's load and memory, read from /proc. AgentFlow runs on one machine, so this is
-//! the machine every local agent shares.
+//! This machine's load and memory, read from /proc (on a Mac from libproc, sysctl and the host's
+//! statistics: `crate::macos`). AgentFlow runs on one machine, so this is the machine every local
+//! agent shares.
 
 use crate::q;
 use crate::sql::Conn;
@@ -27,6 +28,14 @@ impl Snapshot {
     }
 }
 
+#[cfg(target_os = "macos")]
+pub fn snapshot() -> Snapshot {
+    let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    let (mem_total_kb, mem_available_kb) = crate::macos::memory_kb();
+    Snapshot { cores, load1: crate::macos::loads().0, mem_total_kb, mem_available_kb }
+}
+
+#[cfg(not(target_os = "macos"))]
 pub fn snapshot() -> Snapshot {
     let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
     let load1 = std::fs::read_to_string("/proc/loadavg")
@@ -46,40 +55,56 @@ pub fn snapshot() -> Snapshot {
 }
 
 /// This machine's threads and memory in GB (one decimal), for a builder's starting limits and
-/// the server's page: from /proc/meminfo on Linux, `sysctl hw.memsize` on a Mac.
+/// the server's page: from /proc/meminfo on Linux, sysctl's hw.memsize on a Mac.
 pub fn threads_and_memory() -> (u64, f64) {
     let threads = std::thread::available_parallelism().map(|n| n.get() as u64).unwrap_or(1);
-    let bytes = if cfg!(target_os = "macos") {
-        std::process::Command::new("/usr/sbin/sysctl")
-            .args(["-n", "hw.memsize"])
-            .output()
-            .ok()
-            .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<f64>().ok())
-    } else {
-        std::fs::read_to_string("/proc/meminfo").ok().and_then(|t| {
-            t.lines()
-                .find(|l| l.starts_with("MemTotal:"))
-                .and_then(|l| l.split_whitespace().nth(1)?.parse::<f64>().ok())
-                .map(|kb| kb * 1024.0)
-        })
-    };
+    #[cfg(target_os = "macos")]
+    let bytes = crate::macos::memory_total().map(|b| b as f64);
+    #[cfg(not(target_os = "macos"))]
+    let bytes = std::fs::read_to_string("/proc/meminfo").ok().and_then(|t| {
+        t.lines()
+            .find(|l| l.starts_with("MemTotal:"))
+            .and_then(|l| l.split_whitespace().nth(1)?.parse::<f64>().ok())
+            .map(|kb| kb * 1024.0)
+    });
     let gb = bytes.unwrap_or(0.0) / 1024.0 / 1024.0 / 1024.0;
     (threads, (gb * 10.0).round() / 10.0)
 }
 
 /// This machine's name, e.g. "giosuelio".
+#[cfg(target_os = "macos")]
+pub fn hostname() -> String {
+    crate::macos::hostname()
+}
+
+/// This machine's name, e.g. "giosuelio".
+#[cfg(not(target_os = "macos"))]
 pub fn hostname() -> String {
     std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default().trim().to_owned()
 }
 
 /// Load averages over 1, 5 and 15 minutes.
+#[cfg(target_os = "macos")]
+pub fn loads() -> (f64, f64, f64) {
+    crate::macos::loads()
+}
+
+/// Load averages over 1, 5 and 15 minutes.
+#[cfg(not(target_os = "macos"))]
 pub fn loads() -> (f64, f64, f64) {
     let s = std::fs::read_to_string("/proc/loadavg").unwrap_or_default();
     let mut it = s.split_whitespace().map(|v| v.parse().unwrap_or(0.0));
     (it.next().unwrap_or(0.0), it.next().unwrap_or(0.0), it.next().unwrap_or(0.0))
 }
 
+/// CPU time in ticks of all cores: (busy, total).
+#[cfg(target_os = "macos")]
+fn cpu_jiffies() -> Option<(u64, u64)> {
+    crate::macos::cpu_ticks()
+}
+
 /// CPU time in jiffies from /proc/stat's first line: (busy, total).
+#[cfg(not(target_os = "macos"))]
 fn cpu_jiffies() -> Option<(u64, u64)> {
     let stat = std::fs::read_to_string("/proc/stat").ok()?;
     let nums: Vec<u64> = stat.lines().next()?.split_whitespace().skip(1).filter_map(|v| v.parse().ok()).collect();
@@ -123,7 +148,8 @@ pub fn disk(path: &str) -> (u64, u64) {
 // ---------------------------------------------------------------------------------------------
 // Who uses the machine: every process, grouped by the agent session that started it.
 
-const TICKS: f64 = 100.0; // USER_HZ on Linux
+const TICKS: f64 = 100.0; // USER_HZ on Linux (a Mac's CPU times are converted to it)
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 const PAGE_KB: u64 = 4;
 
 #[derive(Debug, Clone)]
@@ -136,6 +162,7 @@ struct Proc {
 
 /// /proc/<pid>/stat: the name is in parentheses and may hold spaces, so fields count from the
 /// last ')'.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn parse_stat(text: &str) -> Option<Proc> {
     let open = text.find('(')?;
     let close = text.rfind(')')?;
@@ -150,6 +177,20 @@ fn parse_stat(text: &str) -> Option<Proc> {
     })
 }
 
+/// Every process; on a Mac, another user's with no CPU time or memory (see `crate::macos`).
+#[cfg(target_os = "macos")]
+fn processes() -> std::collections::HashMap<i32, Proc> {
+    crate::macos::processes()
+        .into_iter()
+        .map(|(pid, p)| {
+            // CPU time in Linux's ticks, so a sample's arithmetic is the same.
+            let ticks = (p.cpu_ns as f64 / 1e9 * TICKS) as u64;
+            (pid, Proc { ppid: p.ppid, comm: p.comm, ticks, rss_kb: p.rss_kb })
+        })
+        .collect()
+}
+
+#[cfg(not(target_os = "macos"))]
 fn processes() -> std::collections::HashMap<i32, Proc> {
     let mut out = std::collections::HashMap::new();
     let Ok(list) = std::fs::read_dir("/proc") else { return out };

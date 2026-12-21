@@ -5,7 +5,8 @@
 //! for shows.
 //!
 //! On the very first start, while nobody is set up, the server also prints a setup link in its log
-//! (`journalctl -u agentflow`), which only root and the log's groups read.
+//! (`journalctl -u agentflow`; on a Mac its log file, see `crate::setup`), which only root and the
+//! log's groups read.
 
 use std::path::Path;
 
@@ -74,8 +75,7 @@ async fn handle(state: &AppState, mut stream: UnixStream, me: u32) -> anyhow::Re
     if uid != 0 {
         let e = Entry::new(&Actor::Anonymous, Via::Cli, Action::Denied, format!("admin socket: refused uid {uid}"));
         activity::write(&state.db, e).await;
-        let uid_map = std::fs::read_to_string("/proc/self/uid_map").unwrap_or_default();
-        let error = if uid == overflow_uid() && partial_user_namespace(&uid_map) {
+        let error = if namespaced(uid) {
             tracing::warn!("admin socket: {NAMESPACED}");
             NAMESPACED.to_owned()
         } else {
@@ -103,7 +103,20 @@ const NAMESPACED: &str = "this server runs in a user namespace that maps only it
      Private*/Protect* sandboxing, which systemd gives a user service that way: remove those lines (AgentFlow's \
      packaging/agentflow.service has none), then `systemctl --user daemon-reload` and restart it";
 
+/// Whether root may have arrived as `uid` because this server runs in a user namespace. Only on
+/// Linux: a Mac has no user namespaces, and its nobody is uid 4294967294.
+#[cfg(target_os = "linux")]
+fn namespaced(uid: u32) -> bool {
+    uid == overflow_uid() && partial_user_namespace(&std::fs::read_to_string("/proc/self/uid_map").unwrap_or_default())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn namespaced(_: u32) -> bool {
+    false
+}
+
 /// The uid that stands for any user a namespace doesn't map (65534 unless changed).
+#[cfg(target_os = "linux")]
 fn overflow_uid() -> u32 {
     std::fs::read_to_string("/proc/sys/kernel/overflowuid").ok().and_then(|s| s.trim().parse().ok()).unwrap_or(65534)
 }
@@ -111,6 +124,7 @@ fn overflow_uid() -> u32 {
 /// Whether `/proc/self/uid_map` maps fewer than every uid: systemd gives a user service such a
 /// namespace for PrivateTmp and the like, and root's peer uid then reads as the overflow uid. On
 /// 2026-12-11 that refused `sudo flow server add-device` on live with "run it with sudo".
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn partial_user_namespace(uid_map: &str) -> bool {
     !uid_map.lines().any(|l| l.split_whitespace().eq(["0", "0", "4294967295"]))
 }

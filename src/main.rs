@@ -1,5 +1,6 @@
-//! `agentflow`: the AgentFlow server, a background program started by systemd (`agentflow serve`),
-//! with its setup and the helper that works as the agents' user. People and agents type `flow`.
+//! `agentflow`: the AgentFlow server, a background program started by systemd (`agentflow serve`;
+//! on a Mac by launchd), with its setup and the helper that works as the agents' user. People and
+//! agents type `flow`.
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -64,6 +65,10 @@ fn main() -> anyhow::Result<()> {
         Command::Serve => {
             let config = config::Config::load(&config_path)?;
             config.apply();
+            // A first start: the data folder may not be there yet (systemd's StateDirectory makes
+            // the system install's; a user's server, on Linux or a Mac, has none to make it).
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new().recursive(true).mode(0o700).create(config.data_dir())?;
             let vapid = push::Vapid::load_or_create(&config.data_dir())?;
             let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
             runtime.block_on(async {

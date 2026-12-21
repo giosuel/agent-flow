@@ -415,11 +415,16 @@ pub fn import_prs(config_path: &Path, args: &ClientArgs, project: &str, range: &
 }
 
 /// The sockets a running server may listen on for `flow server add-passkey`: a system install's,
-/// then a user install's.
+/// then a user install's (on a Mac, in each user's home).
 fn admin_sockets() -> Vec<PathBuf> {
     let mut v = vec![PathBuf::from(crate::config::SYSTEM_ADMIN_SOCKET)];
-    if let Ok(rd) = std::fs::read_dir("/run/user") {
-        let mut users: Vec<PathBuf> = rd.flatten().map(|e| e.path().join("agentflow/admin.sock")).collect();
+    let (dir, socket) = if cfg!(target_os = "macos") {
+        ("/Users", crate::config::MAC_USER_ADMIN_SOCKET)
+    } else {
+        ("/run/user", "agentflow/admin.sock")
+    };
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        let mut users: Vec<PathBuf> = rd.flatten().map(|e| e.path().join(socket)).collect();
         users.sort();
         v.extend(users);
     }
