@@ -428,7 +428,9 @@ async fn run_here_within(
 ) -> anyhow::Result<crate::hands::ExecOut> {
     // In a process group of its own: the limit ends everything bash started (a `gh` that hangs),
     // not only bash.
-    let child = tokio::process::Command::new("bash")
+    let mut bash = std::process::Command::new("bash");
+    crate::sys::own_group(&mut bash);
+    let child = tokio::process::Command::from(bash)
         .args(["-c", command])
         .current_dir(std::env::temp_dir())
         .envs(token)
@@ -436,14 +438,13 @@ async fn run_here_within(
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .process_group(0)
         .kill_on_drop(true)
         .spawn()
         .context("couldn't start bash")?;
     let pid = child.id();
     let Ok(out) = tokio::time::timeout(limit, child.wait_with_output()).await else {
         if let Some(pid) = pid {
-            crate::hands::kill_group(pid);
+            crate::sys::kill_group(pid);
         }
         return Ok(crate::hands::ExecOut { timed_out: true, ..Default::default() });
     };

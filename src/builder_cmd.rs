@@ -56,7 +56,7 @@ pub(crate) fn free_mac_uid(listing: &str) -> Option<u32> {
 /// This user's launchd domain for an agent: their login session's, or without one (over ssh) the
 /// user's own.
 fn mac_domains() -> [String; 2] {
-    crate::launchd::user_domains(rustix::process::getuid().as_raw())
+    crate::launchd::user_domains(crate::sys::uid())
 }
 
 /// Restarts (`kickstart -k`) or stops (`bootout`) this user's launchd builder, in whichever domain
@@ -138,10 +138,7 @@ fn home_of(user: &str) -> Option<PathBuf> {
 }
 
 fn me() -> String {
-    std::env::var("USER")
-        .ok()
-        .filter(|u| !u.is_empty())
-        .unwrap_or_else(|| rustix::process::getuid().as_raw().to_string())
+    crate::sys::user_name()
 }
 
 /// Shows a command, then runs it (sudo asks for the password itself).
@@ -202,6 +199,9 @@ pub struct AddArgs {
 /// `flow builder add`.
 pub fn add(config_path: &Path, args: &ClientArgs, a: AddArgs) -> anyhow::Result<()> {
     use std::io::IsTerminal;
+    if cfg!(windows) {
+        bail!("builders run on Linux and macOS so far; one for Windows is being written (AgentFlow's M26)");
+    }
     let client = Client::new(config_path, args)
         .context("adding a builder needs a connected machine: flow connect <server> first")?;
     let interactive = std::io::stdin().is_terminal();
@@ -264,7 +264,7 @@ pub fn add(config_path: &Path, args: &ClientArgs, a: AddArgs) -> anyhow::Result<
     if !new_user && MAC {
         eprintln!("{user}'s builder runs while {user} is logged in; one with a user of its own runs from boot.");
     } else if !new_user {
-        let runtime = PathBuf::from(format!("/run/user/{}", rustix::process::getuid().as_raw()));
+        let runtime = PathBuf::from(format!("/run/user/{}", crate::sys::uid()));
         if std::env::var_os("XDG_RUNTIME_DIR").is_none() {
             if runtime.is_dir() {
                 // SAFETY: still single-threaded here; the systemctl calls below read it.
@@ -336,15 +336,14 @@ pub fn add(config_path: &Path, args: &ClientArgs, a: AddArgs) -> anyhow::Result<
 
 /// Writes a file with a mode (creating its folder).
 fn write_mode(path: &Path, text: &str, mode: u32) -> anyhow::Result<()> {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     if let Some(d) = path.parent() {
         std::fs::create_dir_all(d)?;
     }
     let tmp = path.with_extension("new");
     let _ = std::fs::remove_file(&tmp);
-    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(&tmp)?;
+    let mut f = crate::sys::create_with_mode(&tmp, mode)?;
     f.write_all(text.as_bytes())?;
-    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))?;
+    crate::sys::set_mode(&tmp, mode)?;
     std::fs::rename(&tmp, path)?;
     Ok(())
 }

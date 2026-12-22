@@ -22,22 +22,25 @@ pub fn token_file() -> PathBuf {
 
 /// This machine as the owner sees it on the approval page: "viber@mothman".
 pub fn machine_name() -> String {
-    let user = std::env::var("USER")
-        .ok()
-        .filter(|u| !u.is_empty())
-        .unwrap_or_else(|| rustix::process::getuid().as_raw().to_string());
-    format!("{user}@{}", crate::machine::hostname())
+    format!("{}@{}", crate::sys::user_name(), crate::machine::hostname())
 }
 
 /// Opens a link in the browser when this machine has a desktop; on a server it doesn't, and the
 /// link and code are printed for the owner to open on their phone.
 fn open_browser(url: &str) -> bool {
     let desktop = std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_some();
-    if !desktop {
+    if !desktop && !cfg!(windows) {
         return false;
     }
-    std::process::Command::new("xdg-open")
-        .arg(url)
+    let mut cmd = if cfg!(windows) {
+        // What `start` does, without a shell that would read the link's & itself.
+        let mut c = std::process::Command::new("rundll32");
+        c.arg("url.dll,FileProtocolHandler");
+        c
+    } else {
+        std::process::Command::new("xdg-open")
+    };
+    cmd.arg(url)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -88,12 +91,11 @@ pub fn approve(client: &Client, action: &str, args: Value) -> anyhow::Result<Val
 
 /// Writes a token where only this user can read it, replacing the old one in one step.
 pub fn write_secret(path: &Path, secret: &str) -> anyhow::Result<()> {
-    use std::os::unix::fs::OpenOptionsExt;
     let dir = path.parent().context("a token file needs a folder")?;
     std::fs::create_dir_all(dir)?;
     let tmp = dir.join(format!(".{}.new", path.file_name().and_then(|n| n.to_str()).unwrap_or("token")));
     let _ = std::fs::remove_file(&tmp);
-    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+    let mut f = crate::sys::create_private(&tmp)?;
     writeln!(f, "{secret}")?;
     f.sync_all()?;
     std::fs::rename(&tmp, path)?;
@@ -234,12 +236,14 @@ fn loops_wrong(loops: &[Value]) -> Vec<(bool, String)> {
         .collect()
 }
 
-/// Where the server hands out the `flow` for this machine's system: Linux on x86-64, and Macs with
-/// Apple silicon (D-328; see [`crate::clients`]). None elsewhere.
+/// Where the server hands out the `flow` for this machine's system: Linux on x86-64, Macs with
+/// Apple silicon (D-328) and Windows (D-334; see [`crate::clients`]). None elsewhere.
 const SERVER_FLOW: Option<&str> = if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
     Some("/download/flow")
 } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
     Some("/download/macos-aarch64/flow")
+} else if cfg!(all(windows, target_arch = "x86_64")) {
+    Some("/download/windows-x86_64/flow.exe")
 } else {
     None
 };
@@ -253,19 +257,21 @@ pub fn update(config_path: &Path, args: &ClientArgs) -> anyhow::Result<()> {
     // Only the server's flow for this system: another would replace this one with a program
     // that can't run here.
     let Some(path) = SERVER_FLOW else {
-        bail!("the server hands out flow for Linux on x86-64 and Macs with Apple silicon only; {BUILD_IT_YOURSELF}");
+        bail!(
+            "the server hands out flow for Linux on x86-64, Macs with Apple silicon and Windows only; {BUILD_IT_YOURSELF}"
+        );
     };
     let url = server_url(config_path, args)?;
     let client = Client::anonymous(&url).with_timeout(Duration::from_secs(600));
     let me = std::env::current_exe().context("finding this program")?;
     let dir = me.parent().context("this program's folder")?;
-    let tmp = dir.join(".flow.update");
+    let tmp = dir.join(if cfg!(windows) { ".flow.update.exe" } else { ".flow.update" });
     if let Err(e) = client.download(path, &tmp) {
         let _ = std::fs::remove_file(&tmp);
-        // A server hands Macs only programs of its own version, and may have none yet.
-        if cfg!(target_os = "macos") && e.to_string().starts_with("404") {
+        // A server hands Macs and Windows only programs of its own version, and may have none yet.
+        if cfg!(any(target_os = "macos", windows)) && e.to_string().starts_with("404") {
             bail!(
-                "the server has no flow for Macs of its version (it gets one with each live install or release); {BUILD_IT_YOURSELF}"
+                "the server has no flow of its version for this system (it gets one with each live install or release); {BUILD_IT_YOURSELF}"
             );
         }
         return Err(e);
@@ -285,9 +291,8 @@ pub fn update(config_path: &Path, args: &ClientArgs) -> anyhow::Result<()> {
 /// doesn't start (built against a newer glibc than this machine's, say) is thrown away: it would
 /// leave no working `flow`, and so no `flow update` to undo it with.
 fn install(tmp: &Path, me: &Path) -> anyhow::Result<String> {
-    use std::os::unix::fs::PermissionsExt;
-    let tried = std::fs::set_permissions(tmp, std::fs::Permissions::from_mode(0o755))
-        .and_then(|_| std::process::Command::new(tmp).arg("--version").output());
+    let tried =
+        crate::sys::set_mode(tmp, 0o755).and_then(|_| std::process::Command::new(tmp).arg("--version").output());
     let version = match &tried {
         Ok(out) if out.status.success() => {
             String::from_utf8_lossy(&out.stdout).trim().strip_prefix("flow ").map(str::to_owned)
@@ -302,7 +307,7 @@ fn install(tmp: &Path, me: &Path) -> anyhow::Result<String> {
         };
         bail!("the server's flow doesn't run on this machine, so this one stays: {why}");
     };
-    std::fs::rename(tmp, me)?;
+    crate::sys::replace_program(tmp, me)?;
     Ok(version)
 }
 
@@ -431,6 +436,7 @@ pub fn import_prs(config_path: &Path, args: &ClientArgs, project: &str, range: &
 
 /// The sockets a running server may listen on for `flow server add-passkey`: a system install's,
 /// then a user install's (on a Mac, in each user's home).
+#[cfg(unix)]
 fn admin_sockets() -> Vec<PathBuf> {
     let mut v = vec![PathBuf::from(crate::config::SYSTEM_ADMIN_SOCKET)];
     let (dir, socket) = if cfg!(target_os = "macos") {
@@ -446,7 +452,14 @@ fn admin_sockets() -> Vec<PathBuf> {
     v
 }
 
+/// The server runs on Linux and macOS only.
+#[cfg(not(unix))]
+fn admin_request(_: Option<&Path>, _: Value) -> anyhow::Result<Value> {
+    bail!("no AgentFlow server runs on Windows: use this on the server's own machine")
+}
+
 /// Asks the server on this machine over its local socket, which only root may use (D-273, D-274).
+#[cfg(unix)]
 fn admin_request(socket: Option<&Path>, req: Value) -> anyhow::Result<Value> {
     use std::io::{BufRead, BufReader};
     let candidates = match socket {
@@ -604,20 +617,7 @@ fn ask(question: &str, default: &str) -> anyhow::Result<String> {
 
 /// Reads a line without showing it (the setup code).
 fn ask_hidden(question: &str) -> anyhow::Result<String> {
-    use rustix::termios::{LocalModes, OptionalActions, tcgetattr, tcsetattr};
-    let stdin = std::io::stdin();
-    let before = tcgetattr(&stdin).ok();
-    if let Some(t) = &before {
-        let mut quiet = t.clone();
-        quiet.local_modes.remove(LocalModes::ECHO);
-        let _ = tcsetattr(&stdin, OptionalActions::Now, &quiet);
-    }
-    let got = ask(question, "");
-    if let Some(t) = &before {
-        let _ = tcsetattr(&stdin, OptionalActions::Now, t);
-        eprintln!();
-    }
-    got
+    crate::sys::without_echo(|| ask(question, ""))
 }
 
 /// The GitHub repository of a folder's `origin`, as owner/name, if it's on GitHub.

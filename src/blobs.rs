@@ -58,7 +58,7 @@ impl std::error::Error for DiskFull {}
 
 /// Bytes free on the disk that holds `dir` (0 when that can't be told).
 pub fn free_bytes(dir: &Path) -> u64 {
-    rustix::fs::statvfs(dir).map(|s| s.f_bavail.saturating_mul(s.f_frsize)).unwrap_or(0)
+    crate::sys::disk(dir).map_or(0, |(free, _)| free)
 }
 
 /// Marks a blob used now (gc keeps what's used), unless it was within the hour. False if it isn't

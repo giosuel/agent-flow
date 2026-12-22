@@ -98,6 +98,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "webauthn-rs",
+ "windows-sys 0.61.2",
  "zstd",
 ]
 

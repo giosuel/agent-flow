@@ -137,13 +137,7 @@ fn random_secret_key() -> SecretKey {
 
 fn write_private(path: &Path, text: &str) -> anyhow::Result<()> {
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-        .with_context(|| format!("creating {}", path.display()))?;
+    let mut f = crate::sys::create_private(path).with_context(|| format!("creating {}", path.display()))?;
     writeln!(f, "{text}")?;
     Ok(())
 }

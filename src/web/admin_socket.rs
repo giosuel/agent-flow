@@ -12,7 +12,9 @@ use std::path::Path;
 
 use anyhow::{Context, bail};
 use serde_json::json;
+#[cfg(unix)]
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+#[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
 
 use super::AppState;
@@ -21,6 +23,10 @@ use crate::auth::{self, Actor, purpose};
 use crate::people;
 use crate::push::{self, Notification};
 
+#[cfg(not(unix))]
+pub fn spawn(_: AppState) {}
+
+#[cfg(unix)]
 pub fn spawn(state: AppState) {
     crate::background::supervise(state, "admin socket", None, |state, beat| async move {
         let path = state.config.admin_socket();
@@ -30,18 +36,18 @@ pub fn spawn(state: AppState) {
     });
 }
 
+#[cfg(unix)]
 async fn listen(state: &AppState, path: &Path, beat: &crate::background::Beat) -> anyhow::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
     let dir = path.parent().context("the socket needs a folder")?;
     // Only a folder made here is closed to others; an existing one (a mistaken path such as /tmp)
     // keeps its permissions (the security review).
     if !dir.exists() {
         std::fs::create_dir_all(dir)?;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        crate::sys::set_mode(dir, 0o700)?;
     }
     claim(path)?;
     let listener = UnixListener::bind(path)?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    crate::sys::set_mode(path, 0o600)?;
     tracing::info!("admin socket at {} ({} server setup)", path.display(), sudo_flow());
     let me = rustix::process::geteuid().as_raw();
     beat.round();
@@ -67,6 +73,7 @@ async fn listen(state: &AppState, path: &Path, beat: &crate::background::Beat) -
     }
 }
 
+#[cfg(unix)]
 async fn handle(state: &AppState, mut stream: UnixStream, me: u32) -> anyhow::Result<()> {
     let uid = stream.peer_cred()?.uid();
     // Only root: where the server runs as the agents' own user (a single-user install), its uid
@@ -98,6 +105,7 @@ async fn handle(state: &AppState, mut stream: UnixStream, me: u32) -> anyhow::Re
 }
 
 /// Why root is refused when the server runs in a user namespace of its own.
+#[cfg(unix)]
 const NAMESPACED: &str = "this server runs in a user namespace that maps only its own user, so root arrives as \
      nobody and can't be told apart from anyone else. Its systemd user unit has PrivateTmp, ProtectSystem or other \
      Private*/Protect* sandboxing, which systemd gives a user service that way: remove those lines (AgentFlow's \
@@ -110,7 +118,7 @@ fn namespaced(uid: u32) -> bool {
     uid == overflow_uid() && partial_user_namespace(&std::fs::read_to_string("/proc/self/uid_map").unwrap_or_default())
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(unix, not(target_os = "linux")))]
 fn namespaced(_: u32) -> bool {
     false
 }
@@ -150,6 +158,7 @@ fn sudo_flow_in(dir: Option<&Path>) -> String {
 /// Takes the socket's path for this server. Never another running server's: a test server started
 /// as the same user once deleted the live one's, and `sudo flow server …` reached the test server
 /// instead (T-237). A socket nobody answers on is a leftover and goes.
+#[cfg(unix)]
 fn claim(path: &Path) -> anyhow::Result<()> {
     if std::os::unix::net::UnixStream::connect(path).is_ok() {
         bail!("another AgentFlow server already answers there; give this one its own admin_socket in its config");
@@ -164,6 +173,7 @@ fn claim(path: &Path) -> anyhow::Result<()> {
 }
 
 /// What `flow server …` asks for.
+#[cfg_attr(not(unix), allow(dead_code))]
 async fn answer(state: &AppState, req: &serde_json::Value) -> anyhow::Result<serde_json::Value> {
     match req["request"].as_str().unwrap_or("") {
         // Who the admin is, so `setup` can say what setting up again removes before asking.

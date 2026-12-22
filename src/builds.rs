@@ -358,7 +358,6 @@ pub fn pack(source: &Path, out: impl std::io::Write) -> anyhow::Result<()> {
 /// listed files are written, as plain files with plain modes (no setuid, no links), whatever the
 /// archive says.
 pub fn unpack_verified(archive: impl Read, dir: &Path, manifest: &Manifest) -> anyhow::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
     std::fs::create_dir_all(dir)?;
     let listed: std::collections::HashMap<&str, &FileEntry> =
         manifest.files.iter().map(|f| (f.path.as_str(), f)).collect();
@@ -385,7 +384,7 @@ pub fn unpack_verified(archive: impl Read, dir: &Path, manifest: &Manifest) -> a
             .with_context(|| format!("{path} is in the archive twice"))?;
         std::io::copy(&mut entry, &mut out)?;
         let mode = if f.executable { 0o755 } else { 0o644 };
-        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode))?;
+        crate::sys::set_mode(&target, mode)?;
     }
     for f in &manifest.files {
         let file = std::fs::File::open(dir.join(&f.path)).with_context(|| format!("{} is missing", f.path))?;

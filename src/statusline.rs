@@ -88,7 +88,6 @@ fn touch() -> std::io::Result<()> {
 
 /// `flow statusline --send …` in its own session, without the status line's pipes.
 fn detach(args: &ClientArgs, sample: &str) -> anyhow::Result<()> {
-    use std::os::unix::process::CommandExt;
     let mut cmd = std::process::Command::new(std::env::current_exe()?);
     cmd.arg("statusline");
     if let Some(u) = &args.url {
@@ -99,12 +98,7 @@ fn detach(args: &ClientArgs, sample: &str) -> anyhow::Result<()> {
     }
     cmd.arg("--send").arg(sample);
     cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-    unsafe {
-        cmd.pre_exec(|| {
-            rustix::process::setsid().map_err(std::io::Error::from)?;
-            Ok(())
-        });
-    }
+    crate::sys::detach(&mut cmd);
     match cmd.spawn() {
         Ok(_) => Ok(()),
         Err(e) => bail!("starting the send: {e}"),

@@ -595,8 +595,7 @@ fn sync(
         }
         let tmp = target.with_file_name(format!(".af-{}", e.sha.get(..12).unwrap_or("x")));
         std::fs::copy(st.path(&e.sha), &tmp)?;
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(if e.exec { 0o755 } else { 0o644 }))?;
+        crate::sys::set_mode(&tmp, if e.exec { 0o755 } else { 0o644 })?;
         std::fs::rename(&tmp, &target)?;
         changed += 1;
     }
@@ -644,7 +643,7 @@ fn sync(
             Ok(_) => std::fs::remove_file(&target)?,
             Err(_) => {}
         }
-        std::os::unix::fs::symlink(&l.target, &target).with_context(|| format!("making the link {}", l.path))?;
+        crate::sys::symlink(&l.target, &target).with_context(|| format!("making the link {}", l.path))?;
         changed += 1;
     }
     // Git: new commits and tags from the bundle, then the index to the commit (files stay).

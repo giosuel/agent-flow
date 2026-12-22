@@ -29,6 +29,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/projects", get(projects))
         .route("/api/tokens/self", axum::routing::delete(revoke_self))
         .route("/install.sh", get(install_script))
+        .route("/install.ps1", get(install_script_windows))
         .route("/api/setup/redeem", post(redeem))
         .route("/api/setup/done", post(set_up))
         .route("/download/flow.sha256", get(flow_sum))
@@ -36,7 +37,7 @@ pub fn routes() -> Router<AppState> {
 }
 
 /// Paths anyone may call: asking to connect, polling with the secret only `flow` has, the install
-/// script and the programs it installs (for Linux and for Macs) with their checksums.
+/// script and the programs it installs (for Linux, Macs and Windows) with their checksums.
 pub fn is_public(path: &str) -> bool {
     matches!(
         path,
@@ -44,6 +45,7 @@ pub fn is_public(path: &str) -> bool {
             | "/api/approvals/poll"
             | "/api/setup/redeem"
             | "/install.sh"
+            | "/install.ps1"
             | "/download/flow"
             | "/download/agentflow"
             | "/download/flow.sha256"
@@ -53,6 +55,8 @@ pub fn is_public(path: &str) -> bool {
             | "/download/macos-aarch64/flow.sha256"
             | "/download/macos-aarch64/agentflow-builder"
             | "/download/macos-aarch64/agentflow-builder.sha256"
+            | "/download/windows-x86_64/flow.exe"
+            | "/download/windows-x86_64/flow.exe.sha256"
     )
 }
 
@@ -431,11 +435,10 @@ async fn builder_sum(State(state): State<AppState>) -> Response {
 /// A file's checksum, worked out again only when the file changed (another file, length or time):
 /// these are public, and hashing the whole program on every request costs a core's time for each.
 pub(super) async fn sum_of(path: std::path::PathBuf) -> Response {
-    use std::os::unix::fs::MetadataExt;
-    type Sums = std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, ((u64, u64, i64, i64), String)>>;
+    type Sums = std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, ((u64, u64, i128), String)>>;
     static SUMS: std::sync::LazyLock<Sums> = std::sync::LazyLock::new(Default::default);
     let Ok(meta) = tokio::fs::metadata(&path).await else { return StatusCode::NOT_FOUND.into_response() };
-    let key = (meta.ino(), meta.len(), meta.mtime(), meta.mtime_nsec());
+    let key = (crate::sys::file_id(&meta), meta.len(), crate::sys::mtime_ns(&meta));
     let known = SUMS.lock().unwrap_or_else(|e| e.into_inner()).get(&path).cloned();
     let sum = match known {
         Some((k, sum)) if k == key => sum,
@@ -467,6 +470,11 @@ async fn install_script(State(state): State<AppState>) -> Response {
         .replace("@UNAME@", platform.uname)
         .replace("@OFFERED@", &offered(platform));
     ([(header::CONTENT_TYPE, "text/x-shellscript; charset=utf-8")], script).into_response()
+}
+
+async fn install_script_windows(State(state): State<AppState>) -> Response {
+    let script = INSTALL_PS1.replace("@URL@", state.config.public_url.trim_end_matches('/'));
+    ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], script).into_response()
 }
 
 /// The newest glibc the `flow` handed out needs, e.g. "2.35" (empty if it can't be told), for the
@@ -613,6 +621,9 @@ pub(crate) fn elf_needing(versions: &[&str]) -> Vec<u8> {
         strings.push(0);
     }
     let mut elf = b"\x7fELF\x02\x01\x01".to_vec();
+    // Its machine, x86-64: without one it passed for this server's own kind of program.
+    elf.resize(18, 0);
+    elf.extend(le16(0x3e));
     elf.resize(0x28, 0);
     elf.extend(le64(512));
     elf.resize(0x3a, 0);
@@ -747,6 +758,51 @@ if (exec </dev/tty) 2>/dev/null; then
 else
   say "Now connect it: flow connect $url"
 fi
+"#;
+
+/// The same for Windows, for PowerShell: `irm @URL@/install.ps1 | iex` runs it in the user's own
+/// window, so it never calls `exit`, which would close that. (Invoke-WebRequest marks nothing as
+/// downloaded from the internet, so SmartScreen doesn't ask about it.)
+const INSTALL_PS1: &str = r#"# Installs flow, AgentFlow's command, into %USERPROFILE%\.local\bin, puts that on
+# the PATH, and connects flow to @URL@. As the user who'll use flow, in PowerShell:
+#   irm @URL@/install.ps1 | iex
+& {
+  $ErrorActionPreference = 'Stop'
+  $ProgressPreference = 'SilentlyContinue'
+  $url = '@URL@'
+  $bin = Join-Path $env:USERPROFILE '.local\bin'
+  $flow = Join-Path $bin 'flow.exe'
+  $new = Join-Path $bin '.flow.new.exe'
+  New-Item -ItemType Directory -Force $bin | Out-Null
+  try {
+    Invoke-WebRequest -UseBasicParsing "$url/download/windows-x86_64/flow.exe" -OutFile $new
+    $sum = Invoke-RestMethod -UseBasicParsing "$url/download/windows-x86_64/flow.exe.sha256"
+  } catch {
+    Remove-Item -Force -ErrorAction SilentlyContinue $new
+    throw "Couldn't download flow from $url (it has one for Windows with each live install or release): $_"
+  }
+  if ((Get-FileHash -Algorithm SHA256 $new).Hash -ne ("$sum" -split '\s+')[0]) {
+    Remove-Item -Force $new
+    throw "flow.exe doesn't match its checksum; it wasn't installed."
+  }
+  $version = & $new --version
+  if ($LASTEXITCODE -ne 0) { Remove-Item -Force $new; throw "flow.exe doesn't run on this machine." }
+  # One that's running can't be overwritten, but it can be renamed.
+  if (Test-Path $flow) { Move-Item -Force $flow (Join-Path $bin 'flow.old.exe') }
+  Move-Item -Force $new $flow
+  Write-Host "Installed $version in $bin."
+  # The user's PATH as it's written in the registry, with its %variables% left alone.
+  $key = 'HKCU:\Environment'
+  $path = [string](Get-Item $key).GetValue('Path', '', 'DoNotExpandEnvironmentNames')
+  if (($path -split ';') -notcontains $bin) {
+    Set-ItemProperty $key Path (($path.TrimEnd(';'), $bin | Where-Object { $_ }) -join ';') -Type ExpandString
+    # Setting any variable this way tells Windows that they changed: new terminals see the PATH.
+    [Environment]::SetEnvironmentVariable('AGENTFLOW_INSTALL', $null, 'User')
+    Write-Host "Added $bin to your PATH."
+  }
+  if (($env:Path -split ';') -notcontains $bin) { $env:Path = "$env:Path;$bin" }
+  & $flow connect $url
+}
 "#;
 
 #[cfg(test)]

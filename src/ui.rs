@@ -62,8 +62,7 @@ pub fn width() -> usize {
     let w = std::env::var("COLUMNS")
         .ok()
         .and_then(|c| c.parse::<usize>().ok())
-        .or_else(|| rustix::termios::tcgetwinsize(std::io::stdout()).ok().map(|s| s.ws_col as usize).filter(|&c| c > 0))
-        .or_else(|| rustix::termios::tcgetwinsize(std::io::stderr()).ok().map(|s| s.ws_col as usize).filter(|&c| c > 0))
+        .or_else(crate::sys::terminal_width)
         .unwrap_or(80);
     w.clamp(40, 120)
 }

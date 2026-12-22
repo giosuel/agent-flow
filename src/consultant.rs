@@ -150,13 +150,12 @@ pub async fn login_ok() -> anyhow::Result<()> {
 /// Its folder: AgentFlow's MCP server with its token, AgentFlow's tools allowed.
 pub fn write_folder(data_dir: &Path, token: &str, public_url: &str, flow: &Path) -> anyhow::Result<PathBuf> {
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
     let d = dir(data_dir);
     std::fs::create_dir_all(d.join(".claude"))?;
     let token_file = d.join("token");
     let tmp = d.join(".token.new");
     let _ = std::fs::remove_file(&tmp);
-    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+    let mut f = crate::sys::create_private(&tmp)?;
     writeln!(f, "{token}")?;
     std::fs::rename(&tmp, &token_file)?;
     let mcp = json!({"mcpServers": {"agentflow": {
@@ -194,7 +193,6 @@ pub fn trust_folder(folder: &Path) -> anyhow::Result<bool> {
 
 fn trust_in(file: &Path, folder: &Path) -> anyhow::Result<bool> {
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
     let mut v: serde_json::Value = match std::fs::read(file) {
         Ok(b) => serde_json::from_slice(&b).with_context(|| format!("{} isn't JSON; left as it is", file.display()))?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
@@ -216,7 +214,7 @@ fn trust_in(file: &Path, folder: &Path) -> anyhow::Result<bool> {
     std::fs::create_dir_all(dir)?;
     let tmp = dir.join(format!(".claude.json.agentflow-{}", std::process::id()));
     let _ = std::fs::remove_file(&tmp);
-    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+    let mut f = crate::sys::create_private(&tmp)?;
     f.write_all(serde_json::to_string_pretty(&v)?.as_bytes())?;
     f.sync_all()?;
     std::fs::rename(&tmp, file)?;
@@ -226,14 +224,14 @@ fn trust_in(file: &Path, folder: &Path) -> anyhow::Result<bool> {
 /// Is a Claude Code of this user running (it rewrites ~/.claude.json)?
 #[cfg(target_os = "macos")]
 fn claude_running() -> bool {
-    let me = rustix::process::getuid().as_raw();
+    let me = crate::sys::uid();
     crate::macos::processes().values().any(|p| p.uid == me && p.comm == "claude")
 }
 
 /// Is a Claude Code of this user running (it rewrites ~/.claude.json)?
 #[cfg(not(target_os = "macos"))]
 fn claude_running() -> bool {
-    let me = own_uid();
+    let me = crate::sys::uid();
     let Ok(rd) = std::fs::read_dir("/proc") else { return true };
     rd.flatten().any(|e| {
         let p = e.path();
@@ -246,11 +244,6 @@ fn claude_running() -> bool {
         });
         mine && std::fs::read_to_string(p.join("comm")).is_ok_and(|c| c.trim() == "claude")
     })
-}
-
-#[cfg(not(target_os = "macos"))]
-fn own_uid() -> u32 {
-    std::fs::metadata("/proc/self").map(|m| std::os::unix::fs::MetadataExt::uid(&m)).unwrap_or(u32::MAX)
 }
 
 /// Is it waiting at Claude Code's trust question (its first start in a folder not yet trusted)?

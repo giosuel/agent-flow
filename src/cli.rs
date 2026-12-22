@@ -967,7 +967,7 @@ fn children_cpu_ms() -> Option<i64> {
 }
 
 /// Children's CPU (user + sys) from /proc/self/stat once they're waited for, in ms.
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 fn children_cpu_ms() -> Option<i64> {
     let text = std::fs::read_to_string("/proc/self/stat").ok()?;
     let f: Vec<&str> = text[text.rfind(')')? + 1..].split_whitespace().collect();
@@ -977,6 +977,7 @@ fn children_cpu_ms() -> Option<i64> {
 }
 
 /// Every process's parent and resident memory in KB.
+#[cfg(unix)]
 type ProcessTree = (std::collections::HashMap<u32, u32>, std::collections::HashMap<u32, u64>);
 
 #[cfg(target_os = "macos")]
@@ -987,7 +988,7 @@ fn process_tree() -> ProcessTree {
     (parent, rss)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 fn process_tree() -> ProcessTree {
     let mut parent: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
     let mut rss: std::collections::HashMap<u32, u64> = std::collections::HashMap::new();
@@ -1008,6 +1009,7 @@ fn process_tree() -> ProcessTree {
 }
 
 /// The resident memory of a process and everything it started, in KB.
+#[cfg(unix)]
 fn tree_rss_kb(root: u32) -> u64 {
     let (parent, rss) = process_tree();
     rss.iter()
@@ -1028,6 +1030,59 @@ fn tree_rss_kb(root: u32) -> u64 {
         .sum()
 }
 
+/// Measures a command and everything it starts, from its start to its end: its memory is looked at
+/// four times a second.
+#[cfg(unix)]
+struct Meter {
+    peak_kb: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    sampler: std::thread::JoinHandle<()>,
+}
+
+#[cfg(unix)]
+impl Meter {
+    fn start(child: &std::process::Child) -> Meter {
+        use std::sync::atomic::Ordering::Relaxed;
+        let pid = child.id();
+        let peak_kb = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (p, d) = (peak_kb.clone(), done.clone());
+        let sampler = std::thread::spawn(move || {
+            while !d.load(Relaxed) {
+                p.fetch_max(tree_rss_kb(pid), Relaxed);
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+        });
+        Meter { peak_kb, done, sampler }
+    }
+
+    /// Once the command has ended: its CPU time in ms and peak memory in KB.
+    fn stop(self) -> (Option<i64>, u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.done.store(true, Relaxed);
+        let _ = self.sampler.join();
+        (children_cpu_ms(), self.peak_kb.load(Relaxed))
+    }
+}
+
+/// On Windows a job object counts both.
+#[cfg(windows)]
+struct Meter(Option<crate::windows::Job>);
+
+#[cfg(windows)]
+impl Meter {
+    fn start(child: &std::process::Child) -> Meter {
+        Meter(crate::windows::Job::of(child).ok())
+    }
+
+    fn stop(self) -> (Option<i64>, u64) {
+        match self.0.and_then(|j| j.usage().ok()) {
+            Some((cpu, kb)) => (Some(cpu), kb),
+            None => (None, 0),
+        }
+    }
+}
+
 /// Runs a command, measures wall time, CPU (user + sys of everything it started) and peak memory
 /// (sampled), prints them and logs them in AgentFlow. Exits with the command's exit code.
 pub fn time(config_path: &Path, a: TimeArgs) -> anyhow::Result<i32> {
@@ -1043,26 +1098,12 @@ pub fn time(config_path: &Path, a: TimeArgs) -> anyhow::Result<i32> {
         cmd.env("AGENTFLOW_ON", on);
     }
     let mut child = cmd.spawn().with_context(|| format!("couldn't start {}", a.command[0]))?;
-    let pid = child.id();
-    let peak = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let sampler = {
-        let (peak, done) = (peak.clone(), done.clone());
-        std::thread::spawn(move || {
-            while !done.load(std::sync::atomic::Ordering::Relaxed) {
-                let kb = tree_rss_kb(pid);
-                peak.fetch_max(kb, std::sync::atomic::Ordering::Relaxed);
-                std::thread::sleep(std::time::Duration::from_millis(250));
-            }
-        })
-    };
+    let meter = Meter::start(&child);
     let status = child.wait()?;
-    done.store(true, std::sync::atomic::Ordering::Relaxed);
-    let _ = sampler.join();
     let wall_ms = start.elapsed().as_millis() as i64;
-    let cpu_ms = children_cpu_ms();
-    let peak_mb = (peak.load(std::sync::atomic::Ordering::Relaxed) / 1024) as i64;
-    let code = exit_code(status);
+    let (cpu_ms, peak_kb) = meter.stop();
+    let peak_mb = (peak_kb / 1024) as i64;
+    let code = crate::sys::exit_code(status);
     eprintln!(
         "flow time: wall {}, CPU {}, peak {} (sampled), exit {code}",
         crate::times::fmt_wall(wall_ms),
@@ -1085,14 +1126,7 @@ pub fn time(config_path: &Path, a: TimeArgs) -> anyhow::Result<i32> {
 /// Whether a command is `flow remote …`, maybe behind wrappers (`timeout 600 flow remote …`,
 /// `~/.local/bin/flow remote …`).
 fn wraps_flow_remote(command: &[String]) -> bool {
-    command.windows(2).any(|w| std::path::Path::new(&w[0]).file_name().is_some_and(|n| n == "flow") && w[1] == "remote")
-}
-
-/// A command's exit code as a shell gives it: 128 + the signal for one that was killed (an OOM
-/// kill in a memory scope is 137), so it isn't taken for a compile error's 1 (08-8).
-fn exit_code(status: std::process::ExitStatus) -> i32 {
-    use std::os::unix::process::ExitStatusExt;
-    status.code().or_else(|| status.signal().map(|s| 128 + s)).unwrap_or(1)
+    command.windows(2).any(|w| std::path::Path::new(&w[0]).file_stem().is_some_and(|n| n == "flow") && w[1] == "remote")
 }
 
 pub fn remote(config_path: &Path, a: RemoteArgs) -> anyhow::Result<i32> {
@@ -1715,8 +1749,7 @@ pub fn run(config_path: &Path, a: RunArgs) -> anyhow::Result<()> {
     let _ = std::fs::write(cache_root.join(".last"), &name);
     let _ = std::fs::File::open(&dir).and_then(|f| f.set_modified(std::time::SystemTime::now()));
     sweep_builds(&cache_root, &name);
-    use std::os::unix::process::CommandExt;
-    let err = std::process::Command::new(&path).args(&a.args).current_dir(&dir).exec();
+    let err = crate::sys::exec(std::process::Command::new(&path).args(&a.args).current_dir(&dir));
     Err(anyhow::anyhow!("starting {}: {err}", path.display()))
 }
 
@@ -1804,7 +1837,9 @@ mod tests {
     /// 08-8: a killed command's code says so.
     #[test]
     fn a_killed_command_exits_with_its_signal() {
-        let run = |script: &str| exit_code(std::process::Command::new("sh").args(["-c", script]).status().unwrap());
+        let run = |script: &str| {
+            crate::sys::exit_code(std::process::Command::new("sh").args(["-c", script]).status().unwrap())
+        };
         assert_eq!(run("kill -9 $$"), 137);
         assert_eq!(run("exit 3"), 3);
     }

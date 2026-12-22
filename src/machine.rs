@@ -80,6 +80,9 @@ pub fn hostname() -> String {
 /// This machine's name, e.g. "giosuelio".
 #[cfg(not(target_os = "macos"))]
 pub fn hostname() -> String {
+    if cfg!(windows) {
+        return std::env::var("COMPUTERNAME").unwrap_or_default().to_lowercase();
+    }
     std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default().trim().to_owned()
 }
 
@@ -139,10 +142,7 @@ pub async fn busy_cores(cores: usize) -> f64 {
 
 /// Free and total bytes of the filesystem holding `path`.
 pub fn disk(path: &str) -> (u64, u64) {
-    match rustix::fs::statvfs(path) {
-        Ok(s) => (s.f_bavail.saturating_mul(s.f_frsize), s.f_blocks.saturating_mul(s.f_frsize)),
-        Err(_) => (0, 0),
-    }
+    crate::sys::disk(std::path::Path::new(path)).unwrap_or((0, 0))
 }
 
 // ---------------------------------------------------------------------------------------------

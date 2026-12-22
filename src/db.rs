@@ -453,12 +453,7 @@ async fn migrate_steps(c: &mut Conn, d: Dialect) -> anyhow::Result<()> {
 
 /// The database holds token hashes and the whole history: only the owner's user may read it.
 fn restrict_permissions(path: &Path) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = if path.is_dir() { 0o700 } else { 0o600 };
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
-    }
+    let _ = crate::sys::set_mode(path, if path.is_dir() { 0o700 } else { 0o600 });
 }
 
 /// Tests' databases: SQLite files copied from one migrated once, or with

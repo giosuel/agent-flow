@@ -277,7 +277,6 @@ impl<R: std::io::Read> TakeLimit for R {
 
 /// Starts `flow sync --file …` in its own session, without the hook's pipes, and returns.
 fn detach(args: &ClientArgs, files: &[PathBuf]) -> anyhow::Result<()> {
-    use std::os::unix::process::CommandExt;
     let me = std::env::current_exe()?;
     let mut cmd = std::process::Command::new(me);
     cmd.arg("sync");
@@ -292,12 +291,7 @@ fn detach(args: &ClientArgs, files: &[PathBuf]) -> anyhow::Result<()> {
     }
     cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
     // Its own session: Claude Code ending the hook's process group doesn't end the sync.
-    unsafe {
-        cmd.pre_exec(|| {
-            rustix::process::setsid().map_err(std::io::Error::from)?;
-            Ok(())
-        });
-    }
+    crate::sys::detach(&mut cmd);
     match cmd.spawn() {
         Ok(_) => Ok(()),
         Err(e) => bail!("starting the sync: {e}"),

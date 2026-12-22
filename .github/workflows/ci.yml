@@ -48,6 +48,30 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo build --locked --bin flow --bin agentflow-builder --bin agentflow
       - run: cargo test --locked --lib -- macs_ macos_ --show-output
+
+  # flow on Windows (D-334): it builds, the tests named windows_ pass on the real thing, and it
+  # starts, times a command and passes on its exit code. The server and the builder don't run there.
+  windows:
+    runs-on: windows-2025
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo build --locked --bin flow
+      - run: cargo test --locked --lib -- windows_ --show-output
+      - name: It starts and says who it is
+        run: |
+          target/debug/flow.exe --version
+          target/debug/flow.exe status 2>&1 | tee status.txt || true
+          grep -q "flow connect" status.txt
       - run: cargo test --locked --test serve
       # A Mac's system install for real (D-328): the runner has sudo without a password, so setup
       # makes the user agentflow with dscl and starts its LaunchDaemon, the helper starts as the

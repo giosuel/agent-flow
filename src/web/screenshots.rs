@@ -90,7 +90,7 @@ async fn upload(
         return json_error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "only PNG, JPEG and WebP images");
     };
     let data_dir = state.config.data_dir();
-    let free = rustix::fs::statvfs(&data_dir).map(|s| s.f_bavail.saturating_mul(s.f_frsize)).unwrap_or(0);
+    let free = crate::blobs::free_bytes(&data_dir);
     if free < (state.config.build_free_gb << 30) + body.len() as u64 {
         return json_error(StatusCode::INSUFFICIENT_STORAGE, "the server's disk is nearly full; not storing it");
     }

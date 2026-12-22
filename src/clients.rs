@@ -1,12 +1,13 @@
 //! The programs a server hands out for another system than its own (D-328): `flow` and
-//! `agentflow-builder` for Macs with Apple silicon, which the install script and `flow update`
-//! fetch from `/download/macos-aarch64/…`. A server on Linux can neither build nor run them, so
-//! they come to it, into `<data_dir>/clients/<version>/macos-aarch64/`, in one of two ways:
+//! `agentflow-builder` for Macs with Apple silicon, and `flow.exe` for Windows (D-334), which the
+//! install scripts and `flow update` fetch from `/download/<platform>/…`. They come to the server,
+//! into `<data_dir>/clients/<version>/<platform>/`, in one of two ways:
 //!
-//! - `agentflow clients add macos-aarch64 <flow> <agentflow-builder>`: programs built on a Mac
-//!   (scripts/install.sh builds them on a Mac builder for each live install);
-//! - a released version takes them from its GitHub release (`releases_url`), the first time a Mac
-//!   asks for them.
+//! - `agentflow clients add macos-aarch64 <flow> <agentflow-builder>`: programs built elsewhere
+//!   (scripts/install.sh builds a Mac's on a Mac builder and Windows' with MinGW for each live
+//!   install);
+//! - a released version takes them from its GitHub release (`releases_url`), the first time a
+//!   machine of that platform asks for them.
 //!
 //! Only programs of the server's own version are offered: a `flow` older or newer than the server
 //! is what `flow status` warns about. Each program carries its version in [`STAMP`], which is read
@@ -21,11 +22,18 @@ use anyhow::{Context, bail};
 
 use crate::config::Config;
 
-/// The one platform so far: macOS on Apple silicon.
+/// macOS on Apple silicon.
 pub const MAC: &str = "macos-aarch64";
+/// Windows, on ARM too: it runs x86-64 programs there (D-334).
+pub const WINDOWS: &str = "windows-x86_64";
 
-/// The programs a platform gets.
-pub const PROGRAMS: [&str; 2] = ["flow", "agentflow-builder"];
+/// The programs each platform gets, `flow` first.
+const PLATFORMS: [(&str, &[&str]); 2] = [(MAC, &["flow", "agentflow-builder"]), (WINDOWS, &["flow.exe"])];
+
+/// The programs handed out for `platform`; none for one that isn't known.
+pub fn programs(platform: &str) -> &'static [&'static str] {
+    PLATFORMS.iter().find(|(p, _)| *p == platform).map_or(&[], |(_, programs)| programs)
+}
 
 macro_rules! stamp_prefix {
     () => {
@@ -82,10 +90,16 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 /// Whether `bytes` are a program for `platform`: for macOS on Apple silicon a 64-bit Mach-O
-/// file for arm64 (what cargo builds there; no universal ones).
+/// file for arm64 (what cargo builds there; no universal ones), for Windows an x86-64 .exe.
 fn is_program_for(platform: &str, bytes: &[u8]) -> bool {
     match platform {
         MAC => bytes.starts_with(&[0xcf, 0xfa, 0xed, 0xfe, 0x0c, 0x00, 0x00, 0x01]),
+        // MZ, and where the header at 0x3c points: "PE", then the machine, x86-64.
+        WINDOWS => {
+            let pe = bytes.get(0x3c..0x40).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize);
+            bytes.starts_with(b"MZ")
+                && pe.and_then(|at| bytes.get(at..at.checked_add(6)?)) == Some(b"PE\0\0\x64\x86".as_slice())
+        }
         _ => false,
     }
 }
@@ -93,8 +107,8 @@ fn is_program_for(platform: &str, bytes: &[u8]) -> bool {
 /// Checks a program built for `platform` before it's handed out: its name, its kind, and that
 /// it's of `version`.
 fn check(platform: &str, name: &str, bytes: &[u8], version: &str) -> anyhow::Result<()> {
-    if !PROGRAMS.contains(&name) {
-        bail!("{name}: the programs handed out are {}", PROGRAMS.join(" and "));
+    if !programs(platform).contains(&name) {
+        bail!("{name}: the programs handed out are {}", programs(platform).join(" and "));
     }
     if !is_program_for(platform, bytes) {
         bail!("{name} isn't a program for {platform}");
@@ -109,8 +123,8 @@ fn check(platform: &str, name: &str, bytes: &[u8], version: &str) -> anyhow::Res
 }
 
 fn platform_known(platform: &str) -> anyhow::Result<()> {
-    if platform != MAC {
-        bail!("unknown platform {platform:?}; there is {MAC}");
+    if programs(platform).is_empty() {
+        bail!("unknown platform {platform:?}; there are {}", PLATFORMS.map(|(p, _)| p).join(" and "));
     }
     Ok(())
 }
@@ -130,7 +144,7 @@ pub fn local(config: &Config, platform: &str, name: &str) -> Option<PathBuf> {
 }
 
 fn local_of(config: &Config, version: &str, platform: &str, name: &str) -> Option<PathBuf> {
-    if !PROGRAMS.contains(&name) {
+    if !programs(platform).contains(&name) {
         return None;
     }
     Some(dir(config, version, platform).join(name)).filter(|p| p.is_file())
@@ -138,7 +152,8 @@ fn local_of(config: &Config, version: &str, platform: &str, name: &str) -> Optio
 
 /// Whether the server offers `flow` for `platform`: it has it, or will fetch it from its release.
 pub fn offered(config: &Config, platform: &str) -> bool {
-    local(config, platform, "flow").is_some() || release_url(config, version(), platform).is_some()
+    programs(platform).first().is_some_and(|flow| local(config, platform, flow).is_some())
+        || release_url(config, version(), platform).is_some()
 }
 
 /// Puts the programs (files named `flow` and `agentflow-builder`) of `platform` where the server
@@ -181,11 +196,10 @@ fn add_of(
 /// file it opened.
 fn put(dir: &Path, name: &str, bytes: &[u8]) -> anyhow::Result<()> {
     use std::io::Write;
-    use std::os::unix::fs::PermissionsExt;
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
     tmp.write_all(bytes)?;
-    tmp.as_file().set_permissions(std::fs::Permissions::from_mode(0o755))?;
+    crate::sys::set_mode(tmp.path(), 0o755)?;
     tmp.persist(dir.join(name))?;
     Ok(())
 }
@@ -210,7 +224,7 @@ fn is_release(version: &str) -> bool {
 /// from releases.
 fn release_url(config: &Config, version: &str, platform: &str) -> Option<String> {
     let base = config.releases_url.trim_end_matches('/');
-    (is_release(version) && !base.is_empty() && platform == MAC).then(|| format!("{base}/v{version}"))
+    (is_release(version) && !base.is_empty() && !programs(platform).is_empty()).then(|| format!("{base}/v{version}"))
 }
 
 /// The program `name` for `platform` of this server's version: its own, or else fetched from its
@@ -223,27 +237,28 @@ async fn program_of(config: &Config, version: &str, platform: &str, name: &str) 
     if let Some(p) = local_of(config, version, platform, name) {
         return Some(p);
     }
-    if !PROGRAMS.contains(&name) {
+    if !programs(platform).contains(&name) {
         return None;
     }
     let url = release_url(config, version, platform)?;
-    static FAILED: tokio::sync::Mutex<Option<Instant>> = tokio::sync::Mutex::const_new(None);
+    type Failed = std::collections::BTreeMap<String, Instant>;
+    static FAILED: tokio::sync::Mutex<Failed> = tokio::sync::Mutex::const_new(Failed::new());
     let mut failed = FAILED.lock().await;
     // Another request may have fetched them while this one waited.
     if let Some(p) = local_of(config, version, platform, name) {
         return Some(p);
     }
-    if failed.is_some_and(|t| t.elapsed() < Duration::from_secs(600)) {
+    if failed.get(platform).is_some_and(|t| t.elapsed() < Duration::from_secs(600)) {
         return None;
     }
     match fetch_release(config, &url, version, platform).await {
         Ok(()) => {
             tracing::info!("took the {platform} programs of {version} from {url}");
-            *failed = None;
+            failed.remove(platform);
         }
         Err(e) => {
             tracing::warn!("couldn't take the {platform} programs of {version} from {url}: {e:#}");
-            *failed = Some(Instant::now());
+            failed.insert(platform.to_owned(), Instant::now());
         }
     }
     local_of(config, version, platform, name)
@@ -285,7 +300,7 @@ async fn fetch_release(config: &Config, url: &str, version: &str, platform: &str
             let mut entry = entry?;
             let path = entry.path()?.into_owned();
             let name = match path.strip_prefix(folder).ok().and_then(|p| p.to_str()) {
-                Some(n) if PROGRAMS.contains(&n) => n.to_owned(),
+                Some(n) if self::programs(&platform).contains(&n) => n.to_owned(),
                 _ => continue,
             };
             let mut b = Vec::new();
@@ -293,8 +308,9 @@ async fn fetch_release(config: &Config, url: &str, version: &str, platform: &str
             check(&platform, &name, &b, &version)?;
             programs.push((name, b));
         }
-        if !programs.iter().any(|(n, _)| n == "flow") {
-            bail!("{tarball} has no {folder}/flow");
+        let flow = self::programs(&platform)[0];
+        if !programs.iter().any(|(n, _)| n == flow) {
+            bail!("{tarball} has no {folder}/{flow}");
         }
         let to = dir(&config, &version, &platform);
         for (name, b) in programs {
@@ -318,6 +334,19 @@ fn stamp_then(rest: &[u8]) -> Vec<u8> {
 pub(crate) fn mac_program(version: &str) -> Vec<u8> {
     let mut b = vec![0xcf, 0xfa, 0xed, 0xfe, 0x0c, 0x00, 0x00, 0x01];
     b.extend_from_slice(b"...code...");
+    b.extend(stamp_then(version.as_bytes()));
+    b.extend_from_slice(b"\0...more...");
+    b
+}
+
+/// A file that passes for a Windows program of `version`, for tests.
+#[cfg(test)]
+pub(crate) fn windows_program(version: &str) -> Vec<u8> {
+    let mut b = b"MZ".to_vec();
+    b.resize(0x3c, 0);
+    b.extend_from_slice(&0x80u32.to_le_bytes());
+    b.resize(0x80, 0);
+    b.extend_from_slice(b"PE\0\0\x64\x86...code...");
     b.extend(stamp_then(version.as_bytes()));
     b.extend_from_slice(b"\0...more...");
     b
@@ -386,6 +415,27 @@ mod tests {
         assert!(local_of(&c, "1.1", MAC, "flow").is_none(), "another version has none");
         assert!(local_of(&c, "1.0", MAC, "agentflow").is_none());
         assert!(!dir(&c, "0.9", MAC).exists(), "the old version's are gone");
+    }
+
+    /// D-334: Windows gets flow.exe only, and only a program for x86-64 Windows.
+    #[test]
+    fn windows_gets_its_flow_exe() {
+        let data = tempfile::tempdir().unwrap();
+        let c = config(data.path());
+        let p = data.path().join("flow.exe");
+        let add = |bytes: &[u8]| {
+            std::fs::write(&p, bytes).unwrap();
+            add_of(&c, "1.0", WINDOWS, std::slice::from_ref(&p), false)
+        };
+        assert!(add(&mac_program("1.0")).unwrap_err().to_string().contains("isn't a program for"));
+        let mut arm = windows_program("1.0");
+        arm[0x84..0x86].copy_from_slice(&[0x64, 0xaa]);
+        assert!(add(&arm).unwrap_err().to_string().contains("isn't a program for"));
+        assert!(add(b"MZ").is_err(), "cut short");
+        assert!(add(&windows_program("1.1")).unwrap_err().to_string().contains("is version 1.1"));
+        assert_eq!(add(&windows_program("1.0")).unwrap(), ["flow.exe"]);
+        assert!(local_of(&c, "1.0", WINDOWS, "flow.exe").is_some());
+        assert!(local_of(&c, "1.0", WINDOWS, "flow").is_none() && local_of(&c, "1.0", MAC, "flow.exe").is_none());
     }
 
     #[test]
