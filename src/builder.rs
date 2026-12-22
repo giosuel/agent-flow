@@ -430,13 +430,14 @@ async fn sh(me: &Arc<Builder>, id: u64, script: &str, stream: bool, timeout_s: u
     })
 }
 
-/// This program, for the scripts; in a test the one cargo built next to it.
+/// This program, for the scripts; in a test the one cargo built.
 #[cfg(windows)]
 fn builder_program() -> anyhow::Result<PathBuf> {
     let me = std::env::current_exe()?;
     if cfg!(test) {
-        let dir = me.ancestors().nth(2).context("the target folder")?;
-        return Ok(dir.join("agentflow-builder.exe"));
+        // (In target/debug; how deep below it the test's own program is depends on cargo's version.)
+        let next = me.ancestors().skip(1).map(|d| d.join("agentflow-builder.exe")).find(|p| p.is_file());
+        return next.context("cargo build --bin agentflow-builder first");
     }
     Ok(me)
 }
