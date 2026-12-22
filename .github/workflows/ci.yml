@@ -48,6 +48,32 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo build --locked --bin flow --bin agentflow-builder --bin agentflow
       - run: cargo test --locked --lib -- macs_ macos_ --show-output
+      - name: agentflow setup on a Mac, for real
+        run: |
+          sudo install -d -o root -g wheel -m 755 /opt/agentflow
+          sudo install -m 755 target/debug/agentflow target/debug/flow /opt/agentflow/
+          sudo /opt/agentflow/agentflow setup --public-url http://127.0.0.1:8790 --agents-user "$USER"
+          for i in $(seq 60); do curl -fsS -o /dev/null http://127.0.0.1:8790/login && break; sleep 1; done
+          curl -fsS -o /dev/null http://127.0.0.1:8790/login
+          sudo /opt/agentflow/flow server setup | tee setup.txt
+          grep -q 'http://127.0.0.1:8790/' setup.txt
+          plist=~/Library/LaunchAgents/ch.giosuel.agentflow-hands.plist
+          launchctl bootstrap "gui/$(id -u)" "$plist" || launchctl bootstrap "user/$(id -u)" "$plist"
+          for i in $(seq 30); do [ -S /Library/AgentFlow/hands/hands.sock ] && break; sleep 1; done
+          ls -la /Library/AgentFlow /Library/AgentFlow/hands
+          job='{"job":"exec","argv":["id","-un"],"cwd":null,"timeout_s":10}'
+          ask='import socket,sys; s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); s.sendall(sys.argv[2].encode()+b"\n"); print(s.makefile().readline())'
+          py=$(command -v python3)
+          sudo -u agentflow "$py" -c "$ask" /Library/AgentFlow/hands/hands.sock "$job" | tee hands.txt
+          grep -q "\"stdout\":\"$USER" hands.txt
+          if "$py" -c "$ask" /Library/AgentFlow/hands/hands.sock "$job" 2>/dev/null | grep -q stdout; then
+            echo "the helper answered someone other than agentflow"; exit 1
+          fi
+      - name: The server's and the helper's logs
+        if: always()
+        run: |
+          sudo cat /Library/Logs/AgentFlow/agentflow.log || true
+          cat ~/Library/Logs/agentflow-hands.log || true
 
   # flow on Windows (D-334): it builds, the tests named windows_ pass on the real thing, and it
   # starts, times a command and passes on its exit code. The server and the builder don't run there.
@@ -101,32 +127,6 @@ jobs:
       # makes the user agentflow with dscl and starts its LaunchDaemon, the helper starts as the
       # runner's LaunchAgent, and both answer: the server over http and its admin socket (root
       # only), the helper to agentflow only.
-      - name: agentflow setup on a Mac, for real
-        run: |
-          sudo install -d -o root -g wheel -m 755 /opt/agentflow
-          sudo install -m 755 target/debug/agentflow target/debug/flow /opt/agentflow/
-          sudo /opt/agentflow/agentflow setup --public-url http://127.0.0.1:8790 --agents-user "$USER"
-          for i in $(seq 60); do curl -fsS -o /dev/null http://127.0.0.1:8790/login && break; sleep 1; done
-          curl -fsS -o /dev/null http://127.0.0.1:8790/login
-          sudo /opt/agentflow/flow server setup | tee setup.txt
-          grep -q 'http://127.0.0.1:8790/' setup.txt
-          plist=~/Library/LaunchAgents/ch.giosuel.agentflow-hands.plist
-          launchctl bootstrap "gui/$(id -u)" "$plist" || launchctl bootstrap "user/$(id -u)" "$plist"
-          for i in $(seq 30); do [ -S /Library/AgentFlow/hands/hands.sock ] && break; sleep 1; done
-          ls -la /Library/AgentFlow /Library/AgentFlow/hands
-          job='{"job":"exec","argv":["id","-un"],"cwd":null,"timeout_s":10}'
-          ask='import socket,sys; s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); s.sendall(sys.argv[2].encode()+b"\n"); print(s.makefile().readline())'
-          py=$(command -v python3)
-          sudo -u agentflow "$py" -c "$ask" /Library/AgentFlow/hands/hands.sock "$job" | tee hands.txt
-          grep -q "\"stdout\":\"$USER" hands.txt
-          if "$py" -c "$ask" /Library/AgentFlow/hands/hands.sock "$job" 2>/dev/null | grep -q stdout; then
-            echo "the helper answered someone other than agentflow"; exit 1
-          fi
-      - name: The server's and the helper's logs
-        if: always()
-        run: |
-          sudo cat /Library/Logs/AgentFlow/agentflow.log || true
-          cat ~/Library/Logs/agentflow-hands.log || true
 
   # The website's build reads the app's icons, stylesheet and logo (site/src/components/Icon.astro,
   # ../static), so a PR can break it: build it as the Pages workflow does, without deploying.
