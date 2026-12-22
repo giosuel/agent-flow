@@ -17,7 +17,9 @@
 //! sessions stay out of its reach. That is why no job carries the server's GitHub token: what
 //! needs it (gh's reads, AgentFlow's own Merge and Push tag commands) runs in the server.
 
+#[cfg(unix)]
 use std::io::{BufRead, BufReader, Write};
+#[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -103,6 +105,7 @@ impl ExecOut {
 }
 
 /// A job's answer on the wire: its value, or the error's text (and a code a caller can match).
+#[cfg(unix)]
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Reply {
@@ -142,9 +145,17 @@ pub async fn run_async<T: serde::de::DeserializeOwned + Send + 'static>(job: Job
     tokio::task::spawn_blocking(move || run(job)).await?
 }
 
+/// The helper is a Unix user's process behind a Unix socket: elsewhere there is none.
+#[cfg(not(unix))]
+fn send(path: &Path, _: &Job) -> anyhow::Result<serde_json::Value> {
+    bail!("the agents' helper ({}) runs on Linux and macOS only", path.display())
+}
+
 /// The helper's answer can be big (a round of transcript), but not unbounded.
+#[cfg(unix)]
 const MAX_REPLY: u64 = 256 * 1024 * 1024;
 
+#[cfg(unix)]
 fn send(path: &Path, job: &Job) -> anyhow::Result<serde_json::Value> {
     let mut stream = UnixStream::connect(path)
         .with_context(|| format!("the agents' helper isn't running ({}): start agentflow-hands", path.display()))?;
@@ -225,13 +236,6 @@ fn cwd(pid: i32) -> Option<PathBuf> {
 /// pipes still hold, not for a background process it left that keeps them open.
 const OUTPUT_GRACE: Duration = Duration::from_secs(2);
 
-/// Kills a command's whole process group: the command and everything it started.
-pub fn kill_group(pid: u32) {
-    if let Some(pid) = i32::try_from(pid).ok().and_then(rustix::process::Pid::from_raw) {
-        let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
-    }
-}
-
 /// What a command wrote so far.
 type Captured = std::sync::Arc<std::sync::Mutex<Vec<u8>>>;
 
@@ -268,14 +272,13 @@ fn read_capped<R: std::io::Read + Send + 'static>(mut from: R) -> (Captured, std
 /// (`server &`) is killed after a moment instead of being waited for (it kept a button "running"
 /// until that process ended; one that doesn't hold the output lives on).
 fn exec(argv: &[String], cwd: Option<&Path>, timeout_s: u64) -> anyhow::Result<ExecOut> {
-    use std::os::unix::process::CommandExt;
     let (program, args) = argv.split_first().context("an empty command")?;
     let mut cmd = std::process::Command::new(program);
     cmd.args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .process_group(0);
+        .stderr(std::process::Stdio::piped());
+    crate::sys::own_group(&mut cmd);
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
@@ -289,7 +292,7 @@ fn exec(argv: &[String], cwd: Option<&Path>, timeout_s: u64) -> anyhow::Result<E
             break Some(s);
         }
         if std::time::Instant::now() >= deadline {
-            kill_group(child.id());
+            crate::sys::kill_group(child.id());
             let _ = child.wait();
             timed_out = true;
             break None;
@@ -303,7 +306,7 @@ fn exec(argv: &[String], cwd: Option<&Path>, timeout_s: u64) -> anyhow::Result<E
         rx.recv_timeout(until.saturating_duration_since(std::time::Instant::now())).is_ok()
     };
     if !(closed(&out_closed, until) && closed(&err_closed, until)) {
-        kill_group(child.id());
+        crate::sys::kill_group(child.id());
         let until = std::time::Instant::now() + OUTPUT_GRACE;
         let _ = closed(&out_closed, until) && closed(&err_closed, until);
     }
@@ -315,12 +318,12 @@ fn exec(argv: &[String], cwd: Option<&Path>, timeout_s: u64) -> anyhow::Result<E
 // The helper process: `agentflow hands`
 
 /// Serves jobs on `socket` to the user `allow_uid` only, until killed.
+#[cfg(unix)]
 pub fn serve(socket: &Path, allow_uid: u32) -> anyhow::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
     let _ = std::fs::remove_file(socket);
     let listener = UnixListener::bind(socket).with_context(|| format!("listening on {}", socket.display()))?;
     // The folder (made by setup) lets only the server's group in; the socket itself is ours.
-    std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o660))?;
+    crate::sys::set_mode(socket, 0o660)?;
     eprintln!("agentflow hands: serving jobs on {} for uid {allow_uid}", socket.display());
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
@@ -348,14 +351,16 @@ fn peer(stream: &UnixStream) -> anyhow::Result<(u32, i32)> {
 
 /// `agentflow setup` makes the helper on Linux and on a Mac; anywhere else it refuses every
 /// connection, since it can't tell who connects.
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 fn peer(_: &UnixStream) -> anyhow::Result<(u32, i32)> {
     bail!("agentflow hands runs on Linux and macOS only")
 }
 
 /// Requests are small; a setup's text is the largest.
+#[cfg(unix)]
 const MAX_REQUEST: u64 = 4 * 1024 * 1024;
 
+#[cfg(unix)]
 fn handle(mut stream: UnixStream, allow_uid: u32) -> anyhow::Result<()> {
     let (uid, pid) = peer(&stream)?;
     if uid != allow_uid {
@@ -379,7 +384,7 @@ fn handle(mut stream: UnixStream, allow_uid: u32) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

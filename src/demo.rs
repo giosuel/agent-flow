@@ -387,10 +387,7 @@ async fn build(
         &script,
         format!("#!/bin/sh\necho 'Lumen demo build: {summary}. Nothing to see; it only shows that flow run works.'\n"),
     )?;
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
-    }
+    crate::sys::set_mode(&script, 0o755)?;
     let dir = crate::builds::dir(data_dir);
     std::fs::create_dir_all(dir.join(SLUG))?;
     let name = crate::builds::build_name(time::OffsetDateTime::now_utc(), "main", commit);

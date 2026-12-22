@@ -46,6 +46,8 @@ pub fn routes() -> Router<AppState> {
             "/download/macos-aarch64/agentflow-builder.sha256",
             get(|s: State<AppState>| mac(s, "agentflow-builder", true)),
         )
+        .route("/download/windows-x86_64/flow.exe", get(|s: State<AppState>| windows(s, false)))
+        .route("/download/windows-x86_64/flow.exe.sha256", get(|s: State<AppState>| windows(s, true)))
 }
 
 /// The `flow` program installed next to this server: public, like the install script (the
@@ -103,6 +105,17 @@ async fn mac(State(state): State<AppState>, name: &'static str, sum: bool) -> Re
     let own = if name == "flow" { flow.clone() } else { builder_bin(&state) };
     let mine = tokio::task::spawn_blocking(move || super::approvals::flow_is_mac(&flow)).await.unwrap_or(false);
     let path = if mine { Some(own) } else { crate::clients::program(&state.config, crate::clients::MAC, name).await };
+    program(path, name, sum).await
+}
+
+/// `flow.exe` for Windows, or its checksum (D-334): public, and of the server's own version, too.
+async fn windows(State(state): State<AppState>, sum: bool) -> Response {
+    const FLOW: &str = "flow.exe";
+    program(crate::clients::program(&state.config, crate::clients::WINDOWS, FLOW).await, FLOW, sum).await
+}
+
+/// A program handed out, or its checksum; 404 without one.
+async fn program(path: Option<PathBuf>, name: &str, sum: bool) -> Response {
     match path {
         Some(path) if sum => super::approvals::sum_of(path).await,
         Some(path) => stream_file(&path, name).await,
@@ -115,8 +128,7 @@ fn builds_dir(state: &AppState) -> PathBuf {
 }
 
 fn free_bytes(dir: &std::path::Path) -> anyhow::Result<u64> {
-    let s = rustix::fs::statvfs(dir)?;
-    Ok(s.f_bavail.saturating_mul(s.f_frsize))
+    Ok(crate::sys::disk(dir)?.0)
 }
 
 /// An upload's temporary file, removed unless it was kept (also when the client disconnects and

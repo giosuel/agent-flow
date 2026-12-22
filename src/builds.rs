@@ -358,7 +358,6 @@ pub fn pack(source: &Path, out: impl std::io::Write) -> anyhow::Result<()> {
 /// listed files are written, as plain files with plain modes (no setuid, no links), whatever the
 /// archive says.
 pub fn unpack_verified(archive: impl Read, dir: &Path, manifest: &Manifest) -> anyhow::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
     std::fs::create_dir_all(dir)?;
     let listed: std::collections::HashMap<&str, &FileEntry> =
         manifest.files.iter().map(|f| (f.path.as_str(), f)).collect();
@@ -385,7 +384,7 @@ pub fn unpack_verified(archive: impl Read, dir: &Path, manifest: &Manifest) -> a
             .with_context(|| format!("{path} is in the archive twice"))?;
         std::io::copy(&mut entry, &mut out)?;
         let mode = if f.executable { 0o755 } else { 0o644 };
-        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode))?;
+        crate::sys::set_mode(&target, mode)?;
     }
     for f in &manifest.files {
         let file = std::fs::File::open(dir.join(&f.path)).with_context(|| format!("{} is missing", f.path))?;
@@ -466,8 +465,7 @@ mod tests {
         std::fs::create_dir(src.path().join("lib")).unwrap();
         std::fs::write(src.path().join("lib/x.so"), b"lib").unwrap();
         std::fs::write(src.path().join("app"), b"#!/bin/sh\n").unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(src.path().join("app"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::sys::set_mode(&src.path().join("app"), 0o755).unwrap();
         let mut ar = Vec::new();
         pack(src.path(), &mut ar).unwrap();
         let m = inspect(std::io::Cursor::new(&ar)).unwrap();
@@ -475,7 +473,8 @@ mod tests {
         let out = tempfile::tempdir().unwrap();
         unpack_verified(ar.as_slice(), out.path(), &m).unwrap();
         assert_eq!(std::fs::read(out.path().join("lib/x.so")).unwrap(), b"lib");
-        assert!(std::fs::metadata(out.path().join("app")).unwrap().permissions().mode() & 0o100 != 0);
+        let mode = crate::sys::mode(&std::fs::metadata(out.path().join("app")).unwrap());
+        assert!(mode.is_none_or(|m| m & 0o100 != 0));
         let mut tampered = m.clone();
         tampered.files[0].sha256 = "00".into();
         assert!(unpack_verified(ar.as_slice(), tempfile::tempdir().unwrap().path(), &tampered).is_err());
@@ -554,12 +553,11 @@ mod tests {
         assert!(err.contains("extra isn't in the build's file list"), "{err}");
         let out = tempfile::tempdir().unwrap();
         unpack_verified(ar.as_slice(), out.path(), &m).unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(
-            std::fs::metadata(out.path().join("app")).unwrap().permissions().mode() & 0o7777,
-            0o755,
-            "no setuid"
-        );
+        #[cfg(unix)]
+        {
+            let m = std::fs::metadata(out.path().join("app")).unwrap();
+            assert_eq!(std::os::unix::fs::MetadataExt::mode(&m) & 0o7777, 0o755, "no setuid");
+        }
         assert!(entry_path(out.path(), &m, "app").is_ok());
         assert!(entry_path(out.path(), &m, "extra").is_err(), "not executable");
         assert!(entry_path(out.path(), &m, "../app").is_err());

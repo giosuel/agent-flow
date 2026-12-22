@@ -48,7 +48,6 @@ fn key_path(data_dir: &Path) -> PathBuf {
 /// The encryption key, made on first use.
 fn key(data_dir: &Path) -> anyhow::Result<[u8; 32]> {
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
     let path = key_path(data_dir);
     match std::fs::read(&path) {
         Ok(b) if b.len() == 32 => {
@@ -60,7 +59,7 @@ fn key(data_dir: &Path) -> anyhow::Result<[u8; 32]> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             std::fs::create_dir_all(data_dir)?;
             let k = crate::util::random_bytes::<32>();
-            let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?;
+            let mut f = crate::sys::create_private(&path)?;
             f.write_all(&k)?;
             f.sync_all()?;
             Ok(k)

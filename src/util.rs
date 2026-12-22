@@ -107,7 +107,14 @@ pub fn home_dir() -> std::path::PathBuf {
     if let Some(h) = AGENTS_HOME.get() {
         return h.clone();
     }
-    std::env::var_os("HOME").map(Into::into).unwrap_or_else(|| "/".into())
+    home_in(|v| std::env::var_os(v).filter(|d| !d.is_empty()))
+}
+
+/// $HOME; on Windows the user's folder, where Claude Code keeps its own files too (Git's bash
+/// sets a HOME there that can be somewhere else).
+fn home_in(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> std::path::PathBuf {
+    let own = if cfg!(windows) { var("USERPROFILE") } else { None };
+    own.or_else(|| var("HOME")).map(Into::into).unwrap_or_else(|| "/".into())
 }
 
 /// A user's id by name, from /etc/passwd ("agentflow" → 997), or a plain number. A Mac's users
@@ -170,7 +177,7 @@ pub const MOVED_TO_FLOW: &[&str] = &[
 pub fn flow_path() -> std::path::PathBuf {
     std::env::current_exe()
         .ok()
-        .and_then(|p| p.parent().map(|d| d.join("flow")))
+        .and_then(|p| p.parent().map(|d| d.join(format!("flow{}", std::env::consts::EXE_SUFFIX))))
         .filter(|p| p.is_file())
         .unwrap_or_else(|| "flow".into())
 }

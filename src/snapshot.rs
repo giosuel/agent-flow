@@ -26,9 +26,13 @@ fn git_text(dir: &Path, args: &[&str]) -> anyhow::Result<String> {
 
 /// The checkout's top folder and where in it `dir` is.
 pub fn top_of(dir: &Path) -> anyhow::Result<(PathBuf, String)> {
-    let dir = std::fs::canonicalize(dir).with_context(|| format!("{} doesn't exist", dir.display()))?;
+    let dir = std::path::absolute(dir)
+        .ok()
+        .filter(|d| d.is_dir())
+        .with_context(|| format!("{} doesn't exist", dir.display()))?;
     let top = PathBuf::from(git_text(&dir, &["rev-parse", "--show-toplevel"]).context("not in a git checkout")?.trim());
-    let sub = dir.strip_prefix(&top).map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+    // From git, not by comparing paths: on Windows it writes them its own way (C:/Users/…).
+    let sub = git_text(&dir, &["rev-parse", "--show-prefix"])?.trim_end_matches('\n').trim_end_matches('/').to_owned();
     Ok((top, sub))
 }
 
@@ -47,9 +51,21 @@ pub fn manifest(top: &Path) -> anyhow::Result<Manifest> {
     manifest_with(top, &cache_path(top))
 }
 
+/// The path of a `git ls-files --stage` entry ("100755 <sha> 0\t<path>") that git keeps as
+/// executable.
+fn staged_executable(entry: &str) -> Option<&str> {
+    entry.strip_prefix("100755 ")?.split_once('\t').map(|(_, path)| path)
+}
+
 fn manifest_with(top: &Path, cp: &Path) -> anyhow::Result<Manifest> {
-    use std::os::unix::fs::MetadataExt;
     let listed = git_text(top, &["ls-files", "-z", "--cached", "--others", "--exclude-standard"])?;
+    // Windows has no executable bit: there it's the one git keeps.
+    let staged = if cfg!(unix) { String::new() } else { git_text(top, &["ls-files", "-z", "--stage"])? };
+    let git_exec: std::collections::HashSet<&str> = staged.split('\0').filter_map(staged_executable).collect();
+    let executable = |md: &std::fs::Metadata, p: &str| match crate::sys::mode(md) {
+        Some(mode) => mode & 0o111 != 0,
+        None => git_exec.contains(p),
+    };
     let mut paths: Vec<&str> = listed.split('\0').filter(|p| !p.is_empty()).collect();
     paths.sort_unstable();
     paths.dedup();
@@ -74,7 +90,7 @@ fn manifest_with(top: &Path, cp: &Path) -> anyhow::Result<Manifest> {
         if !md.file_type().is_file() {
             continue;
         }
-        let mtime = md.mtime() as i128 * 1_000_000_000 + md.mtime_nsec() as i128;
+        let mtime = crate::sys::mtime_ns(&md);
         let sha = match cache.get(p) {
             Some((size, t, sha)) if *size == md.len() && *t == mtime => sha.clone(),
             _ => {
@@ -83,7 +99,7 @@ fn manifest_with(top: &Path, cp: &Path) -> anyhow::Result<Manifest> {
                 sha
             }
         };
-        files.push(Entry { path: p.to_owned(), sha, exec: md.mode() & 0o111 != 0, size: md.len() });
+        files.push(Entry { path: p.to_owned(), sha, exec: executable(&md, p), size: md.len() });
     }
     if let Some(d) = cp.parent() {
         let _ = std::fs::create_dir_all(d);
@@ -295,7 +311,30 @@ mod tests {
         assert!(cache_tempfile().unwrap().path().starts_with(crate::util::expand_home("~/.cache/agentflow")));
     }
 
+    /// Windows has no executable bit: there git's own is used, so scripts still run on the builder.
+    #[test]
+    fn windows_too_an_executable_file_stays_one() {
+        assert_eq!(staged_executable("100755 ab12 0\tscripts/my run.sh"), Some("scripts/my run.sh"));
+        assert_eq!(staged_executable("100644 ab12 0\tREADME.md"), None);
+        let d = tempfile::tempdir().unwrap();
+        let git = |a: &[&str]| std::process::Command::new("git").arg("-C").arg(d.path()).args(a).output().unwrap();
+        git(&["init", "-q"]);
+        std::fs::create_dir(d.path().join("sub")).unwrap();
+        for f in ["run.sh", "sub/plain"] {
+            std::fs::write(d.path().join(f), "x").unwrap();
+        }
+        crate::sys::set_mode(&d.path().join("run.sh"), 0o755).unwrap();
+        git(&["add", "."]);
+        git(&["update-index", "--chmod=+x", "run.sh"]);
+        let m = manifest_with(d.path(), &d.path().join(".git/hashes.json")).unwrap();
+        let got: Vec<(&str, bool)> = m.files.iter().map(|e| (e.path.as_str(), e.exec)).collect();
+        assert_eq!(got, [("run.sh", true), ("sub/plain", false)]);
+        assert_eq!(top_of(&d.path().join("sub")).unwrap().1, "sub");
+        assert_eq!(top_of(d.path()).unwrap().1, "");
+    }
+
     /// T-184: a link git tracks belongs to the snapshot.
+    #[cfg(unix)]
     #[test]
     fn tracked_links_are_in_the_snapshot() {
         let d = tempfile::tempdir().unwrap();

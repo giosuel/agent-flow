@@ -533,11 +533,17 @@ fn clean_old(dir: &std::path::Path, age: std::time::Duration) -> usize {
 
 async fn shutdown_signal() {
     let ctrl_c = tokio::signal::ctrl_c();
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("signal handler");
-    tokio::select! {
-        _ = ctrl_c => {},
-        _ = term.recv() => {},
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = signal(SignalKind::terminate()).expect("signal handler");
+        tokio::select! {
+            _ = ctrl_c => {},
+            _ = term.recv() => {},
+        }
     }
+    #[cfg(not(unix))]
+    let _ = ctrl_c.await;
 }
 
 /// Paths anyone may load: the sign-in pages and what they need to render.
@@ -903,5 +909,5 @@ impl IntoResponse for AppError {
 
 pub type AppResult<T> = Result<T, AppError>;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;

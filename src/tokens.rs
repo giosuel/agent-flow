@@ -39,13 +39,12 @@ pub fn write_token_file(path: &Path, secret: &str) -> anyhow::Result<()> {
 
 pub(crate) fn write_token_file_here(path: &Path, secret: &str) -> anyhow::Result<()> {
     use std::io::Write;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let dir = path.parent().context("token path has no folder")?;
     std::fs::create_dir_all(dir)?;
-    let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    let _ = crate::sys::set_mode(dir, 0o700);
     let tmp = dir.join(format!(".{}.tmp", path.file_name().and_then(|n| n.to_str()).unwrap_or("token")));
     let _ = std::fs::remove_file(&tmp);
-    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+    let mut f = crate::sys::create_private(&tmp)?;
     writeln!(f, "{secret}")?;
     f.sync_all()?;
     std::fs::rename(&tmp, path).with_context(|| format!("writing {}", path.display()))?;
@@ -175,8 +174,7 @@ mod tests {
             let secret = std::fs::read_to_string(&path)?.trim().to_owned();
             assert!(auth::token_actor(c, &old_secret, "x").await?.is_none());
             assert_eq!(auth::token_actor(c, &secret, "x").await?.unwrap().project(), Some("vinculum"));
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(std::fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
+            assert!(crate::sys::mode(&std::fs::metadata(&path)?).is_none_or(|m| m == 0o600));
 
             let (dev, _) = auth::create_token(c, TokenKind::Device, "laptop", None).await?;
             assert!(rotate(c, dev, dir.path(), &auth::Actor::System("test")).await.is_err());

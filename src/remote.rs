@@ -2491,7 +2491,7 @@ pub async fn remove_old_output(conn: &mut Conn, data_dir: &Path, now: i64) -> an
     Ok(removed)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

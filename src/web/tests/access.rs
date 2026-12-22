@@ -397,6 +397,30 @@ async fn macs_get_their_own_programs_once_the_server_has_them() {
     assert!(owner_page(&s, &cookie, "/settings?s=clients").await.contains("Macs with Apple silicon"));
 }
 
+/// Windows gets flow.exe (D-334) once the server has it of its version, and Settings then shows the
+/// line for PowerShell.
+#[tokio::test]
+async fn windows_gets_flow_exe_once_the_server_has_it() {
+    let s = TestServer::start().await;
+    let script = s.http.get(s.url("/install.ps1")).send().await.unwrap().text().await.unwrap();
+    assert!(script.contains("$url = 'http") && !script.contains("@URL@") && !script.contains("exit "), "{script}");
+    let cookie = s.owner_cookie().await;
+    assert!(!owner_page(&s, &cookie, "/settings?s=clients").await.contains("install.ps1"));
+    let exe = "/download/windows-x86_64/flow.exe";
+    assert_eq!(s.http.get(s.url(exe)).send().await.unwrap().status(), StatusCode::NOT_FOUND);
+    let dir = tempfile::tempdir().unwrap();
+    let want = crate::clients::windows_program(env!("APP_VERSION"));
+    let file = dir.path().join("flow.exe");
+    std::fs::write(&file, &want).unwrap();
+    crate::clients::add(&s.state.config, crate::clients::WINDOWS, &[file], false).unwrap();
+    let res = s.http.get(s.url(exe)).send().await.unwrap();
+    assert!(res.headers()["content-disposition"].to_str().unwrap().contains("\"flow.exe\""));
+    assert_eq!(res.bytes().await.unwrap().as_ref(), &want[..]);
+    let sum = s.http.get(s.url(&format!("{exe}.sha256"))).send().await.unwrap().text().await.unwrap();
+    assert_eq!(sum.trim(), crate::builds::sha256_of(&want[..]).unwrap().0);
+    assert!(owner_page(&s, &cookie, "/settings?s=clients").await.contains("/install.ps1 | iex"));
+}
+
 /// A server on a Mac (D-328) hands out its own programs, and Macs get those where they ask for
 /// theirs (`flow update` on a Mac fetches `/download/macos-aarch64/flow`).
 #[tokio::test]
@@ -862,6 +886,9 @@ const ROUTES: &[(&str, &str, Rule, Rule, Rule)] = &[
     ("GET", "/download/flow.sha256", Yes, Any, Any),
     ("GET", "/download/agentflow-builder", Yes, Any, Any),
     ("GET", "/download/agentflow-builder.sha256", Yes, Any, Any),
+    ("GET", "/install.ps1", Yes, Any, Any),
+    ("GET", "/download/windows-x86_64/flow.exe", Yes, Any, Any),
+    ("GET", "/download/windows-x86_64/flow.exe.sha256", Yes, Any, Any),
     ("GET", "/download/macos-aarch64/flow", Yes, Any, Any),
     ("GET", "/download/macos-aarch64/flow.sha256", Yes, Any, Any),
     ("GET", "/download/macos-aarch64/agentflow-builder", Yes, Any, Any),

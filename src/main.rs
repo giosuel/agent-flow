@@ -65,7 +65,7 @@ enum ClientsCommand {
     /// Hand these programs out: files named flow and agentflow-builder, built for the platform
     /// from this server's commit (`cargo build --release --bin flow --bin agentflow-builder`).
     Add {
-        /// The only one so far: macos-aarch64.
+        /// macos-aarch64 or windows-x86_64.
         platform: String,
         /// The programs.
         #[arg(required = true)]

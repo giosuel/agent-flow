@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Builds the release programs (on the builder when it can), installs the server as ~/.local/bin/agentflow and the client as
-# ~/.local/bin/flow, hands the server flow and agentflow-builder for Macs (built on the Mac builder
-# when it's online), and (re)starts the user service. Also installs our own instance's daily backup
+# ~/.local/bin/flow, hands the server flow and agentflow-builder for Macs and flow.exe for Windows (built on the builders
+# when they're online), and (re)starts the user service. Also installs our own instance's daily backup
 # (scripts/backup.py as ~/.local/bin/agentflow-backup, with a timer); it isn't in the packages.
 # Run from a checkout on the server. Uses its own target dir and a memory cap (shared machine).
 # On a Mac (D-328) it builds here, without a cap (a Mac has none to give), and the server runs as a
@@ -50,26 +50,44 @@ fi
 for bin in agentflow flow agentflow-builder; do
   "$rel/$bin" --version >/dev/null || { echo "$rel/$bin doesn't start here; nothing was installed" >&2; exit 1; }
 done
-# flow and agentflow-builder for Macs with Apple silicon (D-328): the server hands them out (the
-# install script, flow update), if they're of its version. Built on the Mac builder, MAC_BUILDER
-# (the owner's spaceship by default). When it's offline or the build fails, the install goes on
-# and Macs are told to build flow themselves until the next install. NO_MAC=1 skips it.
+# The programs for other systems (D-328, D-334): the server hands them out (the install scripts,
+# flow update), if they're of its version. flow and agentflow-builder for Macs with Apple silicon
+# are built on the Mac builder, MAC_BUILDER (the owner's spaceship by default); flow.exe for
+# Windows on the project's own builder, with MinGW. Both at once. When one can't be built, the
+# install goes on and those machines get no flow of this version. NO_MAC=1 and NO_WINDOWS=1 skip
+# them.
 M=aarch64-apple-darwin
-mac=""
-if [ -z "${NO_MAC:-}" ] && [ -n "$remote" ]; then
-  name=()
-  if [ -n "$named" ]; then name=(--name "AgentFlow for Macs, for a live install"); fi
-  set +e
-  flow remote --server "${MAC_BUILDER:-spaceship}" "${name[@]}" \
-    --fetch "target/$M/release/flow" --fetch "target/$M/release/agentflow-builder" \
-    -- cargo build --release --locked --target "$M" --bin flow --bin agentflow-builder
-  code=$?
-  set -e
+W=x86_64-pc-windows-gnu
+# others <what> <pid>: waits for a build; says why there's nothing when it failed.
+others() {
+  local code=0
+  wait "$2" || code=$?
   case $code in
-    0) mac=1 ;;
-    75 | 78) echo "warning: the Mac builder ${MAC_BUILDER:-spaceship} is offline; Macs get no flow of this version" >&2 ;;
-    *) echo "warning: the Mac build failed (exit $code); Macs get no flow of this version" >&2 ;;
+    0) return 0 ;;
+    75 | 78) echo "warning: no builder online for $1; they get no flow of this version" >&2 ;;
+    *) echo "warning: the build for $1 failed (exit $code); they get no flow of this version" >&2 ;;
   esac
+  return 1
+}
+mac="" windows="" mac_pid="" windows_pid=""
+if [ -n "$remote" ]; then
+  if [ -z "${NO_MAC:-}" ]; then
+    name=()
+    if [ -n "$named" ]; then name=(--name "AgentFlow for Macs, for a live install"); fi
+    flow remote --server "${MAC_BUILDER:-spaceship}" "${name[@]}" \
+      --fetch "target/$M/release/flow" --fetch "target/$M/release/agentflow-builder" \
+      -- cargo build --release --locked --target "$M" --bin flow --bin agentflow-builder &
+    mac_pid=$!
+  fi
+  if [ -z "${NO_WINDOWS:-}" ]; then
+    name=()
+    if [ -n "$named" ]; then name=(--name "flow for Windows, for a live install"); fi
+    flow remote "${name[@]}" --fetch "target/$W/release/flow.exe" \
+      -- sh -c "rustup target add $W && cargo build --release --locked --target $W --bin flow" &
+    windows_pid=$!
+  fi
+  if [ -n "$mac_pid" ] && others Macs "$mac_pid"; then mac=1; fi
+  if [ -n "$windows_pid" ] && others "Windows machines" "$windows_pid"; then windows=1; fi
 fi
 install -d "$HOME/.local/bin"
 if [ -z "$darwin" ]; then install -d "$HOME/.config/systemd/user"; fi
@@ -91,6 +109,10 @@ if [ -L "$HOME/.local/bin/flow-run" ]; then rm "$HOME/.local/bin/flow-run"; fi
 if [ -n "$mac" ]; then
   "$HOME/.local/bin/agentflow" clients add macos-aarch64 "target/$M/release/flow" "target/$M/release/agentflow-builder" ||
     echo "warning: the server doesn't take the Mac programs; Macs get no flow of this version" >&2
+fi
+if [ -n "$windows" ]; then
+  "$HOME/.local/bin/agentflow" clients add windows-x86_64 "target/$W/release/flow.exe" ||
+    echo "warning: the server doesn't take the Windows program; Windows gets no flow of this version" >&2
 fi
 if [ -n "$darwin" ]; then
   # Written for the program just installed, and (re)started with it.

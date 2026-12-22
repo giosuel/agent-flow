@@ -410,7 +410,7 @@ pub fn launch_agent(a: LaunchAgentArgs) -> anyhow::Result<()> {
     }
     let home = PathBuf::from(std::env::var_os("HOME").context("no HOME")?);
     let plist = home.join("Library/LaunchAgents").join(format!("{LABEL}.plist"));
-    let domains = crate::launchd::user_domains(rustix::process::getuid().as_raw());
+    let domains = crate::launchd::user_domains(crate::sys::uid());
     if a.remove {
         let was = crate::launchd::unload(&domains, LABEL);
         let _ = std::fs::remove_file(&plist);
@@ -607,7 +607,7 @@ pub fn setup(a: SetupArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

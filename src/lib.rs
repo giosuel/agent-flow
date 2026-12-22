@@ -50,12 +50,14 @@ pub mod remote;
 pub mod screenshots;
 pub mod secrets;
 pub mod sessionlog;
+#[cfg(unix)]
 pub mod setup;
 pub mod snapshot;
 pub mod sql;
 pub mod statusline;
 pub mod steps;
 pub mod sync;
+pub mod sys;
 pub mod times;
 pub mod tokens;
 pub mod totest;
@@ -66,3 +68,5 @@ pub mod usage_report;
 pub mod util;
 pub mod waiting;
 pub mod web;
+#[cfg(windows)]
+pub mod windows;

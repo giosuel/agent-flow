@@ -29,6 +29,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/projects", get(projects))
         .route("/api/tokens/self", axum::routing::delete(revoke_self))
         .route("/install.sh", get(install_script))
+        .route("/install.ps1", get(install_script_windows))
         .route("/api/setup/redeem", post(redeem))
         .route("/api/setup/done", post(set_up))
         .route("/download/flow.sha256", get(flow_sum))
@@ -36,7 +37,7 @@ pub fn routes() -> Router<AppState> {
 }
 
 /// Paths anyone may call: asking to connect, polling with the secret only `flow` has, the install
-/// script and the programs it installs (for Linux and for Macs) with their checksums.
+/// script and the programs it installs (for Linux, Macs and Windows) with their checksums.
 pub fn is_public(path: &str) -> bool {
     matches!(
         path,
@@ -44,6 +45,7 @@ pub fn is_public(path: &str) -> bool {
             | "/api/approvals/poll"
             | "/api/setup/redeem"
             | "/install.sh"
+            | "/install.ps1"
             | "/download/flow"
             | "/download/agentflow"
             | "/download/flow.sha256"
@@ -53,6 +55,8 @@ pub fn is_public(path: &str) -> bool {
             | "/download/macos-aarch64/flow.sha256"
             | "/download/macos-aarch64/agentflow-builder"
             | "/download/macos-aarch64/agentflow-builder.sha256"
+            | "/download/windows-x86_64/flow.exe"
+            | "/download/windows-x86_64/flow.exe.sha256"
     )
 }
 
@@ -431,11 +435,10 @@ async fn builder_sum(State(state): State<AppState>) -> Response {
 /// A file's checksum, worked out again only when the file changed (another file, length or time):
 /// these are public, and hashing the whole program on every request costs a core's time for each.
 pub(super) async fn sum_of(path: std::path::PathBuf) -> Response {
-    use std::os::unix::fs::MetadataExt;
-    type Sums = std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, ((u64, u64, i64, i64), String)>>;
+    type Sums = std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, ((u64, u64, i128), String)>>;
     static SUMS: std::sync::LazyLock<Sums> = std::sync::LazyLock::new(Default::default);
     let Ok(meta) = tokio::fs::metadata(&path).await else { return StatusCode::NOT_FOUND.into_response() };
-    let key = (meta.ino(), meta.len(), meta.mtime(), meta.mtime_nsec());
+    let key = (crate::sys::file_id(&meta), meta.len(), crate::sys::mtime_ns(&meta));
     let known = SUMS.lock().unwrap_or_else(|e| e.into_inner()).get(&path).cloned();
     let sum = match known {
         Some((k, sum)) if k == key => sum,
@@ -467,6 +470,11 @@ async fn install_script(State(state): State<AppState>) -> Response {
         .replace("@UNAME@", platform.uname)
         .replace("@OFFERED@", &offered(platform));
     ([(header::CONTENT_TYPE, "text/x-shellscript; charset=utf-8")], script).into_response()
+}
+
+async fn install_script_windows(State(state): State<AppState>) -> Response {
+    let script = INSTALL_PS1.replace("@URL@", state.config.public_url.trim_end_matches('/'));
+    ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], script).into_response()
 }
 
 /// The newest glibc the `flow` handed out needs, e.g. "2.35" (empty if it can't be told), for the
@@ -613,6 +621,9 @@ pub(crate) fn elf_needing(versions: &[&str]) -> Vec<u8> {
         strings.push(0);
     }
     let mut elf = b"\x7fELF\x02\x01\x01".to_vec();
+    // Its machine, x86-64: without one it passed for this server's own kind of program.
+    elf.resize(18, 0);
+    elf.extend(le16(0x3e));
     elf.resize(0x28, 0);
     elf.extend(le64(512));
     elf.resize(0x3a, 0);
@@ -748,6 +759,11 @@ else
   say "Now connect it: flow connect $url"
 fi
 "#;
+
+/// The same for Windows, for PowerShell: `irm @URL@/install.ps1 | iex` runs it in the user's own
+/// window, so it never calls `exit`, which would close that. (Invoke-WebRequest marks nothing as
+/// downloaded from the internet, so SmartScreen doesn't ask about it.)
+const INSTALL_PS1: &str = include_str!("../../packaging/install.ps1");
 
 #[cfg(test)]
 mod tests {
