@@ -105,7 +105,10 @@ jobs:
           grep -q "flow connect" status.txt
       - name: It speaks HTTPS with Windows' own certificates
         # GitHub has no such download: its 404 shows that the connection itself worked.
-        run: AGENTFLOW_URL=https://github.com target/debug/flow.exe update 2>&1 | tee /dev/stderr | grep -q "no flow of its version"
+        run: |
+          AGENTFLOW_URL=https://github.com target/debug/flow.exe update > update.txt 2>&1 || true
+          cat update.txt
+          grep -q "no flow of its version" <(tr -s ' \r\n' ' ' < update.txt)
       - name: The install script installs it
         # From a server that has only the program and its checksum: connecting then fails, which
         # is flow's own answer. Twice, the second time over a flow that runs.

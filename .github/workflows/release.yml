@@ -150,7 +150,8 @@ jobs:
         env:
           VERSION: ${{ steps.v.outputs.version }}
         run: |
-          target/release/flow.exe --version | tee /dev/stderr | grep -qF " $VERSION" || { echo "::error::flow.exe isn't $VERSION"; exit 1; }
+          target/release/flow.exe --version | tee version.txt
+          grep -qF " $VERSION" version.txt || { echo "::error::flow.exe isn't $VERSION"; exit 1; }
           name="agentflow-${VERSION}-windows-x86_64"
           mkdir -p dist "$name"
           cp target/release/flow.exe LICENSE README.md "$name/"
