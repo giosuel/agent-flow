@@ -78,6 +78,6 @@ These wait for your approval in the browser, every time. Agents' tokens can't as
 | `agentflow setup --public-url U [--agents-user U] [--listen A] [--import DIR] [--dry-run]` | Make it a system service running as its own user (on a Mac, a LaunchDaemon). |
 | `agentflow launch-agent [--remove]` | On a Mac: run it as your own server, a LaunchAgent (`scripts/install.sh` runs this). |
 | `agentflow export [--to DIR]` | Write every project as Markdown (into `<data_dir>/export` by default); opens the database read-only, so the server may keep running. |
-| `agentflow clients add [--check] macos-aarch64 FILES` | Hand out these Mac programs (`flow`, `agentflow-builder`, built from the server's commit); `--check` only checks their kind and version. |
+| `agentflow clients add [--check] PLATFORM FILES` | Hand out these programs for Macs (`macos-aarch64`: `flow`, `agentflow-builder`) or Windows (`windows-x86_64`: `flow.exe`, `agentflow-builder.exe`), built from the server's commit; `--check` only checks their kind and version. |
 | `agentflow managed-settings` | Print the root command that installs Claude Code managed settings keeping agents' file tools away from AgentFlow's files. |
 | `agentflow hands` | The helper that works as the agents' user (its service runs it). |

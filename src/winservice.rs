@@ -1,10 +1,10 @@
 //! A Windows builder's service, as `flow builder add` sets it up: `agentflow-builder service`
 //! under a virtual account of its own (`NT SERVICE\agentflow-builder`), which Windows makes with
 //! the service and which has no password. It runs from boot with nobody logged in, can't read the
-//! owner's files, and has a home of its own under C:\Users for the work folders and the tools
-//! `flow remote --setup` installs. Its config and token are in %ProgramData%\agentflow-builder,
-//! which only it and administrators can open; the program is in %ProgramFiles%\agentflow-builder,
-//! which it can't change.
+//! owner's files, and has a home of its own (C:\Windows\ServiceProfiles\agentflow-builder) for the
+//! work folders and the tools `flow remote --setup` installs. Its config and token are in
+//! %ProgramData%\agentflow-builder, which only it and administrators can open; the program is in
+//! %ProgramFiles%\agentflow-builder, which it can't change.
 //!
 //! Everything here is a program Windows has (sc, icacls, reg), shown before it runs, as the Linux
 //! and Mac setups do. What the service does while it runs is in `windows_builder`.
@@ -137,26 +137,29 @@ pub fn restart() -> anyhow::Result<()> {
 pub fn remove(home: bool) -> anyhow::Result<()> {
     stop()?;
     if home {
-        // Windows' own way to delete an account's folder, with its registry; it's in use for a
-        // moment after the service has stopped.
-        let script = format!(
-            "$sid = (New-Object Security.Principal.NTAccount('{ACCOUNT}')).Translate([Security.Principal.SecurityIdentifier]).Value
-             for ($i = 0; $i -lt 10; $i++) {{
-               $p = Get-CimInstance Win32_UserProfile -Filter \"SID='$sid'\"
-               if (-not $p) {{ exit 0 }}
-               if (-not $p.Loaded) {{ $p | Remove-CimInstance -ErrorAction SilentlyContinue }}
-               Start-Sleep 1
-             }}
-             exit 1"
-        );
-        let done = std::process::Command::new("powershell").args(["-NoProfile", "-Command", &script]).status()?;
-        if !done.success() {
-            eprintln!("couldn't delete the folder of {ACCOUNT}, under C:\\Users; delete it by hand");
+        // `rd` removes the links in it and not what they lead to. Windows keeps the account's
+        // registry files (a few MB) open until it restarts: they stay, and a builder added again
+        // uses them.
+        let home = folder("SystemRoot", r"C:\Windows").join("ServiceProfiles").join(SERVICE);
+        let long = format!(r"\\?\{}", home.display());
+        let _ = std::process::Command::new("cmd").args(["/c", "rd", "/s", "/q", &long]).output();
+        let left = [home.join("agentflow"), home.join(".local")];
+        if let Some(d) = left.iter().find(|d| d.exists()) {
+            eprintln!("couldn't delete all of {}; delete it by hand", d.display());
         }
     }
     shown("sc", &["delete", SERVICE])?;
     for d in [program_dir(), data_dir()] {
-        if let Err(e) = std::fs::remove_dir_all(&d) {
+        // Its program is in use for a moment after Windows calls the service stopped.
+        let mut gone = std::fs::remove_dir_all(&d);
+        for _ in 0..20 {
+            if !d.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            gone = std::fs::remove_dir_all(&d);
+        }
+        if let (Err(e), true) = (gone, d.exists()) {
             eprintln!("couldn't delete {}: {e}", d.display());
         }
     }

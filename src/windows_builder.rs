@@ -226,6 +226,8 @@ unsafe extern "system" fn service_main(_: u32, _: *mut windows_sys::core::PWSTR)
 /// The builder's work, until Windows says stop.
 fn work() -> anyhow::Result<()> {
     let cfg = crate::builder::Config::load(CONFIG.get().context("no config")?)?;
+    // Gone when a builder was removed with its folder and added again.
+    std::fs::create_dir_all(std::env::temp_dir()).context("the folder for temporary files")?;
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     let ended = rt.block_on(async {
         tokio::select! {
