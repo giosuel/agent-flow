@@ -351,6 +351,8 @@ async fn sh(me: &Arc<Builder>, id: u64, script: &str, stream: bool, timeout_s: u
     #[cfg(windows)]
     let _own = {
         let h = child.raw_handle().context("sh ended at once")?;
+        // SAFETY: the child keeps it open, and lives longer than this block.
+        let h = unsafe { std::os::windows::io::BorrowedHandle::borrow_raw(h) };
         me.builds.0.add(h).context("sh's job object")?;
         let own = crate::windows::Job::new(None)?;
         own.limit(None)?;
@@ -1142,8 +1144,14 @@ mod windows_tests {
         assert_eq!((code, said[0].as_str()), (3, r#"a  b;/c d"e 2 []"#), "{said:?} {err}");
         assert!(said[1].ends_with("/agentflow/p/work"), "{said:?}");
 
+        // One that works says 0, and what it left running doesn't keep the job open.
+        let start = std::time::Instant::now();
+        assert_eq!(run(&me, 5, &s(5, "ping -n 60 127.0.0.1 > /dev/null & exit 0", "run"), true).await.0, 0);
+        assert!(start.elapsed() < Duration::from_secs(30), "{:?}", start.elapsed());
+        assert_eq!(run(&me, 6, &s(6, "nothing-by-that-name", "run"), true).await.0, 127);
+
         // More memory than its limit (1 GB) isn't given.
-        let big = "powershell -NoProfile -Command '$a = New-Object byte[] 1600000000; echo got-it'";
+        let big = "powershell -NoProfile -Command '$a = New-Object byte[] 1600000000; if ($a) { echo got-it }'";
         run(&me, 4, &s(4, big, "run"), true).await;
         assert!(!lines(&me).iter().any(|l| l == "got-it"), "{:?}", lines(&me));
 

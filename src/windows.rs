@@ -3,7 +3,7 @@
 //! has cgroups and /proc for it, a Mac src/macos.rs), and the machine's own load and memory.
 
 use std::io;
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
+use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle, RawHandle};
 
 use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, FILETIME};
 use windows_sys::Win32::System::JobObjects::{
@@ -71,20 +71,20 @@ impl Job {
     /// A new job that holds `child`.
     pub fn of(child: &std::process::Child) -> io::Result<Job> {
         let job = Job::new(None)?;
-        job.add(child.as_raw_handle())?;
+        job.add(child.as_handle())?;
         Ok(job)
     }
 
     /// Puts a process in it.
-    pub fn add(&self, process: RawHandle) -> io::Result<()> {
+    pub fn add(&self, process: BorrowedHandle<'_>) -> io::Result<()> {
         // SAFETY: both handles are open during the call.
-        checked(unsafe { AssignProcessToJobObject(self.0.as_raw_handle(), process) })
+        checked(unsafe { AssignProcessToJobObject(self.0.as_raw_handle(), process.as_raw_handle()) })
     }
 
     /// Puts this process in it.
     pub fn add_self(&self) -> io::Result<()> {
         // SAFETY: it gives a constant that stands for this process, never to be closed.
-        self.add(unsafe { GetCurrentProcess() })
+        self.add(unsafe { BorrowedHandle::borrow_raw(GetCurrentProcess()) })
     }
 
     /// Ends everything in it when the last handle to it closes: so when its holder ends, however

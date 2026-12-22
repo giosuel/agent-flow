@@ -105,8 +105,8 @@ pub fn run(command: Command, config: Option<PathBuf>) -> anyhow::Result<i32> {
 fn run_job(id: i64, memory_gb: f64, command: &str) -> anyhow::Result<i32> {
     let command = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(command).context("the job's command")?;
     let command = String::from_utf8(command)?;
-    // This process goes in first, so whatever it starts is in there from its first moment; its end
-    // closes the job object, which ends what the command left running.
+    // This process goes in first, so whatever it starts is in there from its first moment. Should
+    // it be killed, the job object closes and takes the rest along.
     let job = Job::new(Some(&job_name(id)))?;
     job.limit(Some((memory_gb * 1073741824.0) as u64)).context("limiting the job")?;
     job.add_self().context("starting the job")?;
@@ -118,11 +118,16 @@ fn run_job(id: i64, memory_gb: f64, command: &str) -> anyhow::Result<i32> {
     }
     let code = sh.status().context("starting sh")?.code().unwrap_or(1);
     // The sh this runs under passes on 8 bits only: 0x100 would be a success.
-    if (0..=255).contains(&code) {
-        return Ok(code);
-    }
-    eprintln!("the command ended with {code:#x}");
-    Ok(1)
+    let code = if (0..=255).contains(&code) {
+        code
+    } else {
+        eprintln!("the command ended with {code:#x}");
+        1
+    };
+    // Ends what the command left running, and this process with it, with the command's code:
+    // closing the job object would do the same but say 0.
+    job.terminate(code as u32)?;
+    Ok(code)
 }
 
 fn freeze(id: i64, on: bool) -> anyhow::Result<()> {
