@@ -62,7 +62,9 @@
 /* ---------------------------------------------------------------- Base */
 * { box-sizing: border-box; }
 html { -webkit-text-size-adjust: 100%; }
-body { margin: 0; background-color: var(--ground); background-image: linear-gradient(to right, var(--grid-line) 1px, transparent 1px), linear-gradient(to bottom, var(--grid-line) 1px, transparent 1px); background-size: var(--grid-size) var(--grid-size); color: var(--ink); font: var(--fs-body)/1.5 var(--sans); min-height: 100vh; display: flex; flex-direction: column; }
+body { margin: 0; background-color: var(--ground); background-image: linear-gradient(to right, var(--grid-line) 1px, transparent 1px), linear-gradient(to bottom, var(--grid-line) 1px, transparent 1px); background-size: var(--grid-size) var(--grid-size); color: var(--ink); font: var(--fs-body)/1.5 var(--sans); min-height: 100vh; display: flex; flex-direction: column;
+  /* A long name without spaces (a test's, a path) breaks instead of running out of its box. */
+  overflow-wrap: break-word; }
 a { color: var(--accent); }
 a:hover { color: var(--accent-ink); }
 h1, h2, h3 { margin: 0; font-weight: 600; }
