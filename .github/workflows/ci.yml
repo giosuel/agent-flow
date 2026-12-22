@@ -75,6 +75,27 @@ jobs:
       - name: It speaks HTTPS with Windows' own certificates
         # GitHub has no such download: its 404 shows that the connection itself worked.
         run: AGENTFLOW_URL=https://github.com target/debug/flow.exe update 2>&1 | tee /dev/stderr | grep -q "no flow of its version"
+      - name: The install script installs it
+        # From a server that has only the program and its checksum: connecting then fails, which
+        # is flow's own answer. Twice, the second time over a flow that runs.
+        shell: powershell
+        run: |
+          $d = New-Item -ItemType Directory "$env:RUNNER_TEMP\www\download\windows-x86_64"
+          Copy-Item target\debug\flow.exe $d
+          (Get-FileHash $d\flow.exe).Hash.ToLower() | Set-Content $d\flow.exe.sha256
+          (Get-Content -Raw packaging\install.ps1).Replace('@URL@', 'http://127.0.0.1:8123') | Set-Content "$env:RUNNER_TEMP\www\install.ps1"
+          $server = Start-Process python -ArgumentList '-m', 'http.server', '8123', '--bind', '127.0.0.1', '--directory', "$env:RUNNER_TEMP\www" -PassThru
+          Start-Sleep 3
+          $flow = "$env:USERPROFILE\.local\bin\flow.exe"
+          irm http://127.0.0.1:8123/install.ps1 | iex
+          $busy = Start-Process $flow -ArgumentList 'time', '--', 'ping', '-n', '20', '127.0.0.1' -PassThru
+          irm http://127.0.0.1:8123/install.ps1 | iex
+          Stop-Process $server
+          & $flow --version
+          if ($LASTEXITCODE -ne 0) { throw 'flow.exe does not start' }
+          $path = (Get-Item HKCU:\Environment).GetValue('Path', '', 'DoNotExpandEnvironmentNames') -split ';'
+          if (@($path | Where-Object { $_ -eq "$env:USERPROFILE\.local\bin" }).Count -ne 1) { throw "not once on the PATH: $path" }
+          exit 0
       - run: cargo test --locked --test serve
       # A Mac's system install for real (D-328): the runner has sudo without a password, so setup
       # makes the user agentflow with dscl and starts its LaunchDaemon, the helper starts as the
