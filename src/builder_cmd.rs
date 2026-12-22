@@ -12,11 +12,15 @@ use anyhow::{Context, bail};
 use serde_json::json;
 
 use crate::cli::{Client, ClientArgs};
+use crate::winservice;
 
 const UNIT: &str = "agentflow-builder.service";
 
 /// A Mac: the builder is a launchd job there (no systemd), its own user made with dscl.
 const MAC: bool = cfg!(target_os = "macos");
+
+/// Windows: the builder is a service with an account of its own (`winservice`).
+const WINDOWS: bool = cfg!(windows);
 
 /// The builder's launchd label on a Mac: one per user, as the systemd unit is on Linux.
 fn label(user: &str) -> String {
@@ -142,7 +146,7 @@ fn me() -> String {
 }
 
 /// Shows a command, then runs it (sudo asks for the password itself).
-fn run_shown(argv: &[&str], input: Option<&[u8]>) -> anyhow::Result<()> {
+pub(crate) fn run_shown(argv: &[&str], input: Option<&[u8]>) -> anyhow::Result<()> {
     eprintln!("  $ {}", argv.join(" "));
     let mut cmd = std::process::Command::new(argv[0]);
     cmd.args(&argv[1..]);
@@ -167,7 +171,8 @@ fn builder_program() -> anyhow::Result<PathBuf> {
         return Ok(packaged);
     }
     let me = std::env::current_exe()?;
-    let next = me.parent().map(|d| d.join("agentflow-builder")).filter(|p| p.is_file());
+    let file = if WINDOWS { "agentflow-builder.exe" } else { "agentflow-builder" };
+    let next = me.parent().map(|d| d.join(file)).filter(|p| p.is_file());
     next.context("agentflow-builder isn't installed next to flow (install it with the install command or the package)")
 }
 
@@ -199,15 +204,21 @@ pub struct AddArgs {
 /// `flow builder add`.
 pub fn add(config_path: &Path, args: &ClientArgs, a: AddArgs) -> anyhow::Result<()> {
     use std::io::IsTerminal;
-    if cfg!(windows) {
-        bail!("builders run on Linux and macOS so far; one for Windows is being written (AgentFlow's M26)");
+    if WINDOWS {
+        if a.user.is_some() || a.current_user {
+            bail!(
+                "on Windows the builder is a service with an account of its own: leave out --user and --current-user"
+            );
+        }
+        needs_admin("flow builder add")?;
+        winservice::git_root().context(winservice::NEEDS_GIT)?;
     }
     let client = Client::new(config_path, args)
         .context("adding a builder needs a connected machine: flow connect <server> first")?;
     let interactive = std::io::stdin().is_terminal();
     let host = crate::machine::hostname();
     // Its own user, unless asked otherwise (the owner, 2026-11-13: new user by default).
-    let new_user = if a.current_user {
+    let new_user = if a.current_user || WINDOWS {
         false
     } else if a.user.is_some() || !interactive {
         a.user.is_some()
@@ -221,6 +232,8 @@ pub fn add(config_path: &Path, args: &ClientArgs, a: AddArgs) -> anyhow::Result<
         };
         check_user(&u)?;
         u
+    } else if WINDOWS {
+        winservice::SERVICE.to_owned()
     } else {
         me()
     };
@@ -235,8 +248,10 @@ pub fn add(config_path: &Path, args: &ClientArgs, a: AddArgs) -> anyhow::Result<
     } else {
         crate::util::home_dir()
     };
-    let conf = home.join(".config/agentflow/builder.toml");
-    let exists = if new_user && user != me() {
+    let conf = config_dir(&home).join("builder.toml");
+    let exists = if WINDOWS {
+        winservice::installed()
+    } else if new_user && user != me() {
         std::process::Command::new("sudo")
             .args(["-n", "test", "-e"])
             .arg(&conf)
@@ -252,7 +267,8 @@ pub fn add(config_path: &Path, args: &ClientArgs, a: AddArgs) -> anyhow::Result<
             .and_then(|t| t.parse::<toml::Table>().ok())
             .and_then(|t| t.get("name").and_then(|v| v.as_str()).map(str::to_owned));
         bail!(
-            "A builder is already registered for this user{}. Change it with `flow builder edit`, or remove it with `flow builder remove` first.",
+            "A builder is already registered for this {}{}. Change it with `flow builder edit`, or remove it with `flow builder remove` first.",
+            if WINDOWS { "machine" } else { "user" },
             current.map(|c| format!(" ({c})")).unwrap_or_default()
         );
     }
@@ -263,7 +279,7 @@ pub fn add(config_path: &Path, args: &ClientArgs, a: AddArgs) -> anyhow::Result<
     // the user is logged in.
     if !new_user && MAC {
         eprintln!("{user}'s builder runs while {user} is logged in; one with a user of its own runs from boot.");
-    } else if !new_user {
+    } else if !new_user && !WINDOWS {
         let runtime = PathBuf::from(format!("/run/user/{}", crate::sys::uid()));
         if std::env::var_os("XDG_RUNTIME_DIR").is_none() {
             if runtime.is_dir() {
@@ -296,7 +312,9 @@ pub fn add(config_path: &Path, args: &ClientArgs, a: AddArgs) -> anyhow::Result<
     eprintln!("{}", crate::ui::ok(&format!("approved: builder {name}")));
     let toml_text =
         format!("url = {}\nname = {}\n", toml::Value::String(client.base.clone()), toml::Value::String(name.clone()));
-    if new_user {
+    if WINDOWS {
+        winservice::install(&program, &toml_text, &token)?;
+    } else if new_user {
         set_up_other_user(&user, &program, &toml_text, &token)?;
     } else {
         set_up_here(&program, &toml_text, &token)?;
@@ -316,7 +334,7 @@ pub fn add(config_path: &Path, args: &ClientArgs, a: AddArgs) -> anyhow::Result<
                 "{name} is online: {} threads, {} GB{}.",
                 b["threads"].as_u64().unwrap_or(threads),
                 b["memory_gb"].as_f64().unwrap_or(memory_gb),
-                if new_user { format!(", as {user}") } else { String::new() }
+                if new_user || WINDOWS { format!(", as {user}") } else { String::new() }
             );
             println!(
                 "Projects use it once you pick it in their Settings; agents set up their tools with flow remote --setup --name \"…\" -- …"
@@ -324,6 +342,9 @@ pub fn add(config_path: &Path, args: &ClientArgs, a: AddArgs) -> anyhow::Result<
             return Ok(());
         }
         std::thread::sleep(Duration::from_secs(1));
+    }
+    if WINDOWS {
+        bail!("{name} didn't come online within 30 s; see {}", winservice::data_dir().join("builder.log").display())
     }
     if MAC {
         bail!(
@@ -564,11 +585,25 @@ pub fn list(config_path: &Path, args: &ClientArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// This user's builder, from its config.
+/// Where a builder's config and token are: in its user's home, but on Windows with its service.
+fn config_dir(home: &Path) -> PathBuf {
+    if WINDOWS { winservice::data_dir() } else { home.join(".config/agentflow") }
+}
+
+/// Setting up, changing and removing Windows' service takes an administrator's terminal.
+fn needs_admin(what: &str) -> anyhow::Result<()> {
+    if WINDOWS && !crate::sys::elevated() {
+        bail!("run {what} in a terminal started with \"Run as administrator\"");
+    }
+    Ok(())
+}
+
+/// This user's builder, from its config; on Windows this machine's, which only an administrator
+/// can read.
 fn mine() -> Option<(String, String, String)> {
-    let home = crate::util::home_dir();
-    let t: toml::Table = std::fs::read_to_string(home.join(".config/agentflow/builder.toml")).ok()?.parse().ok()?;
-    let token = std::fs::read_to_string(home.join(".config/agentflow/builder.token")).ok()?.trim().to_owned();
+    let dir = config_dir(&crate::util::home_dir());
+    let t: toml::Table = std::fs::read_to_string(dir.join("builder.toml")).ok()?.parse().ok()?;
+    let token = std::fs::read_to_string(dir.join("builder.token")).ok()?.trim().to_owned();
     Some((t.get("name")?.as_str()?.to_owned(), t.get("url")?.as_str()?.to_owned(), token))
 }
 
@@ -593,11 +628,12 @@ pub fn edit(config_path: &Path, args: &ClientArgs, e: EditArgs) -> anyhow::Resul
     let now = res["name"].as_str().unwrap_or(&name).to_owned();
     // The builder here was renamed: its config follows.
     if now != name && mine().is_some_and(|m| m.0 == name) {
-        let home = crate::util::home_dir();
-        let path = home.join(".config/agentflow/builder.toml");
+        let path = config_dir(&crate::util::home_dir()).join("builder.toml");
         let text = std::fs::read_to_string(&path)?.replace(&format!("name = \"{name}\""), &format!("name = \"{now}\""));
         write_mode(&path, &text, 0o600)?;
-        if MAC {
+        if WINDOWS {
+            winservice::restart()?;
+        } else if MAC {
             mac_agent("kickstart");
         } else {
             let _ = std::process::Command::new("systemctl").args(["--user", "restart", UNIT]).status();
@@ -609,6 +645,9 @@ pub fn edit(config_path: &Path, args: &ClientArgs, e: EditArgs) -> anyhow::Resul
 
 pub fn remove(config_path: &Path, args: &ClientArgs, name: Option<String>) -> anyhow::Result<()> {
     use std::io::IsTerminal;
+    if WINDOWS && winservice::installed() && name.is_none() {
+        needs_admin("flow builder remove")?;
+    }
     let here = mine();
     let local = match (&name, &here) {
         (None, Some(_)) => true,
@@ -618,6 +657,13 @@ pub fn remove(config_path: &Path, args: &ClientArgs, name: Option<String>) -> an
     if local {
         let (n, url, token) = here.context("this user's builder")?;
         Client::with_token(&url, &token).delete("/api/builders/self")?;
+        if WINDOWS {
+            let delete = std::io::stdin().is_terminal()
+                && yes("Delete its account's folder (work folders, stored files, tools; they can be rebuilt)?", true)?;
+            winservice::remove(delete)?;
+            println!("{n} is removed: its token no longer works, its service is gone.");
+            return Ok(());
+        }
         let home = crate::util::home_dir();
         if MAC {
             mac_agent("bootout");

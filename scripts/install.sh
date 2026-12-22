@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds the release programs (on the builder when it can), installs the server as ~/.local/bin/agentflow and the client as
-# ~/.local/bin/flow, hands the server flow and agentflow-builder for Macs and flow.exe for Windows (built on the builders
+# ~/.local/bin/flow, hands the server flow and agentflow-builder for Macs and Windows (built on the builders
 # when they're online), and (re)starts the user service. Also installs our own instance's daily backup
 # (scripts/backup.py as ~/.local/bin/agentflow-backup, with a timer); it isn't in the packages.
 # Run from a checkout on the server. Uses its own target dir and a memory cap (shared machine).
@@ -52,7 +52,7 @@ for bin in agentflow flow agentflow-builder; do
 done
 # The programs for other systems (D-328, D-334): the server hands them out (the install scripts,
 # flow update), if they're of its version. flow and agentflow-builder for Macs with Apple silicon
-# are built on the Mac builder, MAC_BUILDER (the owner's spaceship by default); flow.exe for
+# are built on the Mac builder, MAC_BUILDER (the owner's spaceship by default); the ones for
 # Windows on the project's own builder, with MinGW. Both at once. When one can't be built, the
 # install goes on and those machines get no flow of this version. NO_MAC=1 and NO_WINDOWS=1 skip
 # them.
@@ -81,9 +81,9 @@ if [ -n "$remote" ]; then
   fi
   if [ -z "${NO_WINDOWS:-}" ]; then
     name=()
-    if [ -n "$named" ]; then name=(--name "flow for Windows, for a live install"); fi
-    flow remote "${name[@]}" --fetch "target/$W/release/flow.exe" \
-      -- sh -c "rustup target add $W && cargo build --release --locked --target $W --bin flow" &
+    if [ -n "$named" ]; then name=(--name "AgentFlow for Windows, for a live install"); fi
+    flow remote "${name[@]}" --fetch "target/$W/release/flow.exe" --fetch "target/$W/release/agentflow-builder.exe" \
+      -- sh -c "rustup target add $W && cargo build --release --locked --target $W --bin flow --bin agentflow-builder" &
     windows_pid=$!
   fi
   if [ -n "$mac_pid" ] && others Macs "$mac_pid"; then mac=1; fi
@@ -111,8 +111,8 @@ if [ -n "$mac" ]; then
     echo "warning: the server doesn't take the Mac programs; Macs get no flow of this version" >&2
 fi
 if [ -n "$windows" ]; then
-  "$HOME/.local/bin/agentflow" clients add windows-x86_64 "target/$W/release/flow.exe" ||
-    echo "warning: the server doesn't take the Windows program; Windows gets no flow of this version" >&2
+  "$HOME/.local/bin/agentflow" clients add windows-x86_64 "target/$W/release/flow.exe" "target/$W/release/agentflow-builder.exe" ||
+    echo "warning: the server doesn't take the Windows programs; Windows gets no flow of this version" >&2
 fi
 if [ -n "$darwin" ]; then
   # Written for the program just installed, and (re)started with it.

@@ -46,8 +46,16 @@ pub fn routes() -> Router<AppState> {
             "/download/macos-aarch64/agentflow-builder.sha256",
             get(|s: State<AppState>| mac(s, "agentflow-builder", true)),
         )
-        .route("/download/windows-x86_64/flow.exe", get(|s: State<AppState>| windows(s, false)))
-        .route("/download/windows-x86_64/flow.exe.sha256", get(|s: State<AppState>| windows(s, true)))
+        .route("/download/windows-x86_64/flow.exe", get(|s: State<AppState>| windows(s, "flow.exe", false)))
+        .route("/download/windows-x86_64/flow.exe.sha256", get(|s: State<AppState>| windows(s, "flow.exe", true)))
+        .route(
+            "/download/windows-x86_64/agentflow-builder.exe",
+            get(|s: State<AppState>| windows(s, "agentflow-builder.exe", false)),
+        )
+        .route(
+            "/download/windows-x86_64/agentflow-builder.exe.sha256",
+            get(|s: State<AppState>| windows(s, "agentflow-builder.exe", true)),
+        )
 }
 
 /// The `flow` program installed next to this server: public, like the install script (the
@@ -108,10 +116,10 @@ async fn mac(State(state): State<AppState>, name: &'static str, sum: bool) -> Re
     program(path, name, sum).await
 }
 
-/// `flow.exe` for Windows, or its checksum (D-334): public, and of the server's own version, too.
-async fn windows(State(state): State<AppState>, sum: bool) -> Response {
-    const FLOW: &str = "flow.exe";
-    program(crate::clients::program(&state.config, crate::clients::WINDOWS, FLOW).await, FLOW, sum).await
+/// A Windows machine's `flow.exe` or `agentflow-builder.exe`, or its checksum (D-334): public, and
+/// of the server's own version, too.
+async fn windows(State(state): State<AppState>, name: &'static str, sum: bool) -> Response {
+    program(crate::clients::program(&state.config, crate::clients::WINDOWS, name).await, name, sum).await
 }
 
 /// A program handed out, or its checksum; 404 without one.

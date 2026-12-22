@@ -81,7 +81,8 @@ jobs:
           cat ~/Library/Logs/agentflow-hands.log || true
 
   # flow on Windows (D-334): it builds, the tests named windows_ pass on the real thing, and it
-  # starts, times a command and passes on its exit code. The server and the builder don't run there.
+  # starts, times a command and passes on its exit code. So does the builder. The server doesn't run
+  # there.
   windows:
     runs-on: windows-2025
     defaults:
@@ -96,7 +97,7 @@ jobs:
         with:
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo build --locked --bin flow
+      - run: cargo build --locked --bin flow --bin agentflow-builder
       - run: cargo test --locked --lib -- windows_ --show-output
       - name: It starts and says who it is
         run: |
@@ -115,8 +116,10 @@ jobs:
         shell: powershell
         run: |
           $d = New-Item -ItemType Directory "$env:RUNNER_TEMP\www\download\windows-x86_64"
-          Copy-Item target\debug\flow.exe $d
-          (Get-FileHash $d\flow.exe).Hash.ToLower() | Set-Content $d\flow.exe.sha256
+          foreach ($p in 'flow.exe', 'agentflow-builder.exe') {
+            Copy-Item "target\debug\$p" $d
+            (Get-FileHash "$d\$p").Hash.ToLower() | Set-Content "$d\$p.sha256"
+          }
           (Get-Content -Raw packaging\install.ps1).Replace('@URL@', 'http://127.0.0.1:8123') | Set-Content "$env:RUNNER_TEMP\www\install.ps1"
           $server = Start-Process python -ArgumentList '-m', 'http.server', '8123', '--bind', '127.0.0.1', '--directory', "$env:RUNNER_TEMP\www" -PassThru
           Start-Sleep 3
@@ -127,6 +130,8 @@ jobs:
           Stop-Process $server
           & $flow --version
           if ($LASTEXITCODE -ne 0) { throw 'flow.exe does not start' }
+          & "$env:USERPROFILE\.local\bin\agentflow-builder.exe" --version
+          if ($LASTEXITCODE -ne 0) { throw 'agentflow-builder.exe does not start' }
           $path = (Get-Item HKCU:\Environment).GetValue('Path', '', 'DoNotExpandEnvironmentNames') -split ';'
           if (@($path | Where-Object { $_ -eq "$env:USERPROFILE\.local\bin" }).Count -ne 1) { throw "not once on the PATH: $path" }
           exit 0

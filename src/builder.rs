@@ -818,12 +818,16 @@ mod tests {
     #[test]
     fn a_snapshot_brings_its_links() {
         let home = tempfile::tempdir().unwrap();
-        let me = Builder::new(Config {
+        let me = Builder::new(
+            Config {
                 url: "http://127.0.0.1:9".into(),
                 name: "test".into(),
                 token_file: String::new(),
                 home: Some(home.path().to_owned()),
-            }, String::new()).unwrap();
+            },
+            String::new(),
+        )
+        .unwrap();
         // Everything is in the store already, so nothing is fetched.
         let st = me.cfg.store();
         let put = |data: &[u8]| {
@@ -907,12 +911,16 @@ mod tests {
     fn the_builders_git_runs_nothing_a_job_left() {
         use std::os::unix::fs::PermissionsExt;
         let home = tempfile::tempdir().unwrap();
-        let me = Builder::new(Config {
+        let me = Builder::new(
+            Config {
                 url: "http://127.0.0.1:9".into(),
                 name: "test".into(),
                 token_file: String::new(),
                 home: Some(home.path().to_owned()),
-            }, String::new()).unwrap();
+            },
+            String::new(),
+        )
+        .unwrap();
         let st = me.cfg.store();
         let put = |data: &[u8]| {
             let sha = crate::blobs::sha_of(data);
@@ -1033,5 +1041,135 @@ mod tests {
         assert_eq!(format!("{}{}", got[3], got[4]), wide, "cut between characters");
         assert_eq!(got[5], "\u{fffd} not utf-8");
         assert_eq!(got[6], "no newline at the end");
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    fn builder(home: &Path) -> Arc<Builder> {
+        let cfg = Config {
+            url: "http://127.0.0.1:9".into(),
+            name: "test".into(),
+            token_file: String::new(),
+            home: Some(home.to_owned()),
+        };
+        Arc::new(Builder::new(cfg, String::new()).unwrap())
+    }
+
+    /// A snapshot's files arrive as they are (Git for Windows would change line ends), with its
+    /// links, and leave with it.
+    #[test]
+    fn windows_a_snapshot_arrives_as_it_is() {
+        let home = tempfile::tempdir().unwrap();
+        let me = builder(home.path());
+        let st = me.cfg.store();
+        let put = |data: &[u8]| {
+            let sha = crate::blobs::sha_of(data);
+            st.put(&sha, &mut &data[..]).unwrap();
+            sha
+        };
+        let text = put(b"one\ntwo\n");
+        let file = |path: &str| crate::blobs::Entry { path: path.into(), sha: text.clone(), exec: false, size: 8 };
+        let link = |path: &str, target: &str| crate::blobs::Link { path: path.into(), target: target.into() };
+        let snapshot =
+            |files, links| put(&serde_json::to_vec(&Manifest { commit: String::new(), files, links }).unwrap());
+        let work = home.path().join("work");
+        let m = snapshot(
+            vec![file("README.md"), file("crates/x/a.rs")],
+            vec![link("crates/x/README.md", "../../README.md"), link("all", "crates")],
+        );
+        for _ in 0..2 {
+            sync(&me, "work", &m, "", "", "").unwrap();
+            assert_eq!(std::fs::read(work.join("crates/x/README.md")).unwrap(), b"one\ntwo\n");
+            assert_eq!(std::fs::read(work.join("all/x/a.rs")).unwrap(), b"one\ntwo\n");
+        }
+        let m = snapshot(vec![file("README.md")], vec![]);
+        sync(&me, "work", &m, "", "", "").unwrap();
+        assert!(!work.join("all").exists() && !work.join("crates").exists() && work.join("README.md").is_file());
+        assert!(work.join(".git/HEAD").is_file(), "git runs");
+    }
+
+    /// One of the server's scripts, run as it will be: (exit code, stdout, stderr).
+    async fn run(me: &Arc<Builder>, id: u64, script: &str, stream: bool) -> (i32, String, String) {
+        match sh(me, id, script, stream, if stream { 0 } else { 60 }).await.unwrap() {
+            Reply::Done { code, stdout, stderr, .. } => (code, stdout.trim().to_owned(), stderr),
+            r => panic!("{r:?}"),
+        }
+    }
+
+    fn lines(me: &Builder) -> Vec<String> {
+        let q = me.out.queue.lock().unwrap();
+        q.iter().filter_map(|r| if let Reply::Line { text, .. } = r { Some(text.clone()) } else { None }).collect()
+    }
+
+    async fn wait(until: impl Fn() -> bool) -> bool {
+        for _ in 0..300 {
+            if until() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        false
+    }
+
+    /// The server's scripts, run for real with Git's sh and the builder program (which must be
+    /// built: `cargo build --bin agentflow-builder`).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn windows_jobs_run_pause_and_stop() {
+        let home = tempfile::tempdir().unwrap();
+        let me = builder(home.path());
+        std::fs::create_dir_all(home.path().join("agentflow/p/work")).unwrap();
+        let s = crate::remote::windows_scripts;
+
+        // The machine, twice: the second time its CPU use is known.
+        let (_, text, err) = run(&me, 1, &s(0, "", "probe"), false).await;
+        let (p, c) = crate::remote::parse_probe(&text, None, 1_000);
+        assert!(p.os == "Windows" && p.threads >= 1.0 && p.mem_total_gb > 1.0, "{text}\n{err}");
+        assert!(p.mem_free_gb > 0.0 && p.mem_builds_gb > 0.0 && p.disk_free_gb > 0.0, "{text}");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let (_, text, _) = run(&me, 1, &s(0, "", "probe"), false).await;
+        let (p, _) = crate::remote::parse_probe(&text, Some(c), 2_000);
+        assert!(p.busy > 0.0 && p.busy <= p.threads, "{text}");
+        println!("{text}");
+
+        // A command as it was written, in its folder, with its exit code; no token's place in sight.
+        let odd =
+            r#"echo "a  b;/c" 'd"e' "$CARGO_BUILD_JOBS" "[$AGENTFLOW_BUILDER_TOKEN_FILE]"; pwd; cmd //c "exit 3""#;
+        let (code, _, err) = run(&me, 3, &s(3, odd, "run"), true).await;
+        let said = lines(&me);
+        assert_eq!((code, said[0].as_str()), (3, r#"a  b;/c d"e 2 []"#), "{said:?} {err}");
+        assert!(said[1].ends_with("/agentflow/p/work"), "{said:?}");
+
+        // More memory than its limit (1 GB) isn't given.
+        let big = "powershell -NoProfile -Command '$a = New-Object byte[] 1600000000; echo got-it'";
+        run(&me, 4, &s(4, big, "run"), true).await;
+        assert!(!lines(&me).iter().any(|l| l == "got-it"), "{:?}", lines(&me));
+
+        // A job with children counts; paused, it stands still; stopped, nothing of it is left.
+        let file = home.path().join("agentflow/p/work/n");
+        let count = "(while :; do echo x >> n; sleep 0.1; done) & ping -n 600 127.0.0.1 > /dev/null; wait";
+        let (me2, script) = (me.clone(), s(7, count, "run"));
+        let job = tokio::spawn(async move { run(&me2, 7, &script, true).await });
+        let size = || file.metadata().map(|m| m.len()).unwrap_or(0);
+        assert!(wait(|| size() > 6).await, "it counts: {:?}", lines(&me));
+        assert_eq!(run(&me, 8, &s(7, "", "state"), false).await.1, "streaming");
+        assert_eq!(run(&me, 8, &s(7, "", "pause"), false).await.0, 0);
+        let paused = size();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(size(), paused, "paused");
+        assert_eq!(run(&me, 8, &s(7, "", "resume"), false).await.0, 0);
+        assert!(wait(|| size() > paused).await, "it goes on");
+        let (code, _, err) = run(&me, 8, &s(7, "", "stop"), false).await;
+        assert_eq!(code, 0, "{err}");
+        assert_ne!(tokio::time::timeout(Duration::from_secs(20), job).await.unwrap().unwrap().0, 0);
+        let stopped = size();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(size(), stopped, "nothing of it runs");
+        assert_eq!(run(&me, 8, &s(7, "", "state"), false).await.1, "gone");
+        assert_eq!(run(&me, 8, &s(7, "", "stop"), false).await.0, 0, "stopping an ended job succeeds");
+        assert_ne!(run(&me, 8, &s(7, "", "pause"), false).await.0, 0);
+        assert!(wait(|| me.builds.0.processes().unwrap().is_empty()).await, "{:?}", me.builds.0.processes());
     }
 }

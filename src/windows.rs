@@ -147,7 +147,11 @@ impl Job {
                 let Some(p) = process(pid, PROCESS_SUSPEND_RESUME) else { continue };
                 // SAFETY: the handle is open, with the right the calls need.
                 unsafe {
-                    if on { NtSuspendProcess(p.as_raw_handle()) } else { NtResumeProcess(p.as_raw_handle()) };
+                    if on {
+                        NtSuspendProcess(p.as_raw_handle())
+                    } else {
+                        NtResumeProcess(p.as_raw_handle())
+                    };
                 }
             }
         }

@@ -889,6 +889,8 @@ const ROUTES: &[(&str, &str, Rule, Rule, Rule)] = &[
     ("GET", "/install.ps1", Yes, Any, Any),
     ("GET", "/download/windows-x86_64/flow.exe", Yes, Any, Any),
     ("GET", "/download/windows-x86_64/flow.exe.sha256", Yes, Any, Any),
+    ("GET", "/download/windows-x86_64/agentflow-builder.exe", Yes, Any, Any),
+    ("GET", "/download/windows-x86_64/agentflow-builder.exe.sha256", Yes, Any, Any),
     ("GET", "/download/macos-aarch64/flow", Yes, Any, Any),
     ("GET", "/download/macos-aarch64/flow.sha256", Yes, Any, Any),
     ("GET", "/download/macos-aarch64/agentflow-builder", Yes, Any, Any),

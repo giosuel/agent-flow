@@ -122,7 +122,7 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
-  # flow for Windows (D-334), on Windows itself with MSVC. A server of this version takes it from
+  # flow and agentflow-builder for Windows (D-334), on Windows itself with MSVC. A server of this version takes it from
   # this tarball for the Windows machines it serves (src/clients.rs).
   windows:
     runs-on: windows-2025
@@ -142,7 +142,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: false
-      - run: cargo build --release --locked --bin flow
+      - run: cargo build --release --locked --bin flow --bin agentflow-builder
         env:
           # The C runtime inside: a machine without Visual C++'s redistributable runs it too.
           RUSTFLAGS: -C target-feature=+crt-static
@@ -154,7 +154,7 @@ jobs:
           grep -qF " $VERSION" version.txt || { echo "::error::flow.exe isn't $VERSION"; exit 1; }
           name="agentflow-${VERSION}-windows-x86_64"
           mkdir -p dist "$name"
-          cp target/release/flow.exe LICENSE README.md "$name/"
+          cp target/release/flow.exe target/release/agentflow-builder.exe LICENSE README.md "$name/"
           tar -czf "dist/$name.tar.gz" "$name"
           tar -tzf "dist/$name.tar.gz"
       - uses: actions/upload-artifact@v4
