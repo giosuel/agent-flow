@@ -402,8 +402,7 @@ mod tests {
         assert_eq!(v["oauthAccount"]["x"], 1);
         assert!(v["projects"]["/other"]["allowedTools"].is_array());
         assert_eq!(v["projects"]["/var/lib/agentflow/consultant"]["hasTrustDialogAccepted"], true);
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(crate::sys::mode(&std::fs::metadata(&file).unwrap()).is_none_or(|m| m == 0o600));
         std::fs::write(&file, "{ broken").unwrap();
         assert!(trust_in(&file, folder).is_err(), "a file it can't read stays as it is");
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "{ broken");

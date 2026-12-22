@@ -174,8 +174,7 @@ mod tests {
             let secret = std::fs::read_to_string(&path)?.trim().to_owned();
             assert!(auth::token_actor(c, &old_secret, "x").await?.is_none());
             assert_eq!(auth::token_actor(c, &secret, "x").await?.unwrap().project(), Some("vinculum"));
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(std::fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
+            assert!(crate::sys::mode(&std::fs::metadata(&path)?).is_none_or(|m| m == 0o600));
 
             let (dev, _) = auth::create_token(c, TokenKind::Device, "laptop", None).await?;
             assert!(rotate(c, dev, dir.path(), &auth::Actor::System("test")).await.is_err());

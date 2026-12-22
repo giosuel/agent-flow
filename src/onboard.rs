@@ -962,18 +962,18 @@ mod tests {
     /// 08-12: rewriting the files keeps their mode.
     #[test]
     fn rewritten_settings_keep_their_mode() {
-        use std::os::unix::fs::PermissionsExt;
         let home = tempfile::tempdir().unwrap();
         let folder = home.path().join("x");
         std::fs::create_dir_all(folder.join(".claude")).unwrap();
         let files = [folder.join(".mcp.json"), settings_path(&folder)];
         for f in &files {
             std::fs::write(f, "{}").unwrap();
-            std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o600)).unwrap();
+            crate::sys::set_mode(f, 0o600).unwrap();
         }
         write_setup(&folder, &home.path().join("t.token"), "X", "https://f").unwrap();
         for f in &files {
-            assert_eq!(std::fs::metadata(f).unwrap().permissions().mode() & 0o777, 0o600, "{}", f.display());
+            let mode = crate::sys::mode(&std::fs::metadata(f).unwrap());
+            assert!(mode.is_none_or(|m| m == 0o600), "{}", f.display());
         }
     }
 
@@ -1032,6 +1032,7 @@ mod tests {
         assert!(check(&mut p, &taken).unwrap_err().to_string().contains("token"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn links_are_refused() {
         let home = crate::util::home_dir();

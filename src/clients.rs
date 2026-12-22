@@ -409,8 +409,7 @@ mod tests {
         assert_eq!(add_of(&c, "1.0", MAC, &[flow, builder], false).unwrap(), ["flow", "agentflow-builder"]);
         let got = local_of(&c, "1.0", MAC, "flow").unwrap();
         assert_eq!(std::fs::read(&got).unwrap(), mac_program("1.0"));
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(std::fs::metadata(&got).unwrap().permissions().mode() & 0o777, 0o755);
+        assert!(crate::sys::mode(&std::fs::metadata(&got).unwrap()).is_none_or(|m| m == 0o755));
         assert!(local_of(&c, "1.0", MAC, "agentflow-builder").is_some());
         assert!(local_of(&c, "1.1", MAC, "flow").is_none(), "another version has none");
         assert!(local_of(&c, "1.0", MAC, "agentflow").is_none());

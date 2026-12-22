@@ -320,7 +320,7 @@ pub async fn test_link(state: &AppState, req: serde_json::Value) -> anyhow::Resu
     answer(state, &req).await
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

@@ -745,7 +745,7 @@ fn upload(me: &Builder, job: i64, from: &str, name: &str) -> anyhow::Result<()> 
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

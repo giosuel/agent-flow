@@ -311,7 +311,30 @@ mod tests {
         assert!(cache_tempfile().unwrap().path().starts_with(crate::util::expand_home("~/.cache/agentflow")));
     }
 
+    /// Windows has no executable bit: there git's own is used, so scripts still run on the builder.
+    #[test]
+    fn windows_too_an_executable_file_stays_one() {
+        assert_eq!(staged_executable("100755 ab12 0\tscripts/my run.sh"), Some("scripts/my run.sh"));
+        assert_eq!(staged_executable("100644 ab12 0\tREADME.md"), None);
+        let d = tempfile::tempdir().unwrap();
+        let git = |a: &[&str]| std::process::Command::new("git").arg("-C").arg(d.path()).args(a).output().unwrap();
+        git(&["init", "-q"]);
+        std::fs::create_dir(d.path().join("sub")).unwrap();
+        for f in ["run.sh", "sub/plain"] {
+            std::fs::write(d.path().join(f), "x").unwrap();
+        }
+        crate::sys::set_mode(&d.path().join("run.sh"), 0o755).unwrap();
+        git(&["add", "."]);
+        git(&["update-index", "--chmod=+x", "run.sh"]);
+        let m = manifest_with(d.path(), &d.path().join(".git/hashes.json")).unwrap();
+        let got: Vec<(&str, bool)> = m.files.iter().map(|e| (e.path.as_str(), e.exec)).collect();
+        assert_eq!(got, [("run.sh", true), ("sub/plain", false)]);
+        assert_eq!(top_of(&d.path().join("sub")).unwrap().1, "sub");
+        assert_eq!(top_of(d.path()).unwrap().1, "");
+    }
+
     /// T-184: a link git tracks belongs to the snapshot.
+    #[cfg(unix)]
     #[test]
     fn tracked_links_are_in_the_snapshot() {
         let d = tempfile::tempdir().unwrap();

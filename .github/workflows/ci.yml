@@ -72,6 +72,9 @@ jobs:
           target/debug/flow.exe --version
           target/debug/flow.exe status 2>&1 | tee status.txt || true
           grep -q "flow connect" status.txt
+      - name: It speaks HTTPS with Windows' own certificates
+        # GitHub has no such download: its 404 shows that the connection itself worked.
+        run: AGENTFLOW_URL=https://github.com target/debug/flow.exe update 2>&1 | tee /dev/stderr | grep -q "no flow of its version"
       - run: cargo test --locked --test serve
       # A Mac's system install for real (D-328): the runner has sudo without a password, so setup
       # makes the user agentflow with dscl and starts its LaunchDaemon, the helper starts as the

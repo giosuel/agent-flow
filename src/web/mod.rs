@@ -909,5 +909,5 @@ impl IntoResponse for AppError {
 
 pub type AppResult<T> = Result<T, AppError>;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;

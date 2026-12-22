@@ -809,8 +809,7 @@ mod tests {
             ),
         )
         .unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::sys::set_mode(&gh, 0o755).unwrap();
         let out = std::process::Command::new("bash")
             .arg("-c")
             .arg(&cmd)
