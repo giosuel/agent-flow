@@ -460,7 +460,7 @@ a.chip.link:hover { color: var(--ink); box-shadow: inset 0 0 0 1px var(--border)
    muted; rows ruled with --line2; cells 12/16 (8 when .dense); numbers right and tabular (.n on a
    cell, or .nums for every cell after the first); a row's own header th[scope=row]; totals in the
    foot; the row under the pointer lit. Sorting: table.html th()/ch() and app.js. (N-20 §3) */
-.table-wrap { overflow-x: auto; }
+.table-wrap { overflow-x: auto; position: relative; }
 .table { width: 100%; border-collapse: collapse; font-size: var(--fs-sm); }
 .table th, .grid-head { font-size: var(--fs-label); font-weight: 600; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }
 .table th { text-align: left; padding: 0 var(--sp-4) 10px; white-space: nowrap; vertical-align: bottom; }
