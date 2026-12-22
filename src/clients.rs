@@ -1,5 +1,5 @@
 //! The programs a server hands out for another system than its own (D-328): `flow` and
-//! `agentflow-builder` for Macs with Apple silicon, and `flow.exe` for Windows (D-334), which the
+//! `agentflow-builder` for Macs with Apple silicon and for Windows (D-334), which the
 //! install scripts and `flow update` fetch from `/download/<platform>/…`. They come to the server,
 //! into `<data_dir>/clients/<version>/<platform>/`, in one of two ways:
 //!
@@ -28,7 +28,8 @@ pub const MAC: &str = "macos-aarch64";
 pub const WINDOWS: &str = "windows-x86_64";
 
 /// The programs each platform gets, `flow` first.
-const PLATFORMS: [(&str, &[&str]); 2] = [(MAC, &["flow", "agentflow-builder"]), (WINDOWS, &["flow.exe"])];
+const PLATFORMS: [(&str, &[&str]); 2] =
+    [(MAC, &["flow", "agentflow-builder"]), (WINDOWS, &["flow.exe", "agentflow-builder.exe"])];
 
 /// The programs handed out for `platform`; none for one that isn't known.
 pub fn programs(platform: &str) -> &'static [&'static str] {
@@ -416,7 +417,7 @@ mod tests {
         assert!(!dir(&c, "0.9", MAC).exists(), "the old version's are gone");
     }
 
-    /// D-334: Windows gets flow.exe only, and only a program for x86-64 Windows.
+    /// D-334: Windows gets its own two programs, and only a program for x86-64 Windows.
     #[test]
     fn windows_gets_its_flow_exe() {
         let data = tempfile::tempdir().unwrap();

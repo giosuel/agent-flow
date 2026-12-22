@@ -264,7 +264,8 @@ enum BuilderCommand {
         name: Option<String>,
     },
     /// Make this machine a builder: asks whether it gets a user of its own (recommended), its
-    /// name, and your approval in the browser; then starts its service.
+    /// name, and your approval in the browser; then starts its service. On Windows it always gets an
+    /// account of its own, and the terminal must be an administrator's.
     Add {
         /// Its name (default: this machine's hostname; asked for when there's a terminal).
         #[arg(long)]

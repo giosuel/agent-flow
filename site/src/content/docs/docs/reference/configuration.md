@@ -86,7 +86,7 @@ reveal them. Without them, `gh` uses the login of the user it runs as.
 | `handbook/` | The handbook's files as plain files. |
 | `outgoing/` | AgentFlow's own repositories for contributions. |
 | `blobs/` | Files `flow remote` sent, by their content. |
-| `clients/<version>/macos-aarch64/` | `flow` and `agentflow-builder` for Macs, of the server's version: from `agentflow clients add` or its release. |
+| `clients/<version>/<platform>/` | `flow` and `agentflow-builder` for Macs and Windows, of the server's version: from `agentflow clients add` or its release. |
 | `vapid.key` | The server's key for signing push messages. |
 | `secret.key` | The key the GitHub tokens are encrypted with. Back it up apart from the rest. |
 

@@ -49,6 +49,21 @@ cargo install --locked --git https://github.com/giosuel/agent-flow --bin flow --
 flow connect https://flow.example
 ```
 
+On Windows, install [Git for Windows](https://git-scm.com/downloads/win) first (its shell runs the
+builder's scripts), then, in a terminal started with "Run as administrator":
+
+```powershell
+irm https://flow.example/install.ps1 | iex
+flow builder add
+```
+
+The builder is a Windows service there, always with an account of its own that has no password and
+can't read your files. It runs from boot with nobody logged in. Its config and log are in
+`C:\ProgramData\agentflow-builder`, its work folders in
+`C:\Windows\ServiceProfiles\agentflow-builder`. `flow builder add` also lets programs make links
+without an administrator (developer mode's setting) and turns on long paths, both for the whole
+machine. Run the install command again to update it.
+
 Each project picks the build servers its agent may use in its own Settings: any number, say a
 Linux machine and a Mac, and the one a job goes to without `--server`. Its agent may use only
 those; `flow remote --server` naming any other is refused. Under Settings › Build servers, each
@@ -69,6 +84,11 @@ without any builds where its agent is.
   builder's token from it, and pauses when memory runs short. macOS can't cap a job's memory, so
   that pause is the only limit there. A job that starts a sandbox of its own (Swift packages'
   manifests, Bazel) fails inside it: `swift build --disable-sandbox` builds without one.
+- On Windows, a job's command runs in Git's shell and in a job object of its own, with a memory
+  limit and at a lower priority; stopping it ends everything it started, at once. A job runs without
+  a desktop, so a test that needs to see or click a real window doesn't work there. Jobs can read the
+  builder's token on Windows, and each says so in its output: add only a builder there whose projects
+  you trust.
 - A job keeps running when the network drops; its output and end are sent when the builder is
   back. `flow remote --cancel 338`, or Ctrl-C, stops it with all its processes.
 - Output streams to the agent and the job's page; the Log gets the job's start and end, with its

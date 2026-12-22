@@ -57,6 +57,8 @@ pub fn is_public(path: &str) -> bool {
             | "/download/macos-aarch64/agentflow-builder.sha256"
             | "/download/windows-x86_64/flow.exe"
             | "/download/windows-x86_64/flow.exe.sha256"
+            | "/download/windows-x86_64/agentflow-builder.exe"
+            | "/download/windows-x86_64/agentflow-builder.exe.sha256"
     )
 }
 

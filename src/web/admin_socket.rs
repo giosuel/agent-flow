@@ -315,7 +315,7 @@ pub async fn first_start_link(state: &AppState) {
 }
 
 /// A setup, invite or device link, as `flow server …` would get it (tests).
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub async fn test_link(state: &AppState, req: serde_json::Value) -> anyhow::Result<serde_json::Value> {
     answer(state, &req).await
 }
