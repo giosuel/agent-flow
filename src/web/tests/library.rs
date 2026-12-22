@@ -463,3 +463,13 @@ fn only_the_picked_option_is_filled() {
         assert!(!css.contains(".choice.rec"), "{f} styles the recommended option");
     }
 }
+
+/// A long name without spaces (a test's, a path) breaks inside its card, on every page: the rule is
+/// the page's own, so nothing has to remember it (the owner, 2026-12-22, task cards on the board).
+#[test]
+fn long_words_break_on_every_page() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let ui = std::fs::read_to_string(root.join("static/ui.css")).unwrap();
+    let body = ui.split("\nbody {").nth(1).and_then(|b| b.split('}').next()).expect("ui.css styles the body");
+    assert!(body.contains("overflow-wrap: break-word;"), "{body}");
+}

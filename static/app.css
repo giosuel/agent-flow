@@ -256,7 +256,7 @@ ol.history { padding-left: 0; list-style: none; font-size: var(--fs-sm); color: 
 /* A planned release's trash (prs::drop_release): at the end of its tag line, and of the overview card's line. */
 .rel-drop { margin-left: auto; }
 .rel-line { align-items: center; }
-.rel-line p { margin: 0; }
+.rel-line p { margin: 0; min-width: 0; }
 .rel-tags .rel-tag { flex: none; width: 128px; color: var(--accent-ink); text-decoration: none; font-size: var(--fs-sub); }
 .rel-tags .ttl span, .rel-tags .ttl a { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--ink2); }
 .rel-tags .ttl a { text-decoration: none; }
@@ -1652,7 +1652,7 @@ ol.lrows { padding: 0; margin: 0; list-style: none; gap: 0; }
 .eb .eb-what .mono { display: block; }
 .eb th.eb-run { text-align: right; }
 .bn-run .dl-name { display: flex; flex-direction: column; gap: 2px; }
-.eb td.eb-what { white-space: normal; min-width: 280px; }
+.eb td.eb-what { white-space: normal; min-width: 280px; overflow-wrap: anywhere; }
 .eb-acts { display: flex; align-items: center; gap: 8px; justify-content: flex-end; }
 .eb-acts .copy-wrap .cmd, .eb-acts .cmd { padding-top: 6px; padding-bottom: 6px; white-space: pre; }
 @media (max-width: 1100px) {

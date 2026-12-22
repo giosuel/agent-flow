@@ -62,7 +62,9 @@
 /* ---------------------------------------------------------------- Base */
 * { box-sizing: border-box; }
 html { -webkit-text-size-adjust: 100%; }
-body { margin: 0; background-color: var(--ground); background-image: linear-gradient(to right, var(--grid-line) 1px, transparent 1px), linear-gradient(to bottom, var(--grid-line) 1px, transparent 1px); background-size: var(--grid-size) var(--grid-size); color: var(--ink); font: var(--fs-body)/1.5 var(--sans); min-height: 100vh; display: flex; flex-direction: column; }
+body { margin: 0; background-color: var(--ground); background-image: linear-gradient(to right, var(--grid-line) 1px, transparent 1px), linear-gradient(to bottom, var(--grid-line) 1px, transparent 1px); background-size: var(--grid-size) var(--grid-size); color: var(--ink); font: var(--fs-body)/1.5 var(--sans); min-height: 100vh; display: flex; flex-direction: column;
+  /* A long name without spaces (a test's, a path) breaks instead of running out of its box. */
+  overflow-wrap: break-word; }
 a { color: var(--accent); }
 a:hover { color: var(--accent-ink); }
 h1, h2, h3 { margin: 0; font-weight: 600; }
@@ -458,7 +460,7 @@ a.chip.link:hover { color: var(--ink); box-shadow: inset 0 0 0 1px var(--border)
    muted; rows ruled with --line2; cells 12/16 (8 when .dense); numbers right and tabular (.n on a
    cell, or .nums for every cell after the first); a row's own header th[scope=row]; totals in the
    foot; the row under the pointer lit. Sorting: table.html th()/ch() and app.js. (N-20 §3) */
-.table-wrap { overflow-x: auto; }
+.table-wrap { overflow-x: auto; position: relative; }
 .table { width: 100%; border-collapse: collapse; font-size: var(--fs-sm); }
 .table th, .grid-head { font-size: var(--fs-label); font-weight: 600; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }
 .table th { text-align: left; padding: 0 var(--sp-4) 10px; white-space: nowrap; vertical-align: bottom; }
