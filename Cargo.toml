@@ -59,7 +59,7 @@ webauthn-rs = { version = "0.6", features = ["danger-allow-state-serialisation"]
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs", "net", "process", "termios"] }
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_JobObjects", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_JobObjects", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_Services", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 
 # A Mac's peer credentials, process table, load and memory (src/macos.rs), where Linux has /proc.
 [target.'cfg(target_os = "macos")'.dependencies]

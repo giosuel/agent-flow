@@ -70,3 +70,6 @@ pub mod waiting;
 pub mod web;
 #[cfg(windows)]
 pub mod windows;
+#[cfg(windows)]
+pub mod windows_builder;
+pub mod winservice;

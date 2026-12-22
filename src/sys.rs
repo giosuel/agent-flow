@@ -123,6 +123,40 @@ pub fn uid() -> u32 {
     0
 }
 
+/// Whether this program may administer the machine: root, or an administrator's elevated terminal
+/// on Windows.
+pub fn elevated() -> bool {
+    #[cfg(unix)]
+    return rustix::process::geteuid().is_root();
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+        let mut token = std::ptr::null_mut();
+        let mut e = TOKEN_ELEVATION { TokenIsElevated: 0 };
+        let mut size = 0;
+        // SAFETY: the token is owned once it's there; the buffer is the type the class writes.
+        unsafe {
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+                return false;
+            }
+            let token = OwnedHandle::from_raw_handle(token);
+            let (to, len) = ((&raw mut e).cast(), size_of_val(&e) as u32);
+            GetTokenInformation(token.as_raw_handle(), TokenElevation, to, len, &mut size) != 0
+                && e.TokenIsElevated != 0
+        }
+    }
+}
+
+/// Removes a link: on Windows one to a folder is removed as a folder.
+pub fn remove_link(link: &Path) -> io::Result<()> {
+    let r = std::fs::remove_file(link);
+    #[cfg(windows)]
+    let r = r.or_else(|_| std::fs::remove_dir(link));
+    r
+}
+
 /// Makes a command go on by itself: whatever ends this process's session or group leaves it alone.
 pub fn detach(cmd: &mut Command) {
     #[cfg(unix)]

@@ -106,12 +106,35 @@ struct Builder {
     out: Outbox,
     /// Streamed scripts that can be stopped, by request id.
     kills: Mutex<HashMap<u64, tokio::sync::oneshot::Sender<()>>>,
+    /// On Windows, everything it starts, and its name: it ends with the builder.
+    #[cfg(windows)]
+    builds: (crate::windows::Job, String),
+}
+
+impl Builder {
+    fn new(cfg: Config, token: String) -> anyhow::Result<Self> {
+        Ok(Builder {
+            cfg,
+            token,
+            out: Outbox::default(),
+            kills: Mutex::new(HashMap::new()),
+            #[cfg(windows)]
+            builds: {
+                static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let name = format!("af-builds-{}-{n}", std::process::id());
+                let job = crate::windows::Job::new(Some(&name))?;
+                job.limit(None)?;
+                (job, name)
+            },
+        })
+    }
 }
 
 /// Runs forever: connect, serve, reconnect with a growing pause.
 pub async fn run(cfg: Config) -> anyhow::Result<()> {
     let token = cfg.token()?;
-    let me = Arc::new(Builder { cfg, token, out: Outbox::default(), kills: Mutex::new(HashMap::new()) });
+    let me = Arc::new(Builder::new(cfg, token)?);
     // Blobs no snapshot used for two weeks go (checked daily).
     let gc_cfg = me.cfg.clone();
     tokio::spawn(async move {
@@ -288,7 +311,17 @@ async fn next_line<R: tokio::io::AsyncBufRead + Unpin>(
 }
 
 async fn sh(me: &Arc<Builder>, id: u64, script: &str, stream: bool, timeout_s: u64) -> anyhow::Result<Reply> {
+    #[cfg(not(windows))]
     let mut cmd = tokio::process::Command::new("sh");
+    // Git's, on Windows, where the server's scripts call this program for what systemd does on
+    // Linux (`windows_builder`).
+    #[cfg(windows)]
+    let mut cmd = {
+        use crate::windows_builder as w;
+        let mut c = tokio::process::Command::from(w::shell()?);
+        c.env(w::BUILDS, &me.builds.1).env(w::PROGRAM, builder_program()?);
+        c
+    };
     // On a Mac every script leads a process group of its own: a job's is how the server pauses
     // and stops it there (`remote::job_script_mac`), as a systemd unit is on Linux.
     #[cfg(target_os = "macos")]
@@ -305,12 +338,25 @@ async fn sh(me: &Arc<Builder>, id: u64, script: &str, stream: bool, timeout_s: u
         .kill_on_drop(true);
     // In a test's home, its stand-ins for systemd come first. (Not in a real one: scripts run
     // with the builder's token in reach, and jobs write to the home's folders.)
-    if let Some(home) = &me.cfg.home {
+    if let Some(home) = &me.cfg.home
+        && cfg!(unix)
+    {
         let mut path = vec![home.join(".local/bin")];
         path.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
         cmd.env("PATH", std::env::join_paths(path)?);
     }
     let mut child = cmd.spawn().context("starting sh")?;
+    // Before it gets its script, so nothing it starts is outside. Its own job object ends what is
+    // left of it when this function is over (Windows ends no process with its parent).
+    #[cfg(windows)]
+    let _own = {
+        let h = child.raw_handle().context("sh ended at once")?;
+        me.builds.0.add(h).context("sh's job object")?;
+        let own = crate::windows::Job::new(None)?;
+        own.limit(None)?;
+        own.add(h).context("sh's own job object")?;
+        own
+    };
     let mut stdin = child.stdin.take().context("stdin")?;
     stdin.write_all(script.as_bytes()).await?;
     drop(stdin);
@@ -382,6 +428,17 @@ async fn sh(me: &Arc<Builder>, id: u64, script: &str, stream: bool, timeout_s: u
     })
 }
 
+/// This program, for the scripts; in a test the one cargo built next to it.
+#[cfg(windows)]
+fn builder_program() -> anyhow::Result<PathBuf> {
+    let me = std::env::current_exe()?;
+    if cfg!(test) {
+        let dir = me.ancestors().nth(2).context("the target folder")?;
+        return Ok(dir.join("agentflow-builder.exe"));
+    }
+    Ok(me)
+}
+
 /// A folder under the builder's home, from the server: relative and plain.
 fn under_home(me: &Builder, rel: &str) -> anyhow::Result<PathBuf> {
     let r = crate::builds::safe_relative(Path::new(rel))
@@ -441,6 +498,10 @@ fn git_at(repo: &Path) -> std::process::Command {
         "submodule.recurse=false",
     ] {
         c.args(["-c", set]);
+    }
+    // Git for Windows changes line ends unless told not to; the files are the agent's own.
+    if cfg!(windows) {
+        c.args(["-c", "core.autocrlf=false", "-c", "core.longpaths=true"]);
     }
     c.arg("-C").arg(repo);
     c
@@ -572,7 +633,7 @@ fn sync(
             && now.get(path) != Some(was)
             && p.symlink_metadata().is_ok_and(|md| md.file_type().is_symlink())
         {
-            let _ = std::fs::remove_file(&p);
+            let _ = crate::sys::remove_link(&p);
         }
     }
     for e in &m.files {
@@ -623,6 +684,7 @@ fn sync(
     std::fs::write(&state_file, serde_json::to_vec(&now)?)?;
     for l in &m.links {
         let target = dir.join(&l.path);
+        // (Windows writes it with backslashes; a path compares by its parts there.)
         if std::fs::read_link(&target).is_ok_and(|t| t == Path::new(&l.target)) {
             continue;
         }
@@ -640,7 +702,7 @@ fn sync(
             // A folder of the same name: only an empty one gives way (builds stay).
             Ok(md) if md.is_dir() => std::fs::remove_dir(&target)
                 .with_context(|| format!("{} is a folder here, and a link in the snapshot", l.path))?,
-            Ok(_) => std::fs::remove_file(&target)?,
+            Ok(_) => crate::sys::remove_link(&target)?,
             Err(_) => {}
         }
         crate::sys::symlink(&l.target, &target).with_context(|| format!("making the link {}", l.path))?;
@@ -660,7 +722,10 @@ fn sync(
         }
         cleaned.extend(plain_git_config(&sh));
         let alternates = dir.join(".git/objects/info/alternates");
-        let objects = sh.join("objects").display().to_string();
+        let mut objects = sh.join("objects").display().to_string();
+        if cfg!(windows) {
+            objects = objects.replace('\\', "/");
+        }
         if !std::fs::read_to_string(&alternates).unwrap_or_default().lines().any(|l| l == objects) {
             std::fs::create_dir_all(alternates.parent().context("objects/info")?)?;
             use std::io::Write;
@@ -753,17 +818,12 @@ mod tests {
     #[test]
     fn a_snapshot_brings_its_links() {
         let home = tempfile::tempdir().unwrap();
-        let me = Builder {
-            cfg: Config {
+        let me = Builder::new(Config {
                 url: "http://127.0.0.1:9".into(),
                 name: "test".into(),
                 token_file: String::new(),
                 home: Some(home.path().to_owned()),
-            },
-            token: String::new(),
-            out: Outbox::default(),
-            kills: Mutex::new(HashMap::new()),
-        };
+            }, String::new()).unwrap();
         // Everything is in the store already, so nothing is fetched.
         let st = me.cfg.store();
         let put = |data: &[u8]| {
@@ -847,17 +907,12 @@ mod tests {
     fn the_builders_git_runs_nothing_a_job_left() {
         use std::os::unix::fs::PermissionsExt;
         let home = tempfile::tempdir().unwrap();
-        let me = Builder {
-            cfg: Config {
+        let me = Builder::new(Config {
                 url: "http://127.0.0.1:9".into(),
                 name: "test".into(),
                 token_file: String::new(),
                 home: Some(home.path().to_owned()),
-            },
-            token: String::new(),
-            out: Outbox::default(),
-            kills: Mutex::new(HashMap::new()),
-        };
+            }, String::new()).unwrap();
         let st = me.cfg.store();
         let put = |data: &[u8]| {
             let sha = crate::blobs::sha_of(data);

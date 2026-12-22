@@ -55,12 +55,15 @@ pub fn snapshot() -> Snapshot {
 }
 
 /// This machine's threads and memory in GB (one decimal), for a builder's starting limits and
-/// the server's page: from /proc/meminfo on Linux, sysctl's hw.memsize on a Mac.
+/// the server's page: from /proc/meminfo on Linux, sysctl's hw.memsize on a Mac,
+/// GlobalMemoryStatusEx on Windows.
 pub fn threads_and_memory() -> (u64, f64) {
     let threads = std::thread::available_parallelism().map(|n| n.get() as u64).unwrap_or(1);
     #[cfg(target_os = "macos")]
     let bytes = crate::macos::memory_total().map(|b| b as f64);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    let bytes = crate::windows::memory().ok().map(|(total, _)| total as f64);
+    #[cfg(not(any(target_os = "macos", windows)))]
     let bytes = std::fs::read_to_string("/proc/meminfo").ok().and_then(|t| {
         t.lines()
             .find(|l| l.starts_with("MemTotal:"))
