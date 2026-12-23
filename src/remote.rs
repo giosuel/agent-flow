@@ -1539,12 +1539,17 @@ async fn flush(state: &crate::web::AppState, job: &Job, out: &mut Out) {
 }
 
 /// What `sync` did.
+#[derive(Default)]
 struct Synced {
     sha: String,
     changed: usize,
     sent: i64,
     /// Git settings a job had left in the work folder, which the builder took out.
     cleaned: Vec<String>,
+    /// How many source files an earlier job had changed or deleted there, which the builder put
+    /// back, and the first few of them.
+    put_back: usize,
+    put_back_named: Vec<String>,
 }
 
 async fn run_job(state: crate::web::AppState, server: BuildServer, job: Job, threads: i64, probe: Probe) {
@@ -1836,11 +1841,7 @@ async fn run_started(
         )))
         .await;
     }
-    let synced = if job.setup {
-        Ok(Synced { sha: String::new(), changed: 0, sent: 0, cleaned: Vec::new() })
-    } else {
-        daemon_sync(&server, &job).await
-    };
+    let synced = if job.setup { Ok(Synced::default()) } else { daemon_sync(&server, &job).await };
     let synced = match synced {
         Ok(s) => s,
         Err(e) => {
@@ -1864,6 +1865,17 @@ async fn run_started(
         out.line(&note(&format!(
             "took git settings a job had left out of the work folder's config (the builder's own git doesn't run with them): {}",
             synced.cleaned.join(", ")
+        )))
+        .await;
+    }
+    if synced.put_back > 0 {
+        let more = synced.put_back.saturating_sub(synced.put_back_named.len());
+        out.line(&note(&format!(
+            "put back {} source file{} an earlier job had changed or deleted here: {}{}",
+            synced.put_back,
+            if synced.put_back == 1 { "" } else { "s" },
+            synced.put_back_named.join(", "),
+            if more > 0 { format!(" and {more} more") } else { String::new() }
         )))
         .await;
     }
@@ -2264,6 +2276,9 @@ async fn daemon_sync(server: &BuildServer, job: &Job) -> anyhow::Result<Synced> 
         bail!("{}", stderr.trim().lines().last().unwrap_or("the sync failed"));
     }
     let v: serde_json::Value = serde_json::from_str(&stdout).context("the builder's sync report")?;
+    let texts = |key: &str| -> Vec<String> {
+        v[key].as_array().map(|a| a.iter().filter_map(|k| k.as_str().map(str::to_owned)).collect()).unwrap_or_default()
+    };
     Ok(Synced {
         // Only a commit git there really has: the next bundle starts from it.
         sha: if v["git"].as_bool().unwrap_or(false) {
@@ -2273,10 +2288,10 @@ async fn daemon_sync(server: &BuildServer, job: &Job) -> anyhow::Result<Synced> 
         },
         changed: v["changed"].as_u64().unwrap_or(0) as usize,
         sent: v["received"].as_i64().unwrap_or(0),
-        cleaned: v["cleaned"]
-            .as_array()
-            .map(|a| a.iter().filter_map(|k| k.as_str().map(str::to_owned)).collect())
-            .unwrap_or_default(),
+        cleaned: texts("cleaned"),
+        // (Nothing from a builder from before it.)
+        put_back: v["put_back"].as_u64().unwrap_or(0) as usize,
+        put_back_named: texts("put_back_named"),
     })
 }
 
