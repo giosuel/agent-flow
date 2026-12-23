@@ -354,3 +354,79 @@ async fn the_live_log_stops_for_a_removed_person() {
     }
     assert!(!got.contains("probe after removal"), "a removed person still got: {got}");
 }
+
+/// The owner, 2026-12-23 (D-337): "in this log view, we don't really see any data or specifics",
+/// "and also for targets, lets make them into a link so i can click it".
+#[tokio::test]
+async fn an_open_entry_shows_what_was_sent_and_what_changed() {
+    let s = TestServer::start().await;
+    let token = s.token(TokenKind::Project, Some("lumen")).await;
+    let session = mcp_session(&s, &token).await;
+    let call = async |name: &str, args: Value| {
+        // (Changes are told apart by the millisecond.)
+        tokio::time::sleep(std::time::Duration::from_millis(3)).await;
+        mcp_tool(&s, &token, &session, name, args).await
+    };
+    assert!(call("add_milestone", json!({"name": "M1", "title": "Lamps"})).await.0);
+    let secret = crate::util::new_secret("af_prj_");
+    let (ok, r) = call(
+        "add_tasks",
+        json!({"milestone": "M1", "tasks": [{"title": "Dim <slowly>", "estimate": "1 h", "body": format!("with {secret}")}]}),
+    )
+    .await;
+    assert!(ok, "{r}");
+    let id = r["ids"][0].as_str().unwrap().to_owned();
+    let long = "It fades now, one step after another. ".repeat(20);
+    assert!(call("update_task", json!({"id": id, "state": "doing", "estimate": "2 h", "note": long})).await.0);
+    assert!(call("find_records", json!({"kind": "task", "text": "dim"})).await.0);
+    let (ok, why) = call("update_task", json!({"id": id, "state": "blocked"})).await;
+    assert!(!ok);
+    assert!(!call("update_task", json!({"id": "T-99", "state": "done"})).await.0);
+
+    let cookie = s.owner_cookie().await;
+    let entry = async |q: &str| {
+        let page = owner_page(&s, &cookie, &format!("/log?q={q}")).await;
+        let row = page.split("<li class=\"lrow").nth(1).unwrap_or_else(|| panic!("no row for {q}")).to_owned();
+        row.split("</li>").next().unwrap().to_owned()
+    };
+    // A change: before and after, the target as a link with its title and state, a long note folded.
+    let e = entry("severity:info+action:write+target:lumen/t-1").await;
+    assert!(
+        e.contains(
+            "<a class=\"mono\" href=\"/p/lumen/T-1\">lumen/T-1</a> <span class=\"lttl\">Dim &#60;slowly&#62;</span>"
+        ),
+        "{e}"
+    );
+    assert!(e.contains("What changed") && !e.contains("What it sent"), "{e}");
+    assert!(e.contains("<dt>State</dt><dd><del>To do</del>") && e.contains("</span>In progress"), "{e}");
+    assert!(e.contains("<dt>Estimate</dt><dd><del>1 h</del>") && e.contains("</span>2 h"), "{e}");
+    assert!(e.contains("<dt>Note</dt><dd><details class=\"longtext\">"), "{e}");
+    assert!(e.contains("<dt>Took</dt>") && e.contains("In progress</span></dd>"), "{e}");
+    // A search: what was sent and how much came back.
+    let e = entry("find_records").await;
+    assert!(e.contains("What it sent") && e.contains("<dt>text</dt><dd class=\"mono\">dim</dd>"), "{e}");
+    assert!(
+        e.contains("<dt>kind</dt><dd class=\"mono\">task</dd>") && e.contains("<dt>Answer</dt><dd>1 record, "),
+        "{e}"
+    );
+    // Refused: the reason, what was sent, and the record it named.
+    let e = entry("severity:warn+blocked").await;
+    let why = why.as_str().unwrap().split(['"', '\'', '<']).next().unwrap().to_owned();
+    assert!(e.contains("<p class=\"notice warn\">") && e.contains(&why), "{why}: {e}");
+    assert!(e.contains("What it sent") && e.contains("href=\"/p/lumen/T-1\""), "{e}");
+    // One that isn't there is named, without a link.
+    let e = entry("severity:warn+target:lumen/T-99").await;
+    assert!(e.contains("<dd class=\"mono\">lumen/T-99</dd>") && !e.contains("/p/lumen/T-99"), "{e}");
+    // A step's call links to the step, and what it sent holds no token.
+    let e = entry("target:lumen/m1+-action:read").await;
+    assert!(e.contains("Open the milestone") && e.contains("/p/lumen/steps/") && e.contains(">lumen/M1</a>"), "{e}");
+    let kept: Vec<String> = s.db.run(async |c| q!("SELECT coalesce(detail, '') FROM log").col(c).await).await.unwrap();
+    assert!(kept.iter().any(|d| d.contains("Dim <slowly>")) && !kept.iter().any(|d| d.contains(&secret)));
+
+    // An entry from before calls were kept: what changed still comes from the record's history.
+    s.db.run(async |c| q!("UPDATE log SET detail = NULL, duration_ms = NULL").exec(c).await).await.unwrap();
+    let e = entry("severity:info+action:write+target:lumen/t-1").await;
+    assert!(e.contains("What changed") && e.contains("<del>To do</del>") && !e.contains("<dt>Took</dt>"), "{e}");
+    let e = entry("find_records").await;
+    assert!(!e.contains("What it sent") && e.contains("class=\"lcols one\""), "{e}");
+}

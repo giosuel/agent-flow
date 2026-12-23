@@ -1,6 +1,7 @@
 //! Typed records: questions, decisions, tasks, ADRs (later PRs, builds, feedback). Each has a
 //! stable id like `vinculum/Q-12`; every change appends a revision; links connect records.
 
+use std::collections::HashMap;
 use std::fmt;
 
 use anyhow::{Context, bail};
@@ -632,16 +633,37 @@ pub async fn revisions(c: &mut Conn, record_id: i64) -> anyhow::Result<Vec<Revis
         .rows(c)
         .await?
         .iter()
-        .map(|r| {
-            Ok(Revision {
-                rev: r.get(0)?,
-                at: r.get(1)?,
-                author: r.get(2)?,
-                changes: serde_json::from_str(&r.get::<String>(3)?).unwrap_or(Value::Null),
-                note: r.get(4)?,
-            })
-        })
+        .map(revision_from_row)
         .collect()
+}
+
+fn revision_from_row(r: &crate::sql::Row) -> anyhow::Result<Revision> {
+    Ok(Revision {
+        rev: r.get(0)?,
+        at: r.get(1)?,
+        author: r.get(2)?,
+        changes: serde_json::from_str(&r.get::<String>(3)?).unwrap_or(Value::Null),
+        note: r.get(4)?,
+    })
+}
+
+/// The histories of several records in one query, each oldest first (the Log's open entries).
+pub async fn histories(c: &mut Conn, ids: &[i64]) -> anyhow::Result<HashMap<i64, Vec<Revision>>> {
+    let mut out: HashMap<i64, Vec<Revision>> = HashMap::new();
+    if ids.is_empty() {
+        return Ok(out);
+    }
+    let rows = q!(format!(
+        "SELECT rev, at, author, changes, note, record_id FROM revisions WHERE record_id IN ({}) ORDER BY record_id, rev",
+        crate::sql::list(1, ids.len())
+    ))
+    .bind_all(ids.iter().copied())
+    .rows(c)
+    .await?;
+    for r in &rows {
+        out.entry(r.get(5)?).or_default().push(revision_from_row(r)?);
+    }
+    Ok(out)
 }
 
 /// The owner answers a question: a numbered option, their own words, or both. The words are

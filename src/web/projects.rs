@@ -2612,7 +2612,7 @@ fn build_view(r: &Record, links: &[records::LinkView], sent: bool) -> BuildView 
 
 /// Fields a History leaves out: set together with something it shows (a new file's size and
 /// version count, the answer's own bookkeeping) or not worth a line.
-const QUIET: &[&str] = &[
+pub(super) const QUIET: &[&str] = &[
     "size",
     "versions",
     "older",

@@ -541,6 +541,15 @@ a.item-row:hover { background: var(--hover-bg); }
 .kv.stack > div { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .kv.stack dt { font-size: var(--fs-sub); }
 
+/* A long text in a list (ui::long_text): three lines and "Show all", which opens the rest. */
+.longtext > summary { list-style: none; cursor: pointer; }
+.longtext > summary::-webkit-details-marker { display: none; }
+.longtext-t { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; white-space: pre-wrap; }
+.longtext[open] .longtext-t { display: block; }
+.longtext-b { color: var(--accent-ink); }
+.longtext > summary:hover .longtext-b { text-decoration: underline; }
+.longtext[open] .when-folded, .longtext:not([open]) .when-open { display: none; }
+
 /* ---------------------------------------------------------------- Timeline: one
    ol.tl > li.ev: the time, a rail with a dot in a state tone (.dot: accent the owner, ok made,
    bad or warn a failure, quiet the rest), the text; .tl-day heads a day. History and activity.

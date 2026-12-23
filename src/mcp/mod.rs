@@ -3,6 +3,7 @@
 //! its work and writes its own activity-log row.
 
 mod build_tools;
+mod call;
 mod handbook_tools;
 mod message_tools;
 mod pr_tools;
@@ -26,6 +27,7 @@ use crate::activity::{self, Action, Entry, Via};
 use crate::auth::Actor;
 use crate::sql::Conn;
 use crate::web::AppState;
+use call::{CALL, Call};
 
 /// What every agent sees when it connects. The handbook comes later through `handbook_read()`.
 const INSTRUCTIONS: &str = "AgentFlow is the owner's project-management server. Each project has one agent \
@@ -121,6 +123,8 @@ impl FlowMcp {
         action: Action,
         outcome: anyhow::Result<Outcome>,
     ) -> Result<CallToolResult, ErrorData> {
+        // The tool's own time, without the news below.
+        let (took, done) = CALL.try_with(Call::took).unwrap_or_default();
         // Every reply says when something is waiting to be read, so a busy session notices a
         // message without having to ask. (since_last_check is the reading itself.)
         let a = actor.clone();
@@ -148,6 +152,12 @@ impl FlowMcp {
         match outcome {
             Ok(o) => {
                 let mut e = Entry::new(actor, Via::Mcp, action, o.summary.unwrap_or_else(|| tool.to_owned()));
+                let reply = (action == Action::Read).then_some(&o.reply);
+                let _ = CALL.try_with(|c| {
+                    e.detail = Some(c.detail(done, reply, None));
+                    e.duration_ms = Some(took);
+                    e.target = c.target(tool, actor.project());
+                });
                 if let Some(p) = o.project {
                     e = e.project(p);
                 }
@@ -174,7 +184,12 @@ impl FlowMcp {
             }
             Err(err) => {
                 let msg = format!("{err:#}");
-                let e = Entry::new(actor, Via::Mcp, action, format!("{tool} refused: {msg}")).severity("warn");
+                let mut e = Entry::new(actor, Via::Mcp, action, format!("{tool} refused: {msg}")).severity("warn");
+                let _ = CALL.try_with(|c| {
+                    e.detail = Some(c.detail(done, None, Some(&msg)));
+                    e.duration_ms = Some(took);
+                    e.target = c.target(tool, actor.project());
+                });
                 activity::write(&self.state.db, e).await;
                 Ok(error_result(msg))
             }
@@ -309,5 +324,16 @@ impl ServerHandler for FlowMcp {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("agentflow", env!("APP_VERSION")))
             .with_instructions(INSTRUCTIONS)
+    }
+
+    /// As the macro would write it, with the call at hand for the Log (`finish`).
+    async fn call_tool(
+        &self,
+        request: rmcp::model::CallToolRequestParams,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<rmcp::model::CallToolResponse, ErrorData> {
+        let call = Call::new(request.arguments.as_ref());
+        let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
+        CALL.scope(call, self.tool_router.call(tcc)).await
     }
 }

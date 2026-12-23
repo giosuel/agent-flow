@@ -26,6 +26,7 @@ mod handbook;
 mod icons;
 mod links;
 mod log;
+mod logdetail;
 mod machine;
 mod new_project;
 mod notes;
