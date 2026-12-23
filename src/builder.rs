@@ -571,7 +571,24 @@ fn link_on_the_way(dir: &Path, rel: &str) -> Option<PathBuf> {
         .map(Path::to_owned)
 }
 
-/// Brings a work folder to a snapshot: writes only files whose content changed, makes its links,
+/// What a file looked like right after a sync: as long as this is the same, nobody has written to
+/// it. (On Unix the change time is in it too, which a program can't set back as it can the other.)
+fn stamp(md: &std::fs::Metadata) -> String {
+    #[cfg(unix)]
+    let changed = {
+        use std::os::unix::fs::MetadataExt;
+        format!("{}.{:09}", md.ctime(), md.ctime_nsec())
+    };
+    #[cfg(not(unix))]
+    let changed = "";
+    format!("{} {} {} {changed}", md.len(), crate::sys::mtime_ns(md), crate::sys::file_id(md))
+}
+
+/// How many of the files a sync put back it names in the job's log.
+const PUT_BACK_NAMED: usize = 5;
+
+/// Brings a work folder to a snapshot: writes only files whose content isn't the snapshot's (also
+/// when a job changed them there: Imaginarium, 2026-12-23), makes its links,
 /// deletes files and links the snapshot no longer has (only those an earlier snapshot put there;
 /// builds stay), and moves git's index to the commit, so `git describe` sees what the agent sees.
 fn sync(
@@ -621,6 +638,12 @@ fn sync(
     let state_file = dir.join(".git").join("af-manifest.json");
     let before: HashMap<String, String> =
         std::fs::read(&state_file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    // In a file of its own, which a builder from before it leaves alone.
+    let stamps_file = dir.join(".git").join("af-stamps.json");
+    let stamps: HashMap<String, String> =
+        std::fs::read(&stamps_file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let mut stamps_now = HashMap::new();
+    let mut put_back: Vec<&str> = Vec::new();
     let st = me.cfg.store();
     let mut changed = 0;
     let mut now = HashMap::new();
@@ -642,10 +665,15 @@ fn sync(
     for e in &m.files {
         let target = dir.join(&e.path);
         now.insert(e.path.clone(), e.sha.clone());
-        let same =
-            before.get(&e.path) == Some(&e.sha) && target.metadata().map(|md| md.len() == e.size).unwrap_or(false);
-        if same {
-            continue;
+        let known = before.get(&e.path) == Some(&e.sha);
+        let there = target.symlink_metadata().ok().filter(|md| md.is_file());
+        let mode_ok = |md: &std::fs::Metadata| crate::sys::mode(md).is_none_or(|m| (m & 0o100 != 0) == e.exec);
+        if let Some(md) = there.as_ref().filter(|md| known && mode_ok(md)) {
+            let now = stamp(md);
+            if stamps.get(&e.path) == Some(&now) {
+                stamps_now.insert(e.path.clone(), now);
+                continue;
+            }
         }
         if let Some(link) = link_on_the_way(&dir, &e.path) {
             bail!(
@@ -654,6 +682,21 @@ fn sync(
                 e.path
             );
         }
+        // Written to since the last sync, or only touched: its content says. One with the right
+        // content keeps its time, so a build doesn't start over for it.
+        let right = there.as_ref().is_some_and(|md| md.len() == e.size)
+            && std::fs::File::open(&target).and_then(crate::builds::sha256_of).is_ok_and(|(sha, _)| sha == e.sha);
+        if right {
+            if !there.as_ref().is_some_and(mode_ok) {
+                crate::sys::set_mode(&target, if e.exec { 0o755 } else { 0o644 })?;
+                changed += 1;
+            }
+            stamps_now.insert(e.path.clone(), stamp(&target.symlink_metadata()?));
+            continue;
+        }
+        if known {
+            put_back.push(&e.path);
+        }
         if let Some(p) = target.parent() {
             std::fs::create_dir_all(p)?;
         }
@@ -661,6 +704,7 @@ fn sync(
         std::fs::copy(st.path(&e.sha), &tmp)?;
         crate::sys::set_mode(&tmp, if e.exec { 0o755 } else { 0o644 })?;
         std::fs::rename(&tmp, &target)?;
+        stamps_now.insert(e.path.clone(), stamp(&target.symlink_metadata()?));
         changed += 1;
     }
     for path in before.keys() {
@@ -685,6 +729,7 @@ fn sync(
     // place), and the links made until then must be known to the next snapshot, which removes
     // them before it writes anything. A link listed here that wasn't made does no harm.
     std::fs::write(&state_file, serde_json::to_vec(&now)?)?;
+    std::fs::write(&stamps_file, serde_json::to_vec(&stamps_now)?)?;
     for l in &m.links {
         let target = dir.join(&l.path);
         // (Windows writes it with backslashes; a path compares by its parts there.)
@@ -776,7 +821,10 @@ fn sync(
     let _ = std::fs::File::create(dir.parent().unwrap_or(&dir).join(".used"));
     cleaned.sort();
     cleaned.dedup();
-    Ok(json!({"commit": m.commit, "changed": changed, "received": received, "git": git_ok, "cleaned": cleaned}))
+    Ok(json!({
+        "commit": m.commit, "changed": changed, "received": received, "git": git_ok, "cleaned": cleaned,
+        "put_back": put_back.len(), "put_back_named": put_back.iter().take(PUT_BACK_NAMED).collect::<Vec<_>>(),
+    }))
 }
 
 /// Packs a path of a finished job and sends it to the server.
@@ -906,6 +954,79 @@ mod tests {
         let m = snapshot(vec![entry("README.md", &readme)], vec![]);
         sync(&me, "work", &m, "", "", "").unwrap();
         assert_eq!(std::fs::read_to_string(outside.join("keep")).unwrap(), "not the snapshot's");
+    }
+
+    /// Imaginarium, 2026-12-23: a job that regenerated a golden file with the same length left it
+    /// for the next job, whose test then failed on a value no branch had.
+    #[test]
+    fn a_file_a_job_changed_is_put_back() {
+        let home = tempfile::tempdir().unwrap();
+        let me = Builder::new(
+            Config {
+                url: "http://127.0.0.1:9".into(),
+                name: "test".into(),
+                token_file: String::new(),
+                home: Some(home.path().to_owned()),
+            },
+            String::new(),
+        )
+        .unwrap();
+        let st = me.cfg.store();
+        let put = |data: &[u8]| {
+            let sha = crate::blobs::sha_of(data);
+            st.put(&sha, &mut &data[..]).unwrap();
+            sha
+        };
+        let golden = put(b"190.00");
+        let snapshot = |exec: bool| {
+            let files = ["golden.txt", "same.txt", "gone.txt"]
+                .map(|p| crate::blobs::Entry { path: p.into(), sha: golden.clone(), exec, size: 6 })
+                .to_vec();
+            put(&serde_json::to_vec(&Manifest { commit: String::new(), files, links: vec![] }).unwrap())
+        };
+        let m = snapshot(false);
+        let work = home.path().join("work");
+        let file = work.join("golden.txt");
+        let r = sync(&me, "work", &m, "", "", "").unwrap();
+        assert_eq!((r["changed"].as_u64(), r["put_back"].as_u64()), (Some(3), Some(0)), "{r}");
+        let r = sync(&me, "work", &m, "", "", "").unwrap();
+        assert_eq!((r["changed"].as_u64(), r["put_back"].as_u64()), (Some(0), Some(0)), "{r}");
+
+        // The same length, and even the same modification time; another only touched; one deleted.
+        let written = file.metadata().unwrap().modified().unwrap();
+        std::fs::write(&file, "175.00").unwrap();
+        std::fs::File::options().write(true).open(&file).unwrap().set_modified(written).unwrap();
+        let touched = written + std::time::Duration::from_secs(60);
+        std::fs::File::options().write(true).open(work.join("same.txt")).unwrap().set_modified(touched).unwrap();
+        std::fs::remove_file(work.join("gone.txt")).unwrap();
+        let r = sync(&me, "work", &m, "", "", "").unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "190.00");
+        assert_eq!(std::fs::read_to_string(work.join("gone.txt")).unwrap(), "190.00");
+        assert_eq!(r["put_back_named"], json!(["golden.txt", "gone.txt"]), "{r}");
+        assert_eq!(work.join("same.txt").metadata().unwrap().modified().unwrap(), touched, "nothing to rebuild for it");
+
+        // A link in a file's place, to a file of the same length: the file comes back, the link's
+        // target stays.
+        let other = home.path().join("other");
+        std::fs::write(&other, "175.00").unwrap();
+        std::fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink(&other, &file).unwrap();
+        sync(&me, "work", &m, "", "", "").unwrap();
+        assert!(file.symlink_metadata().unwrap().is_file());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "190.00");
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "175.00");
+
+        // The executable bit alone.
+        for exec in [true, false] {
+            sync(&me, "work", &snapshot(exec), "", "", "").unwrap();
+            assert_eq!(crate::sys::mode(&file.metadata().unwrap()).unwrap() & 0o100 != 0, exec);
+        }
+
+        // A work folder from before the stamps, with a leftover in it.
+        std::fs::remove_file(work.join(".git/af-stamps.json")).unwrap();
+        std::fs::write(&file, "175.00").unwrap();
+        sync(&me, "work", &m, "", "", "").unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "190.00");
     }
 
     /// Review of #198, item 1b: what a job left in the work folder's git doesn't run when the
