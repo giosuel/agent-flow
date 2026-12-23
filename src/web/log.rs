@@ -232,8 +232,7 @@ fn row(r: &LogRow, archived: bool, range: &str, tz: &Tz, known: &Known) -> Row {
         actions.push(("Full output".into(), format!("{}/output.txt", super::remote::job_url(*id)), "list"));
     }
     if let Some(t) = known.target(r) {
-        let what = if t.step { "Open the step" } else { "Open the record" };
-        actions.push((what.into(), t.url.clone(), "out"));
+        actions.push((format!("Open the {}", t.what), t.url.clone(), "out"));
     }
     match &r.project {
         Some(p) if job.is_some() => actions.push((format!("Filter by project {p}"), filter("project", p), "filter")),
@@ -256,7 +255,7 @@ fn row(r: &LogRow, archived: bool, range: &str, tz: &Tz, known: &Known) -> Row {
     {
         fields.push(Field::mono("Detail", crate::activity::clip(d, 2000)));
     }
-    let (more_title, more) = known.more(r, call.as_ref());
+    let (more_title, more) = known.more(r, call.as_ref(), tz);
     let (job_outcome, job_ok, lines, more_lines) = match &job {
         Some((_, all)) => {
             // "job #3 on hq: cargo test · ok · 1 m 12 s · 120 lines, 1 warnings, 0 errors"

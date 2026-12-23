@@ -64,7 +64,8 @@ pub struct Target {
     chip: Option<(String, &'static str)>,
     /// Its row in the database, when it's a record.
     record: Option<i64>,
-    pub step: bool,
+    /// "record", "step" or "milestone".
+    pub what: &'static str,
 }
 
 /// What the entries of a page need from the database, read at once.
@@ -118,7 +119,7 @@ pub async fn known(c: &mut Conn, rows: &[(LogRow, bool)]) -> anyhow::Result<Know
         };
         out.targets.insert(
             r.ref_id.clone(),
-            Target { url: r.url(), title: r.title.clone(), chip: Some(chip), record: Some(r.id), step: false },
+            Target { url: r.url(), title: r.title.clone(), chip: Some(chip), record: Some(r.id), what: "record" },
         );
     }
     for t in steps {
@@ -132,7 +133,7 @@ pub async fn known(c: &mut Conn, rows: &[(LogRow, bool)]) -> anyhow::Result<Know
                 title: m.title,
                 chip: Some((state_word(&m.state), super::tone::tone(&m.state))),
                 record: None,
-                step: m.parent_id.is_some(),
+                what: if m.parent_id.is_some() { "step" } else { "milestone" },
             },
         );
     }
@@ -165,7 +166,7 @@ impl Known {
 
     /// What the entry changed, by the record's history: the revisions its actor made while the
     /// call ran. With the list's heading.
-    fn changes(&self, r: &LogRow, call: Option<&Value>) -> Option<(&'static str, Vec<Field>)> {
+    fn changes(&self, r: &LogRow, call: Option<&Value>, tz: &Tz) -> Option<(&'static str, Vec<Field>)> {
         if r.action != "write" || r.severity != "info" {
             return None;
         }
@@ -196,7 +197,7 @@ impl Known {
         }
         let mut fields: Vec<Field> = Vec::new();
         for (k, value) in now.into_values() {
-            let text = shown(k, value);
+            let text = shown(k, value, tz);
             if made {
                 if !text.is_empty() {
                     fields.push(Field::text(&capital(&k.replace('_', " ")), text));
@@ -204,7 +205,7 @@ impl Known {
                 continue;
             }
             let before =
-                revs[..first].iter().rev().find_map(|v| v.changes.get(k)).map(|v| shown(k, v)).unwrap_or_default();
+                revs[..first].iter().rev().find_map(|v| v.changes.get(k)).map(|v| shown(k, v, tz)).unwrap_or_default();
             let mut f = Field::text(&capital(&k.replace('_', " ")), if text.is_empty() { "none".into() } else { text });
             // Two long texts side by side say little: the new one alone.
             if !f.long && !is_long(&before) {
@@ -231,8 +232,8 @@ impl Known {
     }
 
     /// The second list: what changed, else what was sent.
-    pub fn more(&self, r: &LogRow, call: Option<&Value>) -> (&'static str, Vec<Field>) {
-        if let Some(c) = self.changes(r, call) {
+    pub fn more(&self, r: &LogRow, call: Option<&Value>, tz: &Tz) -> (&'static str, Vec<Field>) {
+        if let Some(c) = self.changes(r, call, tz) {
             return c;
         }
         let sent = call.and_then(|d| d.get("sent")).and_then(Value::as_object);
@@ -250,11 +251,12 @@ impl Known {
 }
 
 /// A field's value in words; empty for nothing.
-fn shown(key: &str, v: &Value) -> String {
+fn shown(key: &str, v: &Value, tz: &Tz) -> String {
     match v {
         Value::Null => String::new(),
         Value::String(s) if key == "state" => state_word(s),
         Value::String(s) => clip(s, MAX_TEXT),
+        Value::Number(n) if key.ends_with("_at") => n.as_i64().map(|ms| tz.full(ms)).unwrap_or_default(),
         Value::Bool(b) => if *b { "yes" } else { "no" }.into(),
         Value::Array(a) if a.iter().all(Value::is_string) => {
             clip(&a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", "), MAX_TEXT)

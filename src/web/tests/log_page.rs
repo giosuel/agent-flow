@@ -392,7 +392,9 @@ async fn an_open_entry_shows_what_was_sent_and_what_changed() {
     // A change: before and after, the target as a link with its title and state, a long note folded.
     let e = entry("severity:info+action:write+target:lumen/t-1").await;
     assert!(
-        e.contains("<a href=\"/p/lumen/T-1\">lumen/T-1</a> <span class=\"lttl\">Dim &#60;slowly&#62;</span>"),
+        e.contains(
+            "<a class=\"mono\" href=\"/p/lumen/T-1\">lumen/T-1</a> <span class=\"lttl\">Dim &#60;slowly&#62;</span>"
+        ),
         "{e}"
     );
     assert!(e.contains("What changed") && !e.contains("What it sent"), "{e}");
@@ -417,7 +419,7 @@ async fn an_open_entry_shows_what_was_sent_and_what_changed() {
     assert!(e.contains("<dd class=\"mono\">lumen/T-99</dd>") && !e.contains("/p/lumen/T-99"), "{e}");
     // A step's call links to the step, and what it sent holds no token.
     let e = entry("target:lumen/m1+-action:read").await;
-    assert!(e.contains("Open the record") && e.contains("/p/lumen/steps/") && e.contains(">lumen/M1</a>"), "{e}");
+    assert!(e.contains("Open the milestone") && e.contains("/p/lumen/steps/") && e.contains(">lumen/M1</a>"), "{e}");
     let kept: Vec<String> = s.db.run(async |c| q!("SELECT coalesce(detail, '') FROM log").col(c).await).await.unwrap();
     assert!(kept.iter().any(|d| d.contains("Dim <slowly>")) && !kept.iter().any(|d| d.contains(&secret)));
 

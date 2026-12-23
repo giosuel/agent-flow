@@ -1,6 +1,6 @@
 {# Log rows: the page's, the next ones as you scroll, and live ones. #}
 {% import "ui.html" as ui %}
-{% macro kv(fields) %}<dl class="kv">{% for f in fields.iter() %}<dt>{{ f.name }}</dt><dd{% if f.mono && !f.long %} class="mono"{% endif %}>{% if let Some(h) = f.href %}<a href="{{ h }}">{{ f.value }}</a> <span class="lttl">{{ f.title }}</span>{% else if f.long %}{% call ui::long_text(f.value) %}{% endcall %}{% else %}{% if let Some(w) = f.was %}{% if w.is_empty() %}<span class="sub">none</span>{% else %}<del>{{ w }}</del>{% endif %}<span class="arr" aria-label="now">→</span>{% endif %}{{ f.value }}{% endif %}{% if let Some((s, tone)) = f.chip %} <span class="chip {{ tone }}">{{ s }}</span>{% endif %}</dd>{% endfor %}</dl>{% endmacro %}
+{% macro kv(fields) %}<dl class="kv">{% for f in fields.iter() %}<dt>{{ f.name }}</dt><dd{% if f.mono && !f.long && f.href.is_none() %} class="mono"{% endif %}>{% if let Some(h) = f.href %}<a class="mono" href="{{ h }}">{{ f.value }}</a> <span class="lttl">{{ f.title }}</span>{% else if f.long %}{% call ui::long_text(f.value) %}{% endcall %}{% else %}{% if let Some(w) = f.was %}{% if w.is_empty() %}<span class="sub">none</span>{% else %}<del>{{ w }}</del>{% endif %}<span class="arr" aria-label="now">→</span>{% endif %}{{ f.value }}{% endif %}{% if let Some((s, tone)) = f.chip %} <span class="chip {{ tone }}">{{ s }}</span>{% endif %}</dd>{% endfor %}</dl>{% endmacro %}
 {% for r in rows %}
 <li class="lrow sev-{{ r.severity }}" data-seq="{{ r.seq }}"><details>
   <summary>
