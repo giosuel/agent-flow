@@ -52,3 +52,7 @@
 {# Pager (static/ui.css .pager): "1–10 of 69 · page 1 of 7" and ‹ ›, hidden until app.js pages the
    list. tone: "" or "warn" (on the questions island). #}
 {% macro pager(tone) %}<div class="pager" hidden><span class="mono sub pg-range" aria-live="polite"></span><button type="button" class="ibtn{% if !tone.is_empty() %} {{ tone }}{% endif %} pg-prev" aria-label="Previous page">{{ crate::web::icons::icon("prev")|safe }}</button><button type="button" class="ibtn{% if !tone.is_empty() %} {{ tone }}{% endif %} pg-next" aria-label="Next page">{{ crate::web::icons::icon("chevron")|safe }}</button></div>{% endmacro %}
+
+{# A text of more than about three lines: those, and "Show all" that opens the rest where it stands
+   (works without scripts). #}
+{% macro long_text(text) %}<details class="longtext"><summary><span class="longtext-t">{{ text }}</span><span class="longtext-b"><span class="when-folded">Show all</span><span class="when-open">Show less</span></span></summary></details>{% endmacro %}

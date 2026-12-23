@@ -868,6 +868,12 @@ ol.lrows { padding: 0; margin: 0; list-style: none; gap: 0; }
 .ldetail { display: grid; grid-template-columns: minmax(0, 1fr) 260px; gap: 24px; padding: 14px 20px 18px 20px; padding-left: calc(20px + 82px + 150px + 24px); background: var(--band); border-top: 1px solid var(--line2); }
 .ldl { min-width: 0; display: flex; flex-direction: column; gap: 12px; }
 .ldl .kv { font-size: var(--fs-sub); }
+.ldl .label { margin: 0 0 10px; }
+.lcols { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); gap: 20px 32px; align-items: start; }
+.lcols.one { grid-template-columns: minmax(0, 1fr); }
+.lcols .chip { vertical-align: 1px; }
+.lcols del { color: var(--muted); }
+.lcols .arr { padding: 0 6px; color: var(--muted); }
 .lact { display: flex; flex-direction: column; gap: 2px; padding-left: 20px; border-left: 1px solid var(--line); }
 .lact .label { margin: 0 0 6px 8px; }
 .lact a, .lact button { display: flex; align-items: center; gap: 10px; padding: 7px 8px; border-radius: 6px; color: var(--ink2); text-decoration: none; font: inherit; font-size: var(--fs-sm); background: none; border: 0; text-align: left; cursor: pointer; }
@@ -879,6 +885,7 @@ ol.lrows { padding: 0; margin: 0; list-style: none; gap: 0; }
   .lhead, .lrow > details > summary { grid-template-columns: 76px 130px 140px minmax(0, 1fr) 64px; }
   .lhead span:nth-child(4), .lp { display: none; }
   .ldetail { padding-left: 20px; }
+  .lcols { grid-template-columns: minmax(0, 1fr); }
 }
 /* The phone (the calm version of the mockup): a category menu instead of tabs, two-line rows. */
 @media (max-width: 700px) {

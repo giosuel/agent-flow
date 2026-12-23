@@ -16,6 +16,7 @@ use axum::routing::get;
 use axum::{Extension, Router};
 use serde::Deserialize;
 
+use super::logdetail::{self, Field, Known};
 use super::pages::{Nav, nav, render};
 use super::{AppResult, AppState};
 use crate::auth::Actor;
@@ -90,8 +91,13 @@ pub struct Row {
     /// Identical entries folded into this one.
     count: usize,
     archived: bool,
-    /// Details: (key, value).
-    fields: Vec<(String, String)>,
+    /// Why a call was refused.
+    why: Option<String>,
+    /// The entry's own details.
+    fields: Vec<Field>,
+    /// Beside them: what changed or what was sent, with its heading.
+    more_title: &'static str,
+    more: Vec<Field>,
     /// Filter and open: (label, link, icon).
     actions: Vec<(String, String, &'static str)>,
     /// The query that finds this entry's kind, to copy.
@@ -192,13 +198,6 @@ fn field_of(q: &str, field: &str) -> Option<String> {
         .find_map(|t| t.strip_prefix(&format!("{field}:")).map(|v| v.trim_matches('"').to_owned()))
 }
 
-fn record_url(target: &str) -> Option<String> {
-    let r = crate::records::RecordRef::parse(target).ok()?;
-    let p = r.project?;
-    crate::projects::check_slug(&p).ok()?;
-    Some(format!("/p/{p}/{}-{}", r.kind.prefix(), r.number))
-}
-
 fn cat_meta(cat: &str) -> (&'static str, &'static str, &'static str) {
     let label = CATEGORIES.iter().find(|(k, _)| *k == cat).map(|(_, l)| *l).unwrap_or("System");
     let (key, icon) = match cat {
@@ -212,27 +211,11 @@ fn cat_meta(cat: &str) -> (&'static str, &'static str, &'static str) {
     (key, if label == "Builds & jobs" { "Builds" } else { label }, icon)
 }
 
-fn row(r: &LogRow, archived: bool, range: &str, tz: &Tz) -> Row {
+fn row(r: &LogRow, archived: bool, range: &str, tz: &Tz, known: &Known) -> Row {
     let (cat, cat_label, cat_icon) = cat_meta(logview::category(&r.via, &r.actor_kind));
     let filter = |field: &str, value: &str| url("/log", &with_field("", field, value), range, None, None, None);
-    let mut fields = vec![("When".to_owned(), format!("{} ({})", tz.full(r.at), crate::util::fmt_utc(r.at)))];
-    fields.push(("Actor".into(), format!("{} ({})", r.actor, r.actor_kind)));
-    fields.push(("How".into(), format!("{} · {}", r.via, r.action)));
-    if let Some(t) = &r.target {
-        fields.push(("Target".into(), t.clone()));
-    }
-    if let Some(s) = r.status {
-        fields.push((
-            "Status".into(),
-            match r.duration_ms {
-                Some(d) => format!("{s} · {d} ms"),
-                None => s.to_string(),
-            },
-        ));
-    }
-    if let Some(ip) = &r.ip {
-        fields.push(("From".into(), ip.clone()));
-    }
+    let call = logdetail::call_of(r);
+    let mut fields = logdetail::details(r, known, call.as_ref(), tz);
     let mut actions: Vec<(String, String, &'static str)> = Vec::new();
     // A build job's end carries its last lines.
     let job: Option<(i64, Vec<String>)> = (r.via == "build")
@@ -248,8 +231,9 @@ fn row(r: &LogRow, archived: bool, range: &str, tz: &Tz) -> Row {
         // Its lines are in its file, not each an entry here (T-180).
         actions.push(("Full output".into(), format!("{}/output.txt", super::remote::job_url(*id)), "list"));
     }
-    if let Some(u) = r.target.as_deref().and_then(record_url) {
-        actions.push(("Open the record".into(), u, "out"));
+    if let Some(t) = known.target(r) {
+        let what = if t.step { "Open the step" } else { "Open the record" };
+        actions.push((what.into(), t.url.clone(), "out"));
     }
     match &r.project {
         Some(p) if job.is_some() => actions.push((format!("Filter by project {p}"), filter("project", p), "filter")),
@@ -268,9 +252,11 @@ fn row(r: &LogRow, archived: bool, range: &str, tz: &Tz) -> Row {
     ));
     if let Some(d) = &r.detail
         && job.is_none()
+        && call.is_none()
     {
-        fields.push(("Detail".into(), crate::activity::clip(d, 2000)));
+        fields.push(Field::mono("Detail", crate::activity::clip(d, 2000)));
     }
+    let (more_title, more) = known.more(r, call.as_ref());
     let (job_outcome, job_ok, lines, more_lines) = match &job {
         Some((_, all)) => {
             // "job #3 on hq: cargo test · ok · 1 m 12 s · 120 lines, 1 warnings, 0 errors"
@@ -299,7 +285,10 @@ fn row(r: &LogRow, archived: bool, range: &str, tz: &Tz) -> Row {
         count: 1,
         archived,
         query: with_field(&format!("cat:{cat}"), "actor", &r.actor),
+        why: logdetail::refusal(r, call.as_ref()),
         fields,
+        more_title,
+        more,
         actions,
         job_outcome,
         job_ok,
@@ -310,20 +299,33 @@ fn row(r: &LogRow, archived: bool, range: &str, tz: &Tz) -> Row {
 
 /// Folds runs of identical entries (same actor, text and second) into one row "×N" (the owner,
 /// 2026-11-17: e.g. many `POST /api/sync/state` at once).
-fn fold(rows: Vec<(LogRow, bool)>, range: &str, tz: &Tz) -> Vec<Row> {
-    let mut out: Vec<(Row, (String, String, i64))> = Vec::new();
+fn fold(rows: Vec<(LogRow, bool)>, range: &str, tz: &Tz, known: &Known) -> Vec<Row> {
+    // Each row with what makes another entry the same: actor, text, second, and what was sent.
+    type Same = (String, String, i64, Option<String>);
+    let mut out: Vec<(Row, Same)> = Vec::new();
     for (r, archived) in rows {
-        let key = (r.actor.clone(), r.summary.clone(), r.at / 1000);
+        let key = (r.actor.clone(), r.summary.clone(), r.at / 1000, r.detail.clone());
         if let Some((last, k)) = out.last_mut()
             && *k == key
-            && r.detail.is_none()
         {
             last.count += 1;
             continue;
         }
-        out.push((row(&r, archived, range, tz), key));
+        out.push((row(&r, archived, range, tz, known), key));
     }
     out.into_iter().map(|(r, _)| r).collect()
+}
+
+/// The rows as they show, with what they need from the records they were about.
+async fn rows_of(state: &AppState, rows: Vec<(LogRow, bool)>, range: &str, tz: &Tz) -> anyhow::Result<Vec<Row>> {
+    let (rows, known) = state
+        .db
+        .run(async move |c| {
+            let known = logdetail::known(c, &rows).await?;
+            Ok((rows, known))
+        })
+        .await?;
+    Ok(fold(rows, range, tz, &known))
 }
 
 /// Rows for a query, newest first: from the database and, when the range reaches it, the archive.
@@ -420,7 +422,7 @@ async fn page(
         .await?;
     let loaded = load(&state, &filter, lq.before).await?;
     let (next, end) = after_rows(&lq, &range, &loaded);
-    let rows = fold(loaded, &range, &tz);
+    let rows = rows_of(&state, loaded, &range, &tz).await?;
 
     let picked_cat = field_of(&lq.q, "cat").unwrap_or_default();
     let all_count: i64 = cats.iter().map(|(_, n)| n).sum();
@@ -527,7 +529,7 @@ async fn rows(
     let filter = time_filter(&lq, &range, now_ms());
     let loaded = load(&state, &filter, lq.before).await?;
     let (next, end) = after_rows(&lq, &range, &loaded);
-    let rows = fold(loaded, &range, &tz);
+    let rows = rows_of(&state, loaded, &range, &tz).await?;
     Ok(Html(RowsPart { rows, next, end }.render()?).into_response())
 }
 
@@ -587,8 +589,14 @@ async fn stream(
                 // Oldest first from the database; the page puts the newest on top.
                 let mut list: Vec<(LogRow, bool)> = rows.into_iter().rev().map(|r| (r, false)).collect();
                 list.truncate(200);
-                let html =
-                    RowsPart { rows: fold(list, &range, &tz), next: None, end: None }.render().unwrap_or_default();
+                let rows = match rows_of(&state, list, &range, &tz).await {
+                    Ok(rows) => rows,
+                    Err(e) => {
+                        tracing::warn!("the live log: {e:#}");
+                        Vec::new()
+                    }
+                };
+                let html = RowsPart { rows, next: None, end: None }.render().unwrap_or_default();
                 let data = serde_json::json!({"after": after, "html": html});
                 if tx.send(Ok(Event::default().id(after.to_string()).data(data.to_string()))).await.is_err() {
                     return;
@@ -613,8 +621,6 @@ mod tests {
         assert_eq!(with_field("-action:read", "action", "write"), "action:write");
         assert_eq!(with_field("cat:api merge", "cat", ""), "merge");
         assert_eq!(field_of("merge cat:builds", "cat").as_deref(), Some("builds"));
-        assert_eq!(record_url("vinculum/Q-12").as_deref(), Some("/p/vinculum/Q-12"));
-        assert_eq!(record_url("../x/Q-1"), None);
         assert_eq!(enc("a b&c"), "a+b%26c");
     }
 
@@ -671,7 +677,7 @@ mod tests {
             (r(2, 9_000, "POST /api/sync/state"), false),
             (r(1, 9_000, "POST /api/sync"), false),
         ];
-        let folded = fold(rows, "24h", &tz);
+        let folded = fold(rows, "24h", &tz, &Known::default());
         assert_eq!(folded.iter().map(|r| r.count).collect::<Vec<_>>(), vec![3, 1, 1]);
         assert_eq!(folded[0].cat, "api");
     }
