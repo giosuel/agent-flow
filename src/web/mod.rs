@@ -376,6 +376,7 @@ pub async fn serve(state: AppState) -> anyhow::Result<()> {
     crate::machine::spawn_sampler(state.clone());
     crate::remote::spawn(state.clone());
     spawn_archiver(state.clone());
+    spawn_results(state.clone());
     admin_socket::spawn(state.clone());
     consultant::spawn_watchdog(state.clone());
     admin_socket::first_start_link(&state).await;
@@ -496,18 +497,14 @@ fn spawn_archiver(state: AppState) {
                 Ok(n) => tracing::info!("archived {n} reads older than 90 days"),
                 Err(e) => tracing::warn!("archiving old reads: {e:#}"),
             }
-            // Builders' files: blobs unused for two weeks, jobs' results after a week.
+            // Builders' files: blobs unused for two weeks.
             let data = state.config.data_dir();
-            let freed = tokio::task::spawn_blocking(move || {
-                let (n, bytes) = crate::blobs::Store::new(data.join("blobs")).gc(DAY * 14);
-                let results = clean_old(&data.join("remote").join("results"), DAY * 7);
-                (n, bytes, results)
-            })
-            .await;
-            if let Ok((n, bytes, results)) = freed
-                && (n > 0 || results > 0)
+            let freed =
+                tokio::task::spawn_blocking(move || crate::blobs::Store::new(data.join("blobs")).gc(DAY * 14)).await;
+            if let Ok((n, bytes)) = freed
+                && n > 0
             {
-                tracing::info!("removed {n} unused blobs ({} MB) and {results} old jobs' results", bytes >> 20);
+                tracing::info!("removed {n} unused blobs ({} MB)", bytes >> 20);
             }
             let data = state.config.data_dir();
             match state.db.run(async move |c| crate::remote::remove_old_output(c, &data, now).await).await {
@@ -522,14 +519,25 @@ fn spawn_archiver(state: AppState) {
 
 const DAY: std::time::Duration = std::time::Duration::from_secs(86400);
 
-/// Removes the folders in `dir` last changed more than `age` ago. Returns how many.
-fn clean_old(dir: &std::path::Path, age: std::time::Duration) -> usize {
-    let cutoff = std::time::SystemTime::now() - age;
-    let Ok(rd) = std::fs::read_dir(dir) else { return 0 };
-    rd.flatten()
-        .filter(|e| e.metadata().is_ok_and(|m| m.is_dir() && m.modified().is_ok_and(|t| t < cutoff)))
-        .filter(|e| std::fs::remove_dir_all(e.path()).is_ok())
-        .count()
+/// Deletes what jobs sent back once flow has it (see `crate::results`): at start, then every ten
+/// minutes, since a busy hour can bring gigabytes.
+fn spawn_results(state: AppState) {
+    let every = std::time::Duration::from_secs(600);
+    crate::background::supervise(state, "results", Some(every), move |state, beat| async move {
+        let mut tick = tokio::time::interval(every);
+        loop {
+            tick.tick().await;
+            let dir = crate::results::dir(&state.config.data_dir());
+            let gone =
+                tokio::task::spawn_blocking(move || crate::results::clean(&dir, std::time::SystemTime::now())).await;
+            if let Ok((n, bytes)) = gone
+                && n > 0
+            {
+                tracing::info!("removed {n} files that jobs sent back ({} MB)", bytes >> 20);
+            }
+            beat.round();
+        }
+    });
 }
 
 async fn shutdown_signal() {

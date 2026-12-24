@@ -98,7 +98,7 @@ without any builds where its agent is.
 | --- | --- |
 | `--name TEXT` | The job's name, its title in AgentFlow (required). |
 | `--server NAME` | Which of the project's build servers, if not its default. |
-| `--fetch PATH` | Bring a file or folder back when it succeeds (repeat for more). `target/…` comes from the project's target folder there. |
+| `--fetch PATH` | Bring a file or folder back when it succeeds (repeat for more). `target/…` comes from the project's target folder there. The server deletes its copy an hour after you have it, or after a day if nobody fetched it. |
 | `--gpu` | Wait until the GPU there is idle. |
 | `--dir DIR` | Run it in a folder of the checkout. |
 | `--setup` | Run it in the builder's home instead, to install the tools a project needs: `flow remote --setup --name "Install the tools" -- sh -c '…'`. |
