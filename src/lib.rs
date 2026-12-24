@@ -47,6 +47,7 @@ pub mod prs;
 pub mod push;
 pub mod records;
 pub mod remote;
+pub mod results;
 pub mod screenshots;
 pub mod secrets;
 pub mod sessionlog;

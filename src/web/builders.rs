@@ -46,7 +46,7 @@ pub fn store_dir(state: &AppState) -> std::path::PathBuf {
 }
 
 fn results_dir(state: &AppState, job: i64) -> std::path::PathBuf {
-    state.config.data_dir().join("remote").join("results").join(job.to_string())
+    crate::results::dir(&state.config.data_dir()).join(job.to_string())
 }
 
 /// A result's name: the path asked for, made into one file name.
@@ -357,7 +357,10 @@ async fn result_in(
         Err(res) => return *res,
     };
     match tmp.persist(dir.join(&name)) {
-        Ok(_) => Json(json!({"ok": true})).into_response(),
+        Ok(_) => {
+            crate::results::arrived(&dir.join(&name));
+            Json(json!({"ok": true})).into_response()
+        }
         Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{}", e.error)),
     }
 }
@@ -378,14 +381,23 @@ async fn result_out(
     if job.project_id != project_id {
         return json_error(StatusCode::FORBIDDEN, "not your job");
     }
-    if name.contains('/') || name.starts_with('.') {
+    if name.contains('/') || name.starts_with('.') || !name.ends_with(".tar.zst") {
         return json_error(StatusCode::NOT_FOUND, "no such result");
     }
-    match tokio::fs::File::open(results_dir(&state, id).join(&name)).await {
+    let path = results_dir(&state, id).join(&name);
+    match tokio::fs::File::open(&path).await {
         Ok(f) => {
-            ([(header::CONTENT_TYPE, "application/zstd")], Body::from_stream(tokio_util::io::ReaderStream::new(f)))
-                .into_response()
+            // Read to its end, it's marked as sent. A download that breaks off isn't: the body is
+            // dropped there, or at a read error, and never gets to the end.
+            let end = futures::stream::once(async move { crate::results::sent(&path) })
+                .filter_map(|()| std::future::ready(None));
+            let whole = tokio_util::io::ReaderStream::new(f).chain(end);
+            ([(header::CONTENT_TYPE, "application/zstd")], Body::from_stream(whole)).into_response()
         }
+        Err(_) if job.artifacts.contains(&name) => json_error(
+            StatusCode::GONE,
+            "these files are gone: they're kept for an hour once fetched, for a day otherwise; run the job again",
+        ),
         Err(_) => json_error(StatusCode::NOT_FOUND, "no such result"),
     }
 }

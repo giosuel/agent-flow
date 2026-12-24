@@ -224,6 +224,18 @@ async fn jobs_run_on_a_builder_and_bring_back_what_was_asked() {
     .await
     .unwrap();
     assert_eq!(std::fs::read_to_string(work.join("target/release/app")).unwrap(), "built\n", "brought back");
+    // Sent in full, it goes an hour later; asked for after that, the answer says why it's gone.
+    let results = crate::results::dir(&s.state.config.data_dir());
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(2 * 3600);
+    assert_eq!(crate::results::clean(&results, later).0, 1, "marked as sent");
+    let res = s
+        .http
+        .get(s.url(&format!("/api/remote/jobs/{id}/results/target_release_app.tar.zst")))
+        .bearer_auth(&agent)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::GONE);
     assert_eq!(last["warnings"], 1);
 
     // The Log has the job's own entry with its lines worth seeing, the warning among them; the
