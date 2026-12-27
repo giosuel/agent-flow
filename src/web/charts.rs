@@ -278,6 +278,8 @@ pub struct Burn<'a> {
     pub now: i64,
     /// % used over time, oldest first, up to now.
     pub used: &'a [(i64, f64)],
+    /// Where the count began: `start`, or a later reset, from which the even pace starts again.
+    pub since: i64,
     /// Where the projection from (now, the last % used) ends: when and at what %.
     pub projection: Option<(i64, f64)>,
     /// The projection runs out before the end: drawn in the warning colour.
@@ -320,7 +322,11 @@ pub fn burn_up(b: &Burn) -> String {
         line(&mut out, "grid", x(*t), 0.0, x(*t), H);
     }
     line(&mut out, "limit warn", 0.0, y(80.0), W, y(80.0));
-    line(&mut out, "even", 0.0, H, W, 0.0);
+    if b.since > b.start {
+        let there = (b.since - b.start) as f64 / (b.end - b.start).max(1) as f64 * 100.0;
+        line(&mut out, "even", 0.0, H, x(b.since), y(there));
+    }
+    line(&mut out, "even", x(b.since), H, W, 0.0);
     if let (Some(first), Some(last)) = (b.used.first(), b.used.last()) {
         let mut d = String::new();
         for (k, (t, v)) in b.used.iter().enumerate() {

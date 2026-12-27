@@ -50,7 +50,7 @@ the same with every option.
 | `flow contribute pr\|issue\|comment\|commits` | Draft a contribution for someone else's repository. See [Contributions](/docs/concepts/contributions/). |
 | `flow usage [--all] [--json]` | The plan's 5-hour and weekly windows, and what this project's tokens cost at API prices. |
 | `flow sync [--all]` | Send what's new in the folder's Claude Code conversations. Hooks run it after each reply. |
-| `flow statusline` | Claude Code's status line: the plan's windows, sent to AgentFlow at most once a minute. |
+| `flow statusline` | Claude Code's status line: the plan's windows, sent to AgentFlow at most once a minute, with the time of the session's last reply. |
 | `flow handbook sync` | Bring this machine's copy of the handbook up to date. Session starts do it too. |
 | `flow mcp-headers --token-file F` | Print the `Authorization` header for Claude Code's `headersHelper`. |
 

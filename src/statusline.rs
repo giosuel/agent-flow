@@ -16,6 +16,31 @@ use crate::util::expand_home;
 /// How often a sample goes out, from all sessions of this user together.
 const EVERY: Duration = Duration::from_secs(60);
 
+/// A reply older than this has no news of the limits.
+const OLD: i64 = 10 * 60_000;
+
+/// How much of a transcript's end is read for its last reply.
+const TAIL: u64 = 1024 * 1024;
+
+/// When the session had its last reply from the API, from its transcript's end: `rate_limits` is
+/// what that reply said, however long ago. None when no reply is found there.
+fn last_reply(transcript: &Path) -> Option<i64> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(transcript).ok()?;
+    let from = f.metadata().ok()?.len().saturating_sub(TAIL);
+    f.seek(SeekFrom::Start(from)).ok()?;
+    let mut end = Vec::new();
+    f.take(TAIL).read_to_end(&mut end).ok()?;
+    end.rsplit(|b| *b == b'\n').find_map(|l| {
+        let v: Value = serde_json::from_slice(l).ok()?;
+        // Claude Code writes its own notices ("You've hit your limit") as replies too.
+        let real = v["type"] == "assistant"
+            && v["isApiErrorMessage"] != true
+            && v["message"]["model"].as_str().is_some_and(|m| m != "<synthetic>");
+        if real { crate::usage::parse_time(v["timestamp"].as_str()?) } else { None }
+    })
+}
+
 fn stamp() -> PathBuf {
     expand_home("~/.local/state/agentflow/statusline-sent")
 }
@@ -51,11 +76,12 @@ fn local_hm(unix_s: i64) -> String {
 /// `flow statusline`. `send` (internal): the detached copy's sample.
 pub fn run(config_path: &Path, args: &ClientArgs, send: Option<String>) -> anyhow::Result<()> {
     if let Some(sample) = send {
+        // The sample is an object of its own: the windows, and when the session had its last reply.
         let here = std::env::current_dir().unwrap_or_default();
         let client = Client::for_project(config_path, args, &here)?.with_timeout(Duration::from_secs(10));
-        let limits: Value = serde_json::from_str(&sample)?;
-        client
-            .post_json("/api/usage/plan", &json!({"rate_limits": limits, "machine": crate::connect::machine_name()}))?;
+        let mut body: Value = serde_json::from_str(&sample)?;
+        body["machine"] = json!(crate::connect::machine_name());
+        client.post_json("/api/usage/plan", &body)?;
         return Ok(());
     }
     let mut text = String::new();
@@ -65,8 +91,13 @@ pub fn run(config_path: &Path, args: &ClientArgs, send: Option<String>) -> anyho
     println!("{}", line(&input, std::env::var_os("NO_COLOR").is_none()));
     let limits = &input["rate_limits"];
     if limits.is_object() && due() {
+        let replied_at = input["transcript_path"].as_str().and_then(|p| last_reply(Path::new(p)));
+        // An idle session's numbers are its last reply's: they'd only take a working session's turn.
+        if replied_at.is_some_and(|t| crate::util::now_ms() - t > OLD) {
+            return Ok(());
+        }
         let _ = touch();
-        let _ = detach(args, &limits.to_string());
+        let _ = detach(args, &json!({"rate_limits": limits, "replied_at": replied_at}).to_string());
     }
     Ok(())
 }
@@ -118,5 +149,30 @@ mod tests {
         let l = line(&input, false);
         assert!(l.starts_with("5h 42% · resets ") && l.ends_with(" · week 71% · Opus 5.5"), "{l}");
         assert_eq!(line(&json!({"model": {"display_name": "Opus 5.5"}}), false), "Opus 5.5", "before the first reply");
+    }
+
+    #[test]
+    fn the_last_reply_is_the_transcripts_last_real_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.jsonl");
+        let reply = |at: &str, model: &str| {
+            json!({"type": "assistant", "timestamp": at, "message": {"model": model}}).to_string()
+        };
+        let lines = [
+            reply("2026-12-27T10:00:00Z", "claude-opus-5-6"),
+            reply("2026-12-27T11:00:00Z", "claude-opus-5-6"),
+            reply("2026-12-27T12:00:00Z", "<synthetic>"),
+            json!({"type": "user", "timestamp": "2026-12-27T13:00:00Z"}).to_string(),
+            "{\"type\":\"assistant\",\"timest".into(),
+        ];
+        std::fs::write(&p, lines.join("\n")).unwrap();
+        assert_eq!(last_reply(&p), crate::usage::parse_time("2026-12-27T11:00:00Z"));
+        // Only the end of a long transcript is read, from the middle of a line.
+        let long = format!("{}\n{}\n{}", lines[0], "x".repeat(2 * TAIL as usize), lines[1]);
+        std::fs::write(&p, long).unwrap();
+        assert_eq!(last_reply(&p), crate::usage::parse_time("2026-12-27T11:00:00Z"));
+        std::fs::write(&p, "").unwrap();
+        assert_eq!(last_reply(&p), None);
+        assert_eq!(last_reply(&dir.path().join("none")), None);
     }
 }

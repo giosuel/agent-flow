@@ -150,6 +150,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/042_event_about.sql"),
     include_str!("../migrations/043_push_tag_label.sql"),
     include_str!("../migrations/044_project_builders.sql"),
+    include_str!("../migrations/045_plan_resets.sql"),
 ];
 
 /// A database server (Postgres, MySQL) starts at the schema SQLite has after this many

@@ -215,7 +215,13 @@ fn week_pace(p: &crate::plan::Pace, tz: &Tz) -> WeekPace {
     use crate::plan::{DAY, WEEK};
     let ahead = p.ahead().round();
     let points = |n: f64| if n == 1.0 { "1 point".to_string() } else { format!("{n:.0} points") };
-    let said = format!("{:.0}% used with {:.0}% of the week gone", p.used, p.gone);
+    // After a reset used in the week, everything counts from there.
+    let said = if p.was_reset() {
+        format!("{:.0}% used since the reset, with an even pace at {:.0}%", p.used, p.even_at(p.now))
+    } else {
+        format!("{:.0}% used with {:.0}% of the week gone", p.used, p.gone)
+    };
+    let began = if p.was_reset() { "the reset" } else { "the week began" };
     let (chip, chip_tone, chip_title) = if ahead >= 1.0 {
         (format!("{} ahead", points(ahead)), "warn", format!("{said}: faster than an even pace"))
     } else if ahead <= -1.0 {
@@ -223,7 +229,8 @@ fn week_pace(p: &crate::plan::Pace, tz: &Tz) -> WeekPace {
     } else {
         ("on pace".to_string(), "", format!("{said}: about an even pace"))
     };
-    let pace_name = if p.full_day { "the last 24 hours' pace" } else { "the pace since the week began" };
+    let pace_name = if p.full_day { "the last 24 hours' pace".to_string() } else { format!("the pace since {began}") };
+    let average = if p.was_reset() { "the average pace since the reset" } else { "the week's average pace" };
     let r = p.day_rate.filter(|_| p.used < 100.0);
     let out = if p.used >= 100.0 { p.runs_out(0.0) } else { r.and_then(|r| p.runs_out(r)) };
     let projection = r.map(|r| match out {
@@ -233,9 +240,9 @@ fn week_pace(p: &crate::plan::Pace, tz: &Tz) -> WeekPace {
     // The week's average, under the line once the week is a day old.
     let sub = match p.week_rate.filter(|_| p.full_day && p.used < 100.0) {
         Some(w) => match p.runs_out(w) {
-            Some(t) => format!("At the week's average pace ({}% a day): runs out {}.", rate(w), tz.when(t)),
+            Some(t) => format!("At {average} ({}% a day): runs out {}.", rate(w), tz.when(t)),
             None => {
-                format!("At the week's average pace ({}% a day): lasts, ending near {:.0}%.", rate(w), p.ends_at(w))
+                format!("At {average} ({}% a day): lasts, ending near {:.0}%.", rate(w), p.ends_at(w))
             }
         },
         None => String::new(),
@@ -262,7 +269,12 @@ fn week_pace(p: &crate::plan::Pace, tz: &Tz) -> WeekPace {
             }
         }
         (false, None) => {
-            ("", String::new(), String::new(), "The pace shows once the week is three hours old.".to_string())
+            let tail = if p.was_reset() {
+                "The pace shows three hours after the reset."
+            } else {
+                "The pace shows once the week is three hours old."
+            };
+            ("", String::new(), String::new(), tail.to_string())
         }
     };
     // The days' names, each at its local midnight, when there's room for it before the next.
@@ -298,7 +310,7 @@ fn week_pace(p: &crate::plan::Pace, tz: &Tz) -> WeekPace {
         charts::Series {
             name: "even pace".into(),
             color: "#8E8E9A",
-            values: at.iter().map(|t| (t - p.start) as f64 / WEEK as f64 * 100.0).collect(),
+            values: at.iter().map(|t| p.even_at(*t)).collect(),
         },
         charts::Series {
             name: "used".into(),
@@ -316,6 +328,7 @@ fn week_pace(p: &crate::plan::Pace, tz: &Tz) -> WeekPace {
         end: p.reset,
         now: p.now,
         used: &p.points,
+        since: p.since,
         projection,
         warn: out.is_some(),
         ticks: &ticks,
@@ -327,7 +340,10 @@ fn week_pace(p: &crate::plan::Pace, tz: &Tz) -> WeekPace {
     let now_x = r2(burn.x(p.now));
     let out_x = out.map(|t| r2(burn.x(t)));
     WeekPace {
-        gone: format!("{:.0}% of the week gone", p.gone),
+        gone: match p.was_reset() {
+            true => format!("{:.0}% of the week gone · reset used {}", p.gone, tz.when(p.since)),
+            false => format!("{:.0}% of the week gone", p.gone),
+        },
         chip,
         chip_tone,
         chip_title,
@@ -772,7 +788,7 @@ async fn all_tasks(
 /// What the page needs of the plan's samples (M13).
 struct PlanData {
     latest: Option<crate::plan::Sample>,
-    /// Tokens since the current 5-hour window and week began.
+    /// Tokens since the current 5-hour window and week began (the week: or since its last reset used).
     five_now: Tokens,
     week_now: Tokens,
     /// The samples in the chart's range, for the strip.
@@ -797,14 +813,13 @@ async fn plan_data(c: &mut Conn, now: i64, from: i64, to: i64) -> anyhow::Result
         }
     };
     let five_now = since(c, latest.and_then(|s| s.five_reset), FIVE_HOURS).await?;
-    let week_now = since(c, latest.and_then(|s| s.week_reset), WEEK).await?;
-    Ok(PlanData {
-        latest,
-        five_now,
-        week_now,
-        samples: crate::plan::between(c, from, to).await?,
-        pace: crate::plan::week_pace(c, now).await?,
-    })
+    // What was spent for the week's %: since a reset used in it, if there was one.
+    let pace = crate::plan::week_pace(c, now).await?;
+    let week_now = match &pace {
+        Some(p) => total(c, p.since, now).await?,
+        None => since(c, latest.and_then(|s| s.week_reset), WEEK).await?,
+    };
+    Ok(PlanData { latest, five_now, week_now, samples: crate::plan::between(c, from, to).await?, pace })
 }
 
 /// "3 h 20 min", "4 days": how long until `t`.
