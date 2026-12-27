@@ -176,7 +176,7 @@ fn task_at(touches: &[(i64, i64)], at: i64) -> Option<i64> {
     i.checked_sub(1).map(|i| touches[i].1)
 }
 
-fn parse_time(s: &str) -> Option<i64> {
+pub fn parse_time(s: &str) -> Option<i64> {
     let t = time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339).ok()?;
     Some((t.unix_timestamp_nanos() / 1_000_000) as i64)
 }

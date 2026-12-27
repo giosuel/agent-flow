@@ -62,8 +62,11 @@ fn pace_json(p: &crate::plan::Pace) -> Value {
     let mut v = json!({
         "week_gone": one(p.gone),
         "ahead_points": one(p.ahead()),
-        "note": "ahead_points: % used less % of the week gone (negative: behind an even pace). runs_out_at: when it reaches 100% at the last 24 hours' pace, if that's before the reset; otherwise at_reset says where that pace ends. used_up_at: when it reached 100%, once it has.",
+        "note": "ahead_points: % used less where an even pace would be, from 0% at the week's start (or at reset_used_at, when the owner used a usage reset this week: the count began again there) to 100% at the reset (negative: behind). runs_out_at: when it reaches 100% at the last 24 hours' pace, if that's before the reset; otherwise at_reset says where that pace ends. used_up_at: when it reached 100%, once it has.",
     });
+    if p.was_reset() {
+        v["reset_used_at"] = json!(rfc3339(p.since));
+    }
     if let (Some(day), Some(week)) = (p.day_rate, p.week_rate) {
         v["per_day_last_24h"] = json!(one(day));
         v["per_day_this_week"] = json!(one(week));
@@ -103,7 +106,9 @@ async fn plan(c: &mut Conn, now: i64) -> anyhow::Result<Value> {
         // The week's % is its pace's (the highest sample), as on the Usage page (04-2).
         let pace = if five { None } else { crate::plan::week_pace(c, now).await? };
         let pct = pace.as_ref().map_or(pct, |p| p.used);
-        let so_far = sum(&usage::per_project(c, reset - len, now).await?, None);
+        // What was spent for that %: since a reset used this week, if there was one.
+        let from = pace.as_ref().map_or(reset - len, |p| p.since);
+        let so_far = sum(&usage::per_project(c, from, now).await?, None);
         let mut past = Vec::new();
         for p in crate::plan::past(c, five, now, if five { 12 } else { 6 }).await? {
             past.push((p, sum(&usage::per_project(c, p.start, p.end).await?, None)));
@@ -261,7 +266,11 @@ pub fn print(v: &Value, all: bool) -> String {
                 "on".to_owned()
             };
             let mut line =
-                format!("{side} an even pace ({:.0}% of the week gone)", pace["week_gone"].as_f64().unwrap_or(0.0));
+                format!("{side} an even pace ({:.0}% of the week gone", pace["week_gone"].as_f64().unwrap_or(0.0));
+            if let Some(t) = pace["reset_used_at"].as_str() {
+                line += &format!(", reset used {}", local(t));
+            }
+            line.push(')');
             let out_at = pace["runs_out_at"].as_str();
             let used_up = pace["used_up_at"].as_str();
             if let Some(t) = used_up {
@@ -389,6 +398,7 @@ mod tests {
         let now = 1_764_000_000_000_i64;
         let p = crate::plan::Pace {
             start: now - 4 * DAY,
+            since: now - 4 * DAY,
             reset: now + 3 * DAY,
             now,
             used: 100.0,

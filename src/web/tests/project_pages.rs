@@ -381,7 +381,7 @@ async fn the_dashboard_has_an_overview_of_the_plan_today_the_machine_and_builds(
             five_hour: Some(crate::plan::Window { used_percentage: 42.0, resets_at: now / 1000 + 3_600 }),
             seven_day: Some(crate::plan::Window { used_percentage: 71.0, resets_at: now / 1000 + 2 * 86_400 }),
         };
-        crate::plan::store(c, &l, now, None, "m").await?;
+        crate::plan::store(c, &l, now, None, None, "m").await?;
         Ok(())
     })
     .await
@@ -406,7 +406,7 @@ async fn the_plan_tile_says_resets_only_with_a_time() {
             five_hour: Some(crate::plan::Window { used_percentage: 42.0, resets_at: now / 1000 - 3_600 }),
             seven_day: Some(crate::plan::Window { used_percentage: 71.0, resets_at: now / 1000 + 2 * 86_400 }),
         };
-        crate::plan::store(c, &l, now - 2 * 3_600_000, None, "m").await?;
+        crate::plan::store(c, &l, now - 2 * 3_600_000, None, None, "m").await?;
         Ok(())
     })
     .await

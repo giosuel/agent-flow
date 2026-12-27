@@ -60,6 +60,10 @@ async fn usage_api(
 #[derive(Deserialize)]
 struct PlanBody {
     rate_limits: crate::plan::Limits,
+    /// When the session had the reply the windows are from (Unix ms); a `flow` from before
+    /// 2026-12-27 doesn't say.
+    #[serde(default)]
+    replied_at: Option<i64>,
     #[serde(default)]
     machine: String,
 }
@@ -73,7 +77,9 @@ async fn plan(State(state): State<AppState>, Extension(actor): Extension<Actor>,
     let now = crate::util::now_ms();
     match state
         .db
-        .run(async move |c| crate::plan::store(c, &b.rate_limits, now, Some(project_id), &b.machine).await)
+        .run_write(async move |c| {
+            crate::plan::store(c, &b.rate_limits, now, b.replied_at, Some(project_id), &b.machine).await
+        })
         .await
     {
         Ok(stored) => {

@@ -87,7 +87,10 @@ pub async fn load(c: &mut Conn, now: i64, tz: &Tz, online: usize, agents: usize)
             };
             let live = reset > now;
             let pct = if live { pct } else { 0.0 };
-            let mark = live.then(|| ((now - (reset - len)) as f64 / len as f64 * 100.0).clamp(0.0, 100.0));
+            let mark = live.then(|| match &pace {
+                Some(p) if len == WEEK => p.even_at(now),
+                _ => ((now - (reset - len)) as f64 / len as f64 * 100.0).clamp(0.0, 100.0),
+            });
             let when = if !live {
                 "reset".to_owned()
             } else if len == FIVE_HOURS {

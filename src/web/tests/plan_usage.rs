@@ -90,7 +90,7 @@ async fn a_plan_window_that_has_reset_says_so_once() {
             five_hour: Some(Window { used_percentage: 70.0, resets_at: (now - 3_600_000) / 1000 }),
             seven_day: None,
         };
-        crate::plan::store(c, &l, now - 7_200_000, None, "m").await?;
+        crate::plan::store(c, &l, now - 7_200_000, None, None, "m").await?;
         Ok(())
     })
     .await
@@ -114,8 +114,8 @@ async fn the_weeks_number_and_its_pace_agree() {
         let l =
             |pct: f64| Limits { five_hour: None, seven_day: Some(Window { used_percentage: pct, resets_at: reset }) };
         // One session says 50%; an idle one then sends the 30% of its last reply.
-        assert!(crate::plan::store(c, &l(50.0), now - 2 * 3_600_000, None, "a").await?.kept);
-        assert!(crate::plan::store(c, &l(30.0), now - 3_600_000, None, "b").await?.kept);
+        assert!(crate::plan::store(c, &l(50.0), now - 2 * 3_600_000, None, None, "a").await?.kept);
+        assert!(crate::plan::store(c, &l(30.0), now - 3_600_000, None, None, "b").await?.kept);
         Ok(())
     })
     .await
@@ -152,7 +152,7 @@ async fn the_usage_page_draws_the_weeks_pace() {
         for (at, pct) in [(start + 2 * day, 20.0), (now - day, 30.0), (now - 12 * h, 45.0), (now - 60_000, 60.0)] {
             let l =
                 Limits { five_hour: None, seven_day: Some(Window { used_percentage: pct, resets_at: reset / 1000 }) };
-            crate::plan::store(c, &l, at, None, "m").await?;
+            crate::plan::store(c, &l, at, None, None, "m").await?;
         }
         Ok(())
     })
@@ -186,6 +186,46 @@ async fn the_usage_page_draws_the_weeks_pace() {
     let pace = &v["plan"]["week"]["pace"];
     assert_eq!((pace["ahead_points"].as_f64(), pace["per_day_last_24h"].as_f64()), (Some(10.0), Some(30.0)), "{v}");
     assert!(pace["runs_out_at"].as_str().is_some() && pace["at_reset"].is_null(), "{v}");
+}
+
+#[tokio::test]
+async fn a_reset_used_this_week_shows_on_every_page() {
+    // The owner, 2026-12-27: "agentflow shows the wrong usage numbers since I manually used a reset
+    // this week. is there any way we can detect this?"
+    let s = TestServer::start().await;
+    let token = s.token(TokenKind::Project, Some("vinculum")).await;
+    let cookie = s.owner_cookie().await;
+    let (now, day) = (crate::util::now_ms(), 86_400_000_i64);
+    let reset = (now + 2 * day) / 1000;
+    s.db.run(async move |c| {
+        let l = crate::plan::Limits {
+            five_hour: None,
+            seven_day: Some(crate::plan::Window { used_percentage: 94.0, resets_at: reset }),
+        };
+        crate::plan::store(c, &l, now - day, Some(now - day), None, "m").await
+    })
+    .await
+    .unwrap();
+    // As `flow statusline` sends it.
+    let r = s
+        .http
+        .post(s.url("/api/usage/plan"))
+        .bearer_auth(&token)
+        .json(&json!({"rate_limits": {"seven_day": {"used_percentage": 12, "resets_at": reset}}, "replied_at": now - 1000, "machine": "m"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.json::<Value>().await.unwrap()["kept"], true);
+    let page = owner_page(&s, &cookie, "/usage").await;
+    assert!(page.contains("% of the week gone · reset used "), "{page}");
+    assert!(page.contains("12% used since the reset, with an even pace at 0%"), "{page}");
+    assert!(page.contains("The pace shows three hours after the reset."), "{page}");
+    assert_eq!(page.matches(r#"class="even""#).count(), 2, "the even pace starts again: {page}");
+    let home = owner_page(&s, &cookie, "/").await;
+    assert!(home.contains("12% · ") && !home.contains("94% · "), "{home}");
+    let v: Value = s.http.get(s.url("/api/usage")).bearer_auth(&token).send().await.unwrap().json().await.unwrap();
+    assert_eq!(v["plan"]["week"]["used"], 12.0, "{v}");
+    assert!(v["plan"]["week"]["pace"]["reset_used_at"].as_str().is_some(), "{v}");
 }
 
 #[tokio::test]
