@@ -584,10 +584,26 @@ pub struct NewJob {
     pub on_milestone: Option<i64>,
 }
 
-pub async fn create(conn: &mut Conn, j: &NewJob) -> anyhow::Result<i64> {
-    if j.command.is_empty() || j.command.iter().map(String::len).sum::<usize>() > 8000 {
+/// The longest command a job takes, in bytes: it's kept with the job and shown on its page.
+const COMMAND_MAX: usize = 8000;
+
+/// Checked by `flow remote` before it uploads anything, and by the server again.
+pub fn check_command(command: &[String]) -> anyhow::Result<()> {
+    if command.is_empty() {
         bail!("give the command to run, e.g. -- cargo build --release");
     }
+    let len = command.iter().map(String::len).sum::<usize>();
+    if len > COMMAND_MAX {
+        bail!(
+            "the command is {len} bytes long, and a job takes {COMMAND_MAX} at most: \
+             put it in a script in your checkout and run that, e.g. -- sh scripts/job.sh"
+        );
+    }
+    Ok(())
+}
+
+pub async fn create(conn: &mut Conn, j: &NewJob) -> anyhow::Result<i64> {
+    check_command(&j.command)?;
     let name = j.name.trim();
     if name.is_empty() || name.chars().count() > 120 || name.contains('\n') {
         bail!("give the job a name, a few words on one line: flow remote --name \"Tests for PR #170\" -- …");
@@ -1666,6 +1682,12 @@ fi
     )
 }
 
+/// Where a job's own sccache server listens on a Mac and on Windows (Linux has a socket, see
+/// `job_script`): below the ports systems hand out by themselves.
+fn sccache_port(id: i64) -> i64 {
+    20_000 + id.rem_euclid(10_000)
+}
+
 /// The script a builder runs for a job: the command in a unit of its own, at low priority, with a
 /// memory limit that leaves the owner room.
 ///
@@ -1674,6 +1696,13 @@ fi
 /// it is hidden from the unit (`HIDE`), where `guard_script` found that this works (`hide`);
 /// systemd then gives the unit a user namespace too, which also keeps it out of the builder's
 /// memory. Where it can't be done the job runs as before, and the job and the owner are told.
+///
+/// sccache's server does the compiling, and the first compile starts it, inside its job's unit. So
+/// each job has a server of its own: one that jobs share ends with the job that started it, in the
+/// middle of the others' compiles, and its memory limit and pauses are that job's (Imaginarium,
+/// 2026-12-28). It listens on a socket in a folder that systemd removes with the unit; the cache
+/// is shared. It has no idle timeout: sccache's counts from the last request, so a server quits
+/// in the middle of a compile of more than ten minutes, or of a job that was paused.
 ///
 /// The script itself runs outside that unit, so it takes none of its programs from the folders
 /// in the home that jobs write to: those are on the job's PATH only.
@@ -1686,7 +1715,9 @@ W=$(PATH="$J" command -v sccache 2>/dev/null || true)
 {hide}exec systemd-run --user --quiet --wait --pipe --collect --unit=af-job-{id} --working-directory="$PWD" \
   -p CPUWeight=10 -p IOWeight=10 -p Nice=10 -p MemoryHigh={mem_high}G -p MemoryMax={mem_max}G "$@" \
   -E PATH="$J" -E CARGO_TARGET_DIR="$HOME"/{base}/target -E CARGO_BUILD_JOBS={threads} -E CARGO_TERM_COLOR=never -E NO_COLOR=1 \
-  ${{W:+-E RUSTC_WRAPPER="$W" -E SCCACHE_DIR="$HOME"/{root}/.sccache -E SCCACHE_CACHE_SIZE=60G}} \
+  ${{W:+-E RUSTC_WRAPPER="$W" -E SCCACHE_DIR="$HOME"/{root}/.sccache -E SCCACHE_CACHE_SIZE=60G \
+    -E SCCACHE_IDLE_TIMEOUT=0 -p RuntimeDirectory=af-job-{id} -p RuntimeDirectoryMode=0700 \
+    -E SCCACHE_SERVER_UDS="${{XDG_RUNTIME_DIR:-/run/user/$(id -u)}}/af-job-{id}/sccache.sock"}} \
   -- sh -c {cmd}
 "#,
         workdir = sh_quote(&workdir),
@@ -1705,6 +1736,9 @@ W=$(PATH="$J" command -v sccache 2>/dev/null || true)
 /// a group of processes: the scheduler's pause when memory runs short is all there is.
 ///
 /// Its programs come by full path, never from the folders jobs write to (`J`, the job's PATH).
+/// The job's sccache server leaves the process group, so it's stopped at the end, in the sandbox
+/// like the job; a cancelled job's ends by itself after two hours without a request (longer than
+/// any one compile, see `job_script`).
 fn job_script_mac(server: &BuildServer, job: &Job, threads: i64, hide: bool) -> String {
     let (workdir, base) = job_dirs(server, job);
     // The builder's own PATH has the system's programs first; a job's has Homebrew's before them.
@@ -1714,16 +1748,18 @@ cd "$HOME"/{workdir} || exit 97
 W=$(PATH="$J" command -v sccache 2>/dev/null || true)
 {hide}/bin/mkdir -p "$P" && echo $$ > "$P/af-job-{id}.pid" || exit 97
 set -- /usr/bin/env PATH="$J" CARGO_TARGET_DIR="$HOME"/{base}/target CARGO_BUILD_JOBS={threads} CARGO_TERM_COLOR=never NO_COLOR=1 \
-  ${{W:+RUSTC_WRAPPER="$W" SCCACHE_DIR="$HOME"/{root}/.sccache SCCACHE_CACHE_SIZE=60G}}
+  ${{W:+RUSTC_WRAPPER="$W" SCCACHE_DIR="$HOME"/{root}/.sccache SCCACHE_CACHE_SIZE=60G SCCACHE_SERVER_PORT={port} SCCACHE_IDLE_TIMEOUT=7200}}
 [ -n "$S" ] && set -- /usr/bin/sandbox-exec -p "$S" "$@"
 /usr/bin/nice -n 10 "$@" /bin/sh -c {cmd}
 c=$?
+[ -z "$W" ] || "$@" "$W" --stop-server >/dev/null 2>&1
 /bin/rm -f "$P/af-job-{id}.pid"
 exit $c
 "#,
         workdir = sh_quote(&workdir),
         hide = if hide { HIDE_MAC.to_owned() } else { format!("{MAC_JOBS}\nS=\n") },
         id = job.id,
+        port = sccache_port(job.id),
         base = sh_quote(&base),
         root = sh_quote(&server.root),
         cmd = sh_quote(&format!("exec 2>&1; {}", job.command_line())),
@@ -1740,12 +1776,13 @@ fn job_script_windows(server: &BuildServer, job: &Job, threads: i64, mem_max: f6
         r#"J="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
 cd "$HOME"/{workdir} || exit 97
 W=$(PATH="$J" command -v sccache 2>/dev/null || true)
-if [ -n "$W" ]; then export RUSTC_WRAPPER="$W" SCCACHE_DIR="$HOME"/{root}/.sccache SCCACHE_CACHE_SIZE=60G; fi
+if [ -n "$W" ]; then export RUSTC_WRAPPER="$W" SCCACHE_DIR="$HOME"/{root}/.sccache SCCACHE_CACHE_SIZE=60G SCCACHE_SERVER_PORT={port} SCCACHE_IDLE_TIMEOUT=0; fi
 export CARGO_TARGET_DIR="$HOME"/{base}/target CARGO_BUILD_JOBS={threads} CARGO_TERM_COLOR=never NO_COLOR=1 PATH="$J"
 exec "$AGENTFLOW_BUILDER" job run {id} --memory {mem_max} {cmd}
 "#,
         workdir = sh_quote(&workdir),
         id = job.id,
+        port = sccache_port(job.id),
         base = sh_quote(&base),
         root = sh_quote(&server.root),
         cmd = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(format!("exec 2>&1; {}", job.command_line())),
@@ -2795,6 +2832,37 @@ mod tests {
         // Where the check found it can't be hidden, the unit is started without.
         let open = job_script(&server, &job, 8, 30.0, 60.0, false);
         assert!(open.contains("\nset --\nexec systemd-run") && !open.contains("InaccessiblePaths"), "{open}");
+    }
+
+    /// Imaginarium, 2026-12-28: a job's sccache server ended with it and took the compiles of the
+    /// jobs next to it along. Each has its own now, with the cache shared.
+    #[test]
+    fn each_job_has_an_sccache_server_of_its_own() {
+        let server = BuildServer { name: "hq".into(), root: "agentflow".into(), ..Default::default() };
+        let (mut a, mut b) = (test_job(9748, 1), test_job(9749, 1));
+        a.command = vec!["true".into()];
+        b.command = a.command.clone();
+        let linux = |j: &Job| job_script(&server, j, 8, 30.0, 60.0, true);
+        let script = linux(&a);
+        assert!(script.contains("-p RuntimeDirectory=af-job-9748 -p RuntimeDirectoryMode=0700"), "{script}");
+        assert!(script.contains("/af-job-9748/sccache.sock\"}"), "{script}");
+        assert!(linux(&b).contains("/af-job-9749/sccache.sock\"}"));
+        for j in [&a, &b] {
+            let port = format!("SCCACHE_SERVER_PORT={}", 20_000 + j.id);
+            assert!(job_script_mac(&server, j, 8, true).contains(&port));
+            assert!(job_script_windows(&server, j, 8, 60.0).contains(&port));
+            assert!(linux(j).contains("-E SCCACHE_IDLE_TIMEOUT=0 "), "a long compile keeps its server");
+            assert!(linux(j).contains(r#"SCCACHE_DIR="$HOME"/agentflow/.sccache"#), "one cache for all");
+        }
+        assert!((20_000..30_000).contains(&sccache_port(1_234_567)), "below the ports systems hand out");
+    }
+
+    #[test]
+    fn a_command_thats_too_long_says_so() {
+        assert!(check_command(&["x".repeat(COMMAND_MAX)]).is_ok());
+        let e = check_command(&["sh".into(), "-c".into(), "x".repeat(COMMAND_MAX)]).unwrap_err().to_string();
+        assert!(e.contains("8004 bytes long") && e.contains("script in your checkout"), "{e}");
+        assert!(check_command(&[]).unwrap_err().to_string().contains("give the command"));
     }
 
     /// A Mac's probe: CPU use as it says it (threads), memory from vm_stat, the builds' memory.

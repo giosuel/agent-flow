@@ -1144,6 +1144,7 @@ pub fn remote(config_path: &Path, a: RemoteArgs) -> anyhow::Result<i32> {
         }
         return Ok(if failed == 0 { 0 } else { 1 });
     }
+    crate::remote::check_command(&a.command)?;
     let dir = std::fs::canonicalize(&a.dir).with_context(|| format!("{} doesn't exist", a.dir.display()))?;
     // A snapshot of the checkout (only what the server lacks travels), for builders that connect
     // themselves; an SSH builder reads the checkout on the server's machine as before.

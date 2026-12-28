@@ -77,7 +77,8 @@ without any builds where its agent is.
   only files the server and the builder don't have yet travel, by content, zstd-compressed and
   checked by SHA-256, with new commits as a git bundle.
 - Only files that changed are rewritten, so the build tool rebuilds only that. The target folder
-  stays between jobs, and sccache is used when it's installed there.
+  stays between jobs, and sccache is used when it's installed there: each job has a server of its
+  own, and all of them share one cache.
 - Jobs run in a systemd unit of their own at low CPU and IO weight: they take what the machine's
   user isn't using, run several at once when there's room, and pause when memory runs short.
 - On a Mac, a job runs in a process group of its own at niceness 10, in a sandbox that keeps the
@@ -89,6 +90,7 @@ without any builds where its agent is.
   a desktop, so a test that needs to see or click a real window doesn't work there. Jobs can read the
   builder's token on Windows, and each says so in its output: add only a builder there whose projects
   you trust.
+- A command can be 8,000 bytes long. Put a longer one in a script in your checkout and run that.
 - A job keeps running when the network drops; its output and end are sent when the builder is
   back. `flow remote --cancel 338`, or Ctrl-C, stops it with all its processes.
 - Output streams to the agent and the job's page; the Log gets the job's start and end, with its
