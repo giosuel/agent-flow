@@ -1701,7 +1701,8 @@ fn sccache_port(id: i64) -> i64 {
 /// each job has a server of its own: one that jobs share ends with the job that started it, in the
 /// middle of the others' compiles, and its memory limit and pauses are that job's (Imaginarium,
 /// 2026-12-28). It listens on a socket in a folder that systemd removes with the unit; the cache
-/// is shared.
+/// is shared. It has no idle timeout: sccache's counts from the last request, so a server quits
+/// in the middle of a compile of more than ten minutes, or of a job that was paused.
 ///
 /// The script itself runs outside that unit, so it takes none of its programs from the folders
 /// in the home that jobs write to: those are on the job's PATH only.
@@ -1715,7 +1716,7 @@ W=$(PATH="$J" command -v sccache 2>/dev/null || true)
   -p CPUWeight=10 -p IOWeight=10 -p Nice=10 -p MemoryHigh={mem_high}G -p MemoryMax={mem_max}G "$@" \
   -E PATH="$J" -E CARGO_TARGET_DIR="$HOME"/{base}/target -E CARGO_BUILD_JOBS={threads} -E CARGO_TERM_COLOR=never -E NO_COLOR=1 \
   ${{W:+-E RUSTC_WRAPPER="$W" -E SCCACHE_DIR="$HOME"/{root}/.sccache -E SCCACHE_CACHE_SIZE=60G \
-    -p RuntimeDirectory=af-job-{id} -p RuntimeDirectoryMode=0700 \
+    -E SCCACHE_IDLE_TIMEOUT=0 -p RuntimeDirectory=af-job-{id} -p RuntimeDirectoryMode=0700 \
     -E SCCACHE_SERVER_UDS="${{XDG_RUNTIME_DIR:-/run/user/$(id -u)}}/af-job-{id}/sccache.sock"}} \
   -- sh -c {cmd}
 "#,
@@ -1736,7 +1737,8 @@ W=$(PATH="$J" command -v sccache 2>/dev/null || true)
 ///
 /// Its programs come by full path, never from the folders jobs write to (`J`, the job's PATH).
 /// The job's sccache server leaves the process group, so it's stopped at the end, in the sandbox
-/// like the job; a cancelled job's ends by itself after ten minutes without work.
+/// like the job; a cancelled job's ends by itself after two hours without a request (longer than
+/// any one compile, see `job_script`).
 fn job_script_mac(server: &BuildServer, job: &Job, threads: i64, hide: bool) -> String {
     let (workdir, base) = job_dirs(server, job);
     // The builder's own PATH has the system's programs first; a job's has Homebrew's before them.
@@ -1746,7 +1748,7 @@ cd "$HOME"/{workdir} || exit 97
 W=$(PATH="$J" command -v sccache 2>/dev/null || true)
 {hide}/bin/mkdir -p "$P" && echo $$ > "$P/af-job-{id}.pid" || exit 97
 set -- /usr/bin/env PATH="$J" CARGO_TARGET_DIR="$HOME"/{base}/target CARGO_BUILD_JOBS={threads} CARGO_TERM_COLOR=never NO_COLOR=1 \
-  ${{W:+RUSTC_WRAPPER="$W" SCCACHE_DIR="$HOME"/{root}/.sccache SCCACHE_CACHE_SIZE=60G SCCACHE_SERVER_PORT={port}}}
+  ${{W:+RUSTC_WRAPPER="$W" SCCACHE_DIR="$HOME"/{root}/.sccache SCCACHE_CACHE_SIZE=60G SCCACHE_SERVER_PORT={port} SCCACHE_IDLE_TIMEOUT=7200}}
 [ -n "$S" ] && set -- /usr/bin/sandbox-exec -p "$S" "$@"
 /usr/bin/nice -n 10 "$@" /bin/sh -c {cmd}
 c=$?
@@ -1774,7 +1776,7 @@ fn job_script_windows(server: &BuildServer, job: &Job, threads: i64, mem_max: f6
         r#"J="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
 cd "$HOME"/{workdir} || exit 97
 W=$(PATH="$J" command -v sccache 2>/dev/null || true)
-if [ -n "$W" ]; then export RUSTC_WRAPPER="$W" SCCACHE_DIR="$HOME"/{root}/.sccache SCCACHE_CACHE_SIZE=60G SCCACHE_SERVER_PORT={port}; fi
+if [ -n "$W" ]; then export RUSTC_WRAPPER="$W" SCCACHE_DIR="$HOME"/{root}/.sccache SCCACHE_CACHE_SIZE=60G SCCACHE_SERVER_PORT={port} SCCACHE_IDLE_TIMEOUT=0; fi
 export CARGO_TARGET_DIR="$HOME"/{base}/target CARGO_BUILD_JOBS={threads} CARGO_TERM_COLOR=never NO_COLOR=1 PATH="$J"
 exec "$AGENTFLOW_BUILDER" job run {id} --memory {mem_max} {cmd}
 "#,
@@ -2849,6 +2851,7 @@ mod tests {
             let port = format!("SCCACHE_SERVER_PORT={}", 20_000 + j.id);
             assert!(job_script_mac(&server, j, 8, true).contains(&port));
             assert!(job_script_windows(&server, j, 8, 60.0).contains(&port));
+            assert!(linux(j).contains("-E SCCACHE_IDLE_TIMEOUT=0 "), "a long compile keeps its server");
             assert!(linux(j).contains(r#"SCCACHE_DIR="$HOME"/agentflow/.sccache"#), "one cache for all");
         }
         assert!((20_000..30_000).contains(&sccache_port(1_234_567)), "below the ports systems hand out");
