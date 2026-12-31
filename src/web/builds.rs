@@ -27,7 +27,10 @@ use crate::{mcp, projects};
 
 pub fn routes() -> Router<AppState> {
     Router::new()
-        .route("/api/builds", get(products).post(upload))
+        .route(
+            "/api/builds",
+            get(products).post(upload).layer(axum::middleware::from_fn(super::answer_refused_uploads)),
+        )
         .route("/api/builds/{product}", get(list))
         .route("/api/builds/{product}/{number}", get(one))
         .route("/api/builds/{product}/{number}/archive", get(archive))
@@ -178,10 +181,13 @@ struct UploadQuery {
     built_at: String,
     /// An older build moved over: the number it had, if it's free.
     number: Option<i64>,
-    /// Only check what's asked, without a build: the client asks first, because a refusal in the
-    /// middle of a large upload reaches it only as a dropped connection.
+    /// Only check what's asked, without a build: the client asks first, rather than send up to 2 GB
+    /// for a refusal.
     #[serde(default)]
     check: bool,
+    /// With `check`: the archive's size in bytes (a flow from before 2026-12-31 doesn't say).
+    #[serde(default)]
+    size: u64,
 }
 
 /// The features, sent as a JSON list of "Title: what to do".
@@ -210,6 +216,27 @@ async fn product_project(
     }
     Ok(p)
 }
+
+/// Whether the disk takes `size` more bytes and keeps its floor free; else the refusal.
+fn check_room(state: &AppState, dir: &std::path::Path, size: u64) -> Result<(), Box<Response>> {
+    let floor = state.config.build_free_gb << 30;
+    let gb = |b: u64| format!("{:.1} GB", b as f64 / (1u64 << 30) as f64);
+    match free_bytes(dir) {
+        Ok(free) if free < floor.saturating_add(size) => Err(Box::new(json_error(
+            StatusCode::INSUFFICIENT_STORAGE,
+            format!(
+                "the server's disk is nearly full: it has {} free and keeps {} free for other projects; this build needs {}",
+                gb(free),
+                gb(floor),
+                gb(size)
+            ),
+        ))),
+        Ok(_) => Ok(()),
+        Err(e) => Err(Box::new(json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("checking free space: {e:#}")))),
+    }
+}
+
+const UPLOADING: &str = "another build is uploading; try again in a minute";
 
 async fn upload(
     State(state): State<AppState>,
@@ -286,38 +313,32 @@ async fn upload(
             Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
         }
     }
+    let incoming = builds_dir(&state).join(".incoming");
+    if let Err(e) = tokio::fs::create_dir_all(&incoming).await {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}"));
+    }
     if q.check {
+        if state.uploads.try_lock().is_err() {
+            return json_error(StatusCode::TOO_MANY_REQUESTS, UPLOADING);
+        }
+        if let Err(res) = check_room(&state, &incoming, q.size) {
+            return *res;
+        }
         return Json(json!({"ok": true})).into_response();
     }
 
     // One upload at a time: each may take 2 GB of disk until it's checked.
     let Ok(uploading) = state.uploads.clone().try_lock_owned() else {
-        return json_error(StatusCode::TOO_MANY_REQUESTS, "another build is uploading; try again in a minute");
+        return json_error(StatusCode::TOO_MANY_REQUESTS, UPLOADING);
     };
-    // Stream the archive to a file first: builds are large, and nothing is kept unless it checks out.
-    let incoming = builds_dir(&state).join(".incoming");
-    if let Err(e) = tokio::fs::create_dir_all(&incoming).await {
-        return json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}"));
-    }
     // The archive's size if the client said it, else the most it may be.
     let declared: Option<u64> =
         headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok());
     let limit = declared.unwrap_or(builds::MAX_BYTES).min(builds::MAX_BYTES);
-    let floor = state.config.build_free_gb << 30;
-    match free_bytes(&incoming) {
-        Ok(free) if free < floor + limit => {
-            return json_error(
-                StatusCode::INSUFFICIENT_STORAGE,
-                format!(
-                    "the server has {} GB free and keeps {} GB free for other projects; this build doesn't fit",
-                    free >> 30,
-                    state.config.build_free_gb
-                ),
-            );
-        }
-        Ok(_) => {}
-        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("checking free space: {e:#}")),
+    if let Err(res) = check_room(&state, &incoming, limit) {
+        return *res;
     }
+    // Stream the archive to a file first: builds are large, and nothing is kept unless it checks out.
     let tmp = Incoming(incoming.join(format!("{}.tar", new_secret(""))));
     let result = async {
         let mut file = tokio::fs::File::create(&tmp.0).await?;

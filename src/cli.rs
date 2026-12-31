@@ -1517,9 +1517,10 @@ pub fn publish(config_path: &Path, a: PublishArgs) -> anyhow::Result<()> {
         ("built_at", a.built_at.clone().unwrap_or_default()),
         ("number", a.number.map(|n| n.to_string()).unwrap_or_default()),
     ]);
-    // Everything the server would refuse is asked first: a refusal during the upload arrives
-    // only as a dropped connection.
-    client.post_json(&format!("/api/builds?{query}&check=true"), &serde_json::json!({}))?;
+    // Everything the server would refuse is asked first, its disk included: no need to send up to
+    // 2 GB for that.
+    let size = file.metadata()?.len();
+    client.post_json(&format!("/api/builds?{query}&check=true&size={size}"), &serde_json::json!({}))?;
     let res = client.post_file(&format!("/api/builds?{query}"), file)?;
     println!(
         "Published {} as #{} ({}). The owner runs it with: {}",

@@ -411,3 +411,34 @@ async fn a_withdrawn_builds_name_is_never_given_again() {
     let second = publish(6).await;
     assert_eq!(second, format!("{first}-2"));
 }
+
+/// Imaginarium, 2026-12-31: a build that didn't fit on the server's disk ended with "send failed
+/// because receiver is gone". flow says what the server said, also when it stops reading an upload
+/// in the middle.
+#[tokio::test]
+async fn flow_says_why_an_upload_was_refused() {
+    // A floor no disk has free.
+    let s = TestServer::start_with(|c, _| c.build_free_gb = 1 << 20).await;
+    let token = s.token(TokenKind::Project, Some("imaginarium")).await;
+    let base = s.url("");
+    tokio::task::spawn_blocking(move || {
+        let client = crate::cli::Client::with_token(&base, &token);
+        // More than the connection's buffers hold, so the server stops reading in the middle.
+        let file = tempfile::NamedTempFile::new().unwrap();
+        file.as_file().set_len(64 << 20).unwrap();
+        let q = "/api/builds?product=imaginarium&summary=x&entry=x";
+        for _ in 0..5 {
+            let e = client.post_file(q, file.reopen().unwrap()).unwrap_err();
+            assert!(format!("{e:#}").contains("this build needs 0.1 GB"), "{e:#}");
+        }
+        // A job's snapshot, too.
+        let e = client.post_file("/api/remote/blobs", file.reopen().unwrap()).unwrap_err();
+        assert!(format!("{e:#}").contains("the server's disk is nearly full"), "{e:#}");
+        // flow publish asks before it uploads, with the archive's size.
+        let ask = |q: &str| client.post_json(&format!("{q}&check=true&size=67108864"), &serde_json::json!({}));
+        let e = ask(q).unwrap_err();
+        assert!(format!("{e:#}").contains("this build needs 0.1 GB"), "{e:#}");
+    })
+    .await
+    .unwrap();
+}

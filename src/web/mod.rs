@@ -855,6 +855,32 @@ async fn security_headers(req: Request, next: Next) -> Response {
     res
 }
 
+/// For the routes that take large uploads: a refused one is read to its end before the answer goes
+/// out. A server that answers and closes in the middle breaks the client's connection while it's
+/// still sending, and flow then said "send failed because receiver is gone" instead of why
+/// (Imaginarium, 2026-12-31). Nothing of it is kept; a client that's slower than this gets the
+/// broken connection.
+async fn answer_refused_uploads(req: Request, next: Next) -> Response {
+    use futures::StreamExt;
+    use std::time::Duration;
+    let (parts, body) = req.into_parts();
+    // Shared with the handler, which may stop reading anywhere.
+    let body = std::sync::Arc::new(tokio::sync::Mutex::new(body.into_data_stream()));
+    let given = futures::stream::unfold(body.clone(), async |b| {
+        let chunk = b.lock().await.next().await?;
+        Some((chunk, b))
+    });
+    let res = next.run(Request::from_parts(parts, axum::body::Body::from_stream(given))).await;
+    if !res.status().is_success() {
+        let rest = async {
+            let mut body = body.lock().await;
+            while let Ok(Some(Ok(_))) = tokio::time::timeout(Duration::from_secs(10), body.next()).await {}
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(300), rest).await;
+    }
+    res
+}
+
 /// A JSON error for API calls and the pages' scripts.
 pub fn json_error(status: StatusCode, message: impl Into<String>) -> Response {
     (status, axum::Json(serde_json::json!({"error": message.into()}))).into_response()
