@@ -34,9 +34,19 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/builders/connect", get(connect))
         .route("/api/builders/blobs", post(blobs_out))
-        .route("/api/builders/results/{job}/{name}", post(result_in).layer(DefaultBodyLimit::max(MAX_PACK)))
+        .route(
+            "/api/builders/results/{job}/{name}",
+            post(result_in)
+                .layer(DefaultBodyLimit::max(MAX_PACK))
+                .layer(axum::middleware::from_fn(super::answer_refused_uploads)),
+        )
         .route("/api/remote/blobs/missing", post(missing))
-        .route("/api/remote/blobs", post(blobs_in).layer(DefaultBodyLimit::max(MAX_PACK)))
+        .route(
+            "/api/remote/blobs",
+            post(blobs_in)
+                .layer(DefaultBodyLimit::max(MAX_PACK))
+                .layer(axum::middleware::from_fn(super::answer_refused_uploads)),
+        )
         .route("/api/remote/base", get(base))
         .route("/api/remote/jobs/{id}/results/{name}", get(result_out))
 }
