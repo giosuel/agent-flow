@@ -1070,7 +1070,8 @@ ol.lrows { padding: 0; margin: 0; list-style: none; gap: 0; }
 .api-route b { color: var(--accent-ink, var(--accent)); }
 @media (max-width: 700px) {
   .sl-head { flex-direction: column; gap: 0; }
-  .sl-head .sl-add-btn { order: -1; align-self: flex-end; margin-bottom: -34px; }
+  /* Beside the heading, and above its box, or a tap hits the heading. */
+  .sl-head .sl-add-btn { order: -1; align-self: flex-end; margin-bottom: -34px; position: relative; z-index: 1; }
   .sl-head h2 { padding-right: 130px; }
   .sl-item > summary { grid-template-columns: 10px minmax(0, 1fr) 18px; padding: 14px; }
   .sl-item > summary > .sl-machine, .sl-item > summary > .sl-chips, .sl-item > summary > .sl-proj { grid-column: 2; justify-content: flex-start; text-align: left; }
