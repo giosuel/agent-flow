@@ -22,6 +22,7 @@ mod conversations;
 mod dashboard;
 mod decisions;
 mod editor;
+pub mod extapis;
 mod handbook;
 mod icons;
 mod links;
@@ -164,6 +165,7 @@ pub fn router(state: AppState) -> Router {
         .merge(approvals::routes())
         .merge(sync::routes())
         .merge(builders::routes())
+        .merge(extapis::routes())
         .merge(builders::admin_routes())
         .merge(consultant::routes())
         .merge(notifications::routes())
@@ -578,6 +580,8 @@ fn is_unlogged(path: &str) -> bool {
         // flow sync after every reply: its rounds are logged by the handler, once and only when
         // something new came (the owner, 2026-11-17: "looks like spam again").
         || path == "/api/sync/state"
+        // Each call to an external API has its own row, with the service, size and time.
+        || path.starts_with("/ext/")
         || path == "/api/sync"
         // A job's output, asked for every second by each waiting `flow remote` and the job's page:
         // the job is in the Log already, with its outcome and lines (the owner, 2026-11-17).
@@ -644,7 +648,9 @@ async fn authenticate(State(state): State<AppState>, jar: CookieJar, mut req: Re
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
-        .map(|t| t.trim().to_owned());
+        .map(|t| t.trim().to_owned())
+        // Only where the service's own libraries send it their way.
+        .or_else(|| path.starts_with("/ext/").then(|| extapis::token_in(req.headers())).flatten());
     let cookie = jar.get(&state.session_cookie_name()).map(|c| c.value().to_owned());
     let via_cookie = bearer.is_none() && cookie.is_some();
 
@@ -759,7 +765,7 @@ fn wants_html(headers: &HeaderMap) -> bool {
 }
 
 fn unauthenticated(path: &str, html: bool) -> Response {
-    if html && !path.starts_with("/api/") && !path.starts_with("/mcp") {
+    if html && !["/api/", "/mcp", "/ext/"].iter().any(|p| path.starts_with(p)) {
         // Back to the page after signing in, e.g. an approval link opened on the phone.
         let plain = path.chars().all(|c| c.is_ascii_alphanumeric() || "/-_.".contains(c));
         return if plain && path != "/" && !path.starts_with("//") {
@@ -779,6 +785,8 @@ fn via_for(path: &str) -> Via {
         Via::Mcp
     } else if path.starts_with("/api/") {
         Via::Api
+    } else if path.starts_with("/ext/") {
+        Via::External
     } else {
         Via::Page
     }

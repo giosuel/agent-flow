@@ -76,6 +76,8 @@ pub const CATEGORIES: &[(&str, &str)] = &[
     ("api", "API"),
     ("builds", "Builds & jobs"),
     ("conversations", "Conversations"),
+    // Agents' calls to services AgentFlow holds the keys of (D-339).
+    ("external", "External APIs"),
     // Every person's page actions, not only the viewer's: the key stays "you" for saved filters.
     ("you", "People"),
     ("system", "System"),
@@ -84,6 +86,7 @@ pub const CATEGORIES: &[(&str, &str)] = &[
 /// An entry's category, from where it came in: SQL for the database, [`category`] for archives.
 const CATEGORY_SQL: &str = "CASE WHEN via = 'mcp' THEN 'agents' WHEN via IN ('api', 'cli') THEN 'api' \
     WHEN via = 'build' THEN 'builds' WHEN via = 'session' THEN 'conversations' \
+    WHEN via = 'external' THEN 'external' \
     WHEN via IN ('page', 'button') OR actor_kind = 'owner' THEN 'you' ELSE 'system' END";
 
 pub fn category(via: &str, actor_kind: &str) -> &'static str {
@@ -92,6 +95,7 @@ pub fn category(via: &str, actor_kind: &str) -> &'static str {
         "api" | "cli" => "api",
         "build" => "builds",
         "session" => "conversations",
+        "external" => "external",
         "page" | "button" => "you",
         _ if actor_kind == "owner" => "you",
         _ => "system",
@@ -220,6 +224,12 @@ impl Filter {
 }
 
 /// A page of entries, newest first, older than `before` (a seq) when given.
+/// The last calls to an external API, newest first.
+pub async fn last_external(conn: &mut Conn, api: &str, limit: i64) -> anyhow::Result<Vec<LogRow>> {
+    let sql = format!("SELECT {COLUMNS} FROM log WHERE target = ?1 AND via = 'external' ORDER BY seq DESC LIMIT ?2");
+    q!(sql, api, limit).rows(conn).await?.iter().map(from_row).collect()
+}
+
 pub async fn page(conn: &mut Conn, f: &Filter, before: Option<i64>, limit: i64) -> anyhow::Result<Vec<LogRow>> {
     let (mut sql, mut args) = f.sql();
     if let Some(b) = before {

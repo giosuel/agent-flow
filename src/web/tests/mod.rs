@@ -16,6 +16,7 @@ mod access;
 mod accounts;
 mod build_jobs;
 mod documents;
+mod external_apis;
 mod library;
 mod log_page;
 mod plan_usage;

@@ -205,6 +205,7 @@ fn cat_meta(cat: &str) -> (&'static str, &'static str, &'static str) {
         "api" => ("api", "code"),
         "builds" => ("builds", "hammer"),
         "conversations" => ("conversations", "message"),
+        "external" => ("external", "port"),
         "you" => ("you", "person"),
         _ => ("system", "gear"),
     };
@@ -231,6 +232,16 @@ fn row(r: &LogRow, archived: bool, range: &str, tz: &Tz, known: &Known) -> Row {
         // Its lines are in its file, not each an entry here (T-180).
         actions.push(("Full output".into(), format!("{}/output.txt", super::remote::job_url(*id)), "list"));
     }
+    let external = logdetail::external_of(r);
+    if let Some(d) = &external {
+        fields = logdetail::external_details(r, d, tz);
+        // Only a service there is has a target.
+        if let Some(name) = &r.target {
+            let title = d["title"].as_str().unwrap_or(name);
+            actions.push((format!("Open {title} in Settings"), format!("/settings?s=apis&api={name}"), "out"));
+            actions.push((format!("Filter by {title}"), filter("target", name), "filter"));
+        }
+    }
     if let Some(t) = known.target(r) {
         actions.push((format!("Open the {}", t.what), t.url.clone(), "out"));
     }
@@ -252,10 +263,14 @@ fn row(r: &LogRow, archived: bool, range: &str, tz: &Tz, known: &Known) -> Row {
     if let Some(d) = &r.detail
         && job.is_none()
         && call.is_none()
+        && external.is_none()
     {
         fields.push(Field::mono("Detail", crate::activity::clip(d, 2000)));
     }
-    let (more_title, more) = known.more(r, call.as_ref(), tz);
+    let (more_title, more) = match &external {
+        Some(d) => ("The call", logdetail::external_call(d)),
+        None => known.more(r, call.as_ref(), tz),
+    };
     let (job_outcome, job_ok, lines, more_lines) = match &job {
         Some((_, all)) => {
             // "job #3 on hq: cargo test · ok · 1 m 12 s · 120 lines, 1 warnings, 0 errors"
@@ -284,7 +299,10 @@ fn row(r: &LogRow, archived: bool, range: &str, tz: &Tz, known: &Known) -> Row {
         count: 1,
         archived,
         query: with_field(&format!("cat:{cat}"), "actor", &r.actor),
-        why: logdetail::refusal(r, call.as_ref()),
+        why: match &external {
+            Some(d) => d["refused"].as_str().map(|w| format!("Refused: {w} Nothing was sent.")),
+            None => logdetail::refusal(r, call.as_ref()),
+        },
         fields,
         more_title,
         more,

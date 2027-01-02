@@ -281,12 +281,80 @@ pub fn refusal(r: &LogRow, call: Option<&Value>) -> Option<String> {
 }
 
 /// "14 ms", "2.3 s", "1 m 12 s".
-fn took(ms: i64) -> String {
+pub fn took(ms: i64) -> String {
     match ms {
         ..1_000 => format!("{ms} ms"),
         1_000..60_000 => format!("{}.{} s", ms / 1000, ms % 1000 / 100),
         _ => format!("{} m {} s", ms / 60_000, ms % 60_000 / 1000),
     }
+}
+
+/// What the Log keeps of a call to an external API (`crate::web::extapis`), if this entry is one.
+pub fn external_of(r: &LogRow) -> Option<Value> {
+    if r.via != "external" {
+        return None;
+    }
+    let mut d: Value = serde_json::from_str(r.detail.as_deref()?).ok()?;
+    Some(d.get_mut("external")?.take())
+}
+
+/// A service's answer as a chip's tone.
+pub fn status_tone(status: i64) -> &'static str {
+    match status {
+        200..=299 => "ok",
+        401 | 403 | 429 | 500.. => "warn",
+        _ => "",
+    }
+}
+
+/// A call to an external API: which, when, and what came back.
+pub fn external_details(r: &LogRow, d: &Value, tz: &Tz) -> Vec<Field> {
+    let s = |k: &str| d[k].as_str().unwrap_or("");
+    let n = |k: &str| d[k].as_i64();
+    let mut f = vec![Field {
+        href: r.target.as_ref().map(|t| format!("/settings?s=apis&api={t}")),
+        ..Field::text("Service", s("title"))
+    }];
+    f.push(Field::mono("When", tz.full(r.at)));
+    f.extend(r.duration_ms.map(|ms| Field::mono("Took", took(ms))));
+    if d["refused"].is_null() {
+        let size = crate::notes::size(n("answer").unwrap_or(0));
+        let what = match (r.status, s("answer_kind"), s("error")) {
+            (_, _, why) if !why.is_empty() => why.to_owned(),
+            (None, ..) => "none".to_owned(),
+            (_, "", _) => size,
+            (_, kind, _) => format!("{kind}, {size}"),
+        };
+        f.push(Field { chip: r.status.map(|s| (s.to_string(), status_tone(s))), ..Field::text("Answer", what) });
+    }
+    if let Some(today) = n("today") {
+        let of = n("limit").map(|l| format!(" of {l}")).unwrap_or_default();
+        let s = if today == 1 && of.is_empty() { "" } else { "s" };
+        f.push(Field::text("Today", format!("{today}{of} call{s}")));
+    }
+    if let Some(ip) = &r.ip {
+        f.push(Field::mono("From", ip));
+    }
+    f
+}
+
+/// What was called; of what was sent only its size is kept.
+pub fn external_call(d: &Value) -> Vec<Field> {
+    let s = |k: &str| d[k].as_str().unwrap_or("");
+    let mut f = vec![Field::mono("Method", s("method")), Field::mono("Path", s("path"))];
+    if let Some(sent) = d["sent"].as_i64() {
+        let size = crate::notes::size(sent);
+        f.push(Field::text(
+            "Sent",
+            match (sent, s("sent_kind")) {
+                (0, _) => "nothing".to_owned(),
+                (_, "") => size,
+                (_, kind) => format!("{size} of {kind}"),
+            },
+        ));
+        f.push(Field::text("Kept", "Only sizes: neither what was sent, the answer nor the key is in the Log."));
+    }
+    f
 }
 
 /// The entry's own details.

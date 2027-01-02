@@ -23,6 +23,8 @@ pub enum Via {
     Build,
     /// What Claude sessions and subagents told each other (from their transcripts).
     Session,
+    /// An agent's call to an external API, passed on by AgentFlow (`/ext/…`).
+    External,
 }
 
 impl Via {
@@ -37,6 +39,7 @@ impl Via {
             Via::System => "system",
             Via::Build => "build",
             Via::Session => "session",
+            Via::External => "external",
         }
     }
 }

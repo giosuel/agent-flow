@@ -861,6 +861,7 @@ ol.lrows { padding: 0; margin: 0; list-style: none; gap: 0; }
 .lcat.c-builds { background: var(--tint-orange-bg); color: var(--tint-orange); }
 .lcat.c-conversations { background: var(--tint-green-bg); color: var(--tint-green); }
 .lcat.c-you { background: var(--tint-teal-bg); color: var(--tint-teal); }
+.lcat.c-external { background: var(--tint-violet-bg); color: var(--tint-violet); }
 .lcat.c-system { background: var(--chip); color: var(--ink2); }
 .ls { font-size: var(--fs-label); color: var(--muted); display: inline-flex; align-items: center; justify-content: flex-end; gap: 6px; }
 .lrow.sev-warn .ls { color: var(--warn); }
@@ -1050,6 +1051,23 @@ ol.lrows { padding: 0; margin: 0; list-style: none; gap: 0; }
 .sl-wait { display: flex; align-items: center; gap: 14px; padding: 12px 18px; margin-top: 8px; border: 1px solid var(--warn-line); background: var(--warn-bg); border-radius: var(--r-lg); }
 .sl-wait .sl-name { flex: 1; }
 .sl-wait-btns { display: flex; gap: 8px; flex: none; }
+/* External APIs: an agent's request, the forms behind Replace the key and Edit, and the add form. */
+.sl-wait.api-ask { flex-direction: column; align-items: flex-start; gap: 10px; margin: 0; }
+.api-ask p { margin: 0; color: var(--ink); overflow-wrap: anywhere; }
+.api-forms { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
+.api-forms > details > summary { list-style: none; }
+.api-forms > details > summary::-webkit-details-marker { display: none; }
+.api-forms > details[open] { flex: 1 0 100%; }
+.api-forms > details > form { margin: 10px 0 6px; padding: 14px; border: 1px solid var(--line); border-radius: var(--r-lg); }
+.lim-row.api-paths { flex-direction: column; align-items: stretch; }
+.api-presets { display: flex; flex-wrap: wrap; gap: 8px; }
+.api-presets .btn[aria-pressed=true] { border-color: var(--accent); background: var(--accent-chip); color: var(--accent-chip-ink); }
+.api-add .field[hidden] { display: none; }
+.api-route { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 6px 14px; margin: 0; padding: 12px 14px; border: 1px solid var(--line); border-radius: var(--r-md); background: var(--sunken); font-size: var(--fs-sub); }
+.api-route[hidden] { display: none; }
+.api-route dt { color: var(--muted); }
+.api-route dd { margin: 0; overflow-wrap: anywhere; }
+.api-route b { color: var(--accent-ink, var(--accent)); }
 @media (max-width: 700px) {
   .sl-head { flex-direction: column; gap: 0; }
   .sl-head .sl-add-btn { order: -1; align-self: flex-end; margin-bottom: -34px; }

@@ -77,6 +77,46 @@ document.addEventListener("click", (e) => {
   const button = e.target.closest("#push-on");
   if (button) turnOn(button, document.getElementById("push-status"));
 });
+
+// External APIs: a known service fills in the add form; the header's or parameter's name shows only
+// where the key needs one; and the form says what an agent will call.
+function apiForm(form) {
+  const how = form.querySelector("[data-key-in]");
+  const name = form.querySelector("[data-key-name]");
+  if (how && name) {
+    name.hidden = how.value === "bearer";
+    name.querySelector("span").textContent = how.value === "query" ? "Parameter" : "Header";
+    name.querySelector("input").required = how.value !== "bearer";
+  }
+  const route = form.querySelector("[data-api-route]");
+  if (route) {
+    const f = form.elements;
+    route.querySelector('[data-r="name"]').textContent = f.name.value.trim();
+    route.querySelector('[data-r="base"]').textContent = f.base_url.value.trim().replace(/\/+$/, "");
+    route.hidden = !f.name.value.trim() || !f.base_url.value.trim();
+  }
+}
+document.addEventListener("click", (e) => {
+  const b = e.target.closest("[data-preset]");
+  const form = b && b.closest("form");
+  if (!form) return;
+  for (const x of form.querySelectorAll("[data-preset]")) x.setAttribute("aria-pressed", x === b ? "true" : "false");
+  const f = form.elements;
+  f.title.value = b.dataset.title;
+  f.name.value = b.dataset.preset;
+  f.base_url.value = b.dataset.base;
+  f.key_in.value = b.dataset.in;
+  f.key_name.value = b.dataset.key;
+  apiForm(form);
+  (b.dataset.preset ? f.key : f.name).focus();
+});
+for (const type of ["input", "change"]) {
+  document.addEventListener(type, (e) => {
+    const form = e.target.closest && e.target.closest('form[action^="/settings/apis"]');
+    if (form) apiForm(form);
+  });
+}
+
 document.addEventListener("DOMContentLoaded", () => {
   // Register the worker on every visit so the app keeps receiving pushes after updates.
   if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => {});

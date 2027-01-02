@@ -1,0 +1,106 @@
+{% import "ui.html" as ui %}
+{# The Settings dialog's External APIs section (D-339, D-340; mockups: Apis, ApisAdd): services AgentFlow
+   holds the keys of, a row each, like the build servers. #}
+{#- Where a service is and how it takes its key: the same fields to add one and to edit it. -#}
+{% macro conn(id, c) %}
+  <label class="field">The key goes in<select name="key_in" data-key-in>
+    <option value="header"{% if c.key_in == "header" %} selected{% endif %}>a header of its own</option>
+    <option value="bearer"{% if c.key_in == "bearer" %} selected{% endif %}>Authorization: Bearer</option>
+    <option value="query"{% if c.key_in == "query" %} selected{% endif %}>the address (?key=…)</option></select></label>
+  <label class="field" data-key-name{% if c.key_in == "bearer" %} hidden{% endif %}><span>{% if c.key_in == "query" %}Parameter{% else %}Header{% endif %}</span><input class="mono" name="key_name" value="{{ c.key_name }}" maxlength="60" pattern="[A-Za-z0-9_.\-]+" autocapitalize="none" spellcheck="false" title="Letters, digits, dashes, dots and _"></label>
+{% endmacro %}
+<section aria-labelledby="h-sec">
+  <div class="sl-head"><div><h2 id="h-sec">External APIs</h2>
+    <p class="sub set-lead">Services agents may use without ever getting the key: AgentFlow adds it and passes the call on. Every call is in the <a href="/log?q=cat:external">Log</a>.</p></div>
+    <button class="btn sm sl-add-btn" type="button" data-open="add-api">{{ crate::web::icons::icon("plus")|safe }} Add an API</button></div>
+  {% if let Some((ok, text)) = notice %}{% call ui::toast(crate::web::tone::outcome(ok), text, "as") %}{% endcall %}{% endif %}
+  <div class="slist">
+  {% for a in apis %}
+  <details class="sl-item" id="api-{{ a.name }}"{% if a.open %} open{% endif %}>
+    <summary>
+      <span class="dot {% if a.refused %}warn{% else %}ok{% endif %}" aria-hidden="true"></span>
+      <span class="sl-name"><strong>{{ a.title }}</strong><span class="sub ell">{{ a.line }}</span></span>
+      <span class="sub mono sl-machine">{{ a.base_url }}</span>
+      <span class="sl-chips">{% if !a.asks.is_empty() %}<span class="chip warn">{{ a.asks.len() }} ask{% if a.asks.len() == 1 %}s{% endif %}</span>{% endif %}{% if a.refused %}<span class="chip warn">key refused</span>{% else %}<span class="chip{% if a.today > 0 %} ok{% endif %}">{{ a.today }} today</span>{% endif %}</span>
+      <span class="sub sl-proj">{{ a.projects.join(", ") }}</span>
+      <span class="sl-chev" aria-hidden="true">{{ crate::web::icons::icon("chevron")|safe }}</span>
+    </summary>
+    <div class="sl-body">
+      {% for r in a.asks %}
+      <div class="sl-wait api-ask"><p><b>{{ r.project }}</b> asks to use {{ a.title }}: “{{ r.reason }}”</p>
+        <div class="row"><form method="post" action="/settings/apis/{{ a.name }}/allow"><input type="hidden" name="project" value="{{ r.project_id }}"><button class="btn sm" type="submit">Allow</button></form>
+          <form method="post" action="/settings/apis/{{ a.name }}/deny"><input type="hidden" name="project" value="{{ r.project_id }}"><button class="btn sm secondary" type="submit">Don't allow</button></form></div></div>
+      {% endfor %}
+      <div class="sl-cols">
+        <div class="sl-col">
+          <h3 class="label">Connection</h3>
+          <dl class="kv sl-facts">
+            <dt>Address</dt><dd class="mono">{{ a.base_url }}</dd>
+            <dt>Agents call</dt><dd class="mono">{{ a.call }}</dd>
+            <dt>Key</dt><dd>{% if a.key_in == crate::extapis::KeyIn::Header %}sent as the header <span class="mono">{{ a.key_name }}</span>{% else if a.key_in == crate::extapis::KeyIn::Bearer %}sent as <span class="mono">Authorization: Bearer</span>{% else %}sent in the address as <span class="mono">?{{ a.key_name }}=</span>{% endif %}<br><span class="sub">{% if a.refused %}The service refused it: put in a new one.{% else %}Added {{ a.key_added }}. It can't be shown again, only replaced.{% endif %}</span></dd>
+          </dl>
+          <div class="api-forms">
+            <details{% if a.key_open %} open{% endif %}><summary class="btn sm secondary">Replace the key</summary>
+              <form method="post" action="/settings/apis/{{ a.name }}/key" class="stack-sm" autocomplete="off">
+                <label class="field">New key<input type="password" name="key" required minlength="8" maxlength="4000" autocomplete="new-password"><span class="help">It takes the old one's place at once.</span></label>
+                <div><button class="btn sm" type="submit">Save the key</button></div>
+              </form></details>
+            <details{% if a.edit_open %} open{% endif %}><summary class="btn sm secondary">Edit</summary>
+              <form method="post" action="/settings/apis/{{ a.name }}/edit" class="stack-sm">
+                <label class="field">Shown as<input name="title" required maxlength="60" value="{{ a.edit.title }}"></label>
+                <label class="field">Address<input name="base_url" type="url" required maxlength="300" value="{{ a.edit.base_url }}"><span class="help">The key is only ever sent here.</span></label>
+                {% call conn(a.name, a.edit) %}{% endcall %}
+                <div><button class="btn sm" type="submit">Save</button></div>
+              </form></details>
+          </div>
+          <h3 class="label">Last calls</h3>
+          {% if a.calls.is_empty() %}<p class="sub">No calls yet.</p>{% else %}
+          {% for c in a.calls %}<a class="sl-job" href="{{ a.log }}"><span class="mono acc-ink">{{ c.at }}</span><span class="sl-job-t"><span class="ell">{{ c.what }}</span><span class="sub ell">{{ c.sub }}</span></span><span class="chip {{ c.tone }}">{{ c.chip }}</span></a>{% endfor %}
+          <p class="sub"><a href="{{ a.log }}">All its calls in the Log</a></p>{% endif %}
+          <h3 class="label">Used by</h3>
+          {% if a.projects.is_empty() %}<p class="sub">No project may use it yet.</p>{% else %}<p class="sl-chiprow">{% for p in a.projects %}<span class="chip">{{ p }}</span>{% endfor %}</p>{% endif %}
+          <p class="sub">Each project picks the APIs its agent may use, in its own Settings.</p>
+        </div>
+        <div class="sl-col">
+          <h3 class="label">What it's for, and your rules</h3>
+          <form method="post" action="/settings/apis/{{ a.name }}/rules" class="stack-sm">
+            <textarea name="rules" rows="4" maxlength="600" aria-label="What {{ a.title }} is for, and your rules" placeholder="e.g. Narration. Every new line costs credits: get my approval for the text first.">{{ a.rules }}</textarea>
+            <div class="row wrap"><span class="sub grow">Agents see it before they call.</span><button class="btn sm" type="submit">Save</button></div>
+          </form>
+          <h3 class="label">Limits</h3>
+          <form method="post" action="/settings/apis/{{ a.name }}/limits" class="lim-form">
+            <div class="lim-row"><label class="lim-t" for="ad-{{ a.name }}"><strong>Calls a day for each project</strong><span class="sub">Above it, calls are refused until you allow more or the next day starts (00:00 UTC). Empty: no limit.</span></label>
+              <div class="lim-c">{% call ui::number("ad", a.name, "daily", "0", "1000000", a.daily) %}{% endcall %}<span class="unit">calls</span></div></div>
+            <div class="lim-row api-paths"><label class="lim-t" for="ap-{{ a.name }}"><strong>Allowed paths</strong><span class="sub">One per line, a * at the end for everything below. Everything else is refused. Empty: every path.</span></label>
+              <textarea class="mono" id="ap-{{ a.name }}" name="paths" rows="3" spellcheck="false" autocapitalize="none" placeholder="/v1/voices">{{ a.paths }}</textarea></div>
+            <div class="lim-save"><button class="btn sm" type="submit">Save limits</button></div>
+          </form>
+        </div>
+      </div>
+      <form method="post" action="/settings/apis/{{ a.name }}/remove" class="sl-danger">
+        <div><strong>Remove this API</strong><span class="sub">Projects lose it at once and its key is deleted. Its calls stay in the Log.</span></div>
+        <button class="btn sm danger" type="submit" data-confirm="Remove {{ a.title }}? Projects lose it at once and its key is deleted. Its calls stay in the Log.">Remove</button>
+      </form>
+    </div>
+  </details>
+  {% endfor %}
+  <details class="sl-item sl-add" id="add-api"{% if adding %} open{% endif %}>
+    <summary><span class="sl-plus" aria-hidden="true">{{ crate::web::icons::icon("plus")|safe }}</span><span class="sl-name acc-ink">Add an API</span><span class="sub sl-proj">any service that takes a key with each call</span></summary>
+    <div class="sl-body">
+      <form method="post" action="/settings/apis" class="form-grid api-add" autocomplete="off" data-api-add>
+        <input type="hidden" name="title" value="{{ add.title }}">
+        <div class="field span-all"><span id="api-presets">Service</span>
+          <div class="api-presets" role="group" aria-labelledby="api-presets">{% for p in presets %}<button type="button" class="btn sm secondary" aria-pressed="false" data-preset="{{ p.name }}" data-title="{{ p.title }}" data-base="{{ p.base_url }}" data-in="{{ p.key_in.as_str() }}" data-key="{{ p.key_name }}">{{ p.title }}</button>{% endfor %}<button type="button" class="btn sm secondary" aria-pressed="false" data-preset="" data-title="" data-base="" data-in="header" data-key="">Another one</button></div>
+          <span class="help">A known service fills in the address and how its key is sent. Another one works the same: type them in from its docs.</span></div>
+        <label class="field">Name<input name="name" required maxlength="40" pattern="[a-z0-9]([a-z0-9\-]*[a-z0-9])?" value="{{ add_name }}" placeholder="e.g. elevenlabs" autocapitalize="none" spellcheck="false" title="Lowercase letters, digits and dashes"><span class="help">Agents use it in the address they call.</span></label>
+        <label class="field">Address<input name="base_url" type="url" required maxlength="300" value="{{ add.base_url }}" placeholder="e.g. https://api.elevenlabs.io"><span class="help">The key is only ever sent here.</span></label>
+        {% call conn("add", add) %}{% endcall %}
+        <label class="field span-all">Key<input type="password" name="key" required minlength="8" maxlength="4000" autocomplete="new-password"><span class="help">Stored encrypted. You can replace it later, but nobody can read it here again.</span></label>
+        <label class="field span-all">What it's for, and your rules<textarea name="rules" rows="3" maxlength="600" placeholder="e.g. Narration. Every new line costs credits: get my approval for the text first.">{{ add_rules }}</textarea></label>
+        <dl class="api-route span-all" data-api-route hidden><dt>An agent calls</dt><dd class="mono">{{ public_url }}/ext/<b data-r="name"></b>/…</dd><dt>AgentFlow calls</dt><dd class="mono"><b data-r="base"></b>/… <span class="sub">with the key</span></dd></dl>
+        <div class="row wrap span-all"><span class="sub grow">No project can use it until you tick it in that project's Settings.</span><button class="btn" type="submit">Add</button></div>
+      </form>
+    </div>
+  </details>
+  </div>
+</section>
