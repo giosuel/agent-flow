@@ -14,7 +14,8 @@ What it does, as the server did until then:
 - keeps the notes, screenshots and vapid.key beside it in files-<...>/ (hard links: a stored file is
   never rewritten, so a link keeps it as it was, at no cost on the same disk). Not secret.key: a
   backup alone never reveals the GitHub tokens;
-- keeps the last 30 daily backups and the last 20 named ones;
+- keeps the last 14 daily backups and the last 5 named ones (the owner, 2027-01-02: 50 full copies
+  had filled viber's disk), and says which older ones it deleted;
 - then runs `agentflow export`, every project as Markdown in <data_dir>/export.
 
 The timer runs it every hour; it makes the day's backup the first time, and does nothing after.
@@ -38,8 +39,8 @@ import time
 import tomllib
 from pathlib import Path
 
-KEEP_DAILY = 30
-KEEP_NAMED = 20
+KEEP_DAILY = 14
+KEEP_NAMED = 5
 FILE_DIRS = ("notes", "screenshots")
 KEY_FILES = ("vapid.key",)
 SPARE = 5 << 30  # the disk is shared with production: a copy leaves 5 GB free
@@ -150,6 +151,7 @@ def backup(data: Path, name: str) -> Path | None:
     else:
         path = out / f"flow-{stamp(False)}.db"
         if path.exists():
+            prune(out)
             return None
     tmp = out / f".{path.name}.tmp"
     files = files_of(path)
@@ -201,6 +203,7 @@ def prune(out: Path) -> None:
         for n in group[: max(0, len(group) - keep)]:
             (out / n).unlink(missing_ok=True)
             shutil.rmtree(files_of(out / n), ignore_errors=True)
+            print(f"deleted the older backup {n}")
 
 
 def export(config: Path) -> None:
