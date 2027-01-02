@@ -1052,7 +1052,7 @@ ol.lrows { padding: 0; margin: 0; list-style: none; gap: 0; }
 .sl-wait .sl-name { flex: 1; }
 .sl-wait-btns { display: flex; gap: 8px; flex: none; }
 /* External APIs: an agent's request, the forms behind Replace the key and Edit, and the add form. */
-.sl-wait.api-ask { flex-direction: column; align-items: flex-start; gap: 10px; margin: 0; }
+.sl-wait.api-ask { flex-direction: column; align-items: flex-start; gap: 10px; margin: 0 0 14px; }
 .api-ask p { margin: 0; color: var(--ink); overflow-wrap: anywhere; }
 .api-forms { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
 .api-forms > details > summary { list-style: none; }

@@ -37,8 +37,16 @@ async fn service() -> (String, Seen) {
             "/v1/moved" => res.status(302).header("location", "http://127.0.0.1:1/elsewhere").body(Body::empty()),
             "/v1/denied" => res.status(401).body(Body::from("no")),
             "/v1/broken" => {
-                let parts = [Ok(Bytes::from("half")), Err(std::io::Error::other("gone"))];
-                res.body(Body::from_stream(futures::stream::iter(parts)))
+                // Its beginning is on the way before it breaks off.
+                let parts = futures::stream::unfold(0, async |i| match i {
+                    0 => Some((Ok(Bytes::from("half")), 1)),
+                    1 => {
+                        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                        Some((Err(std::io::Error::other("gone")), 2))
+                    }
+                    _ => None,
+                });
+                res.body(Body::from_stream(parts))
             }
             _ => res.body(Body::from(body)),
         }
@@ -189,7 +197,12 @@ async fn a_call_is_passed_on_with_the_key_and_never_shows_it() {
     let res = s.http.get(s.url("/ext/eleven/v1/broken")).bearer_auth(&token).send().await.unwrap();
     assert!(res.bytes().await.is_err());
 
-    let log = calls(&s, 5).await;
+    // Without a body: whole, too.
+    assert_eq!(s.http.head(s.url("/ext/eleven/v1/voices")).bearer_auth(&token).send().await.unwrap().status(), 200);
+
+    let log = calls(&s, 6).await;
+    assert!(log.iter().any(|l| l.0 == "Eleven: HEAD voices, 200" && l.3["error"].is_null()), "{log:?}");
+    assert_eq!(log.iter().filter(|l| l.0.contains("cut off")).count(), 1, "{log:?}");
     assert_eq!(log[0].0, "Eleven: POST echo/a%20b, 200");
     let d = &log[0].3;
     assert_eq!(

@@ -162,6 +162,9 @@ struct CallLog {
     call: Value,
     status: Option<u16>,
     got: i64,
+    /// The answer's length, when the service said it. The stream isn't read past its last byte then,
+    /// and not at all when there's none (HEAD), so its end isn't seen.
+    whole: Option<i64>,
     /// Why there's no whole answer.
     broke: Option<String>,
     over: bool,
@@ -199,7 +202,8 @@ impl CallLog {
 
 impl Drop for CallLog {
     fn drop(&mut self) {
-        if !self.over && self.broke.is_none() {
+        let over = self.over || self.whole.is_some_and(|w| self.got >= w);
+        if !over && self.broke.is_none() {
             self.broke = Some("the agent stopped waiting for the answer".into());
         }
         let (db, e) = (self.db.clone(), self.entry());
@@ -295,6 +299,7 @@ async fn forward(
         }),
         status: None,
         got: 0,
+        whole: None,
         broke: None,
         over: false,
     };
@@ -323,6 +328,7 @@ async fn forward(
     };
     let status = res.status();
     log.status = Some(status.as_u16());
+    log.whole = res.content_length().map(|n| n as i64);
     log.call["answer_kind"] = kind_of(res.headers()).into();
     let (n, key_at) = (name.clone(), call.api.key_at);
     if let Err(e) = state.db.run(async move |c| extapis::note_answer(c, &n, key_at, status.as_u16()).await).await {

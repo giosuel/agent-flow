@@ -1032,6 +1032,15 @@ const ROUTES: &[(&str, &str, Rule, Rule, Rule)] = &[
     ("POST", "/settings/push/{id}/remove", No, No, No),
     ("POST", "/settings/push/test", No, No, No),
     ("POST", "/settings/notify", No, No, No),
+    ("GET", "/ext/{*rest}", No, No, Yes),
+    ("POST", "/ext/{*rest}", No, No, Yes),
+    ("PUT", "/ext/{*rest}", No, No, Yes),
+    ("PATCH", "/ext/{*rest}", No, No, Yes),
+    ("DELETE", "/ext/{*rest}", No, No, Yes),
+    ("GET", "/api/external-apis", No, No, Yes),
+    ("POST", "/api/external-apis/{name}/ask", No, No, Yes),
+    ("POST", "/settings/apis", No, No, No),
+    ("POST", "/settings/apis/{name}/{what}", No, No, No),
     ("POST", "/settings/github", No, No, No),
     ("POST", "/settings/github/remove", No, No, No),
     ("POST", "/settings/tokens/{id}/revoke", No, No, No),
@@ -1070,6 +1079,7 @@ fn route_input(method: &str, route: &str) -> (&'static str, &'static str) {
         }
         ("POST", "/settings/build-servers/{name}/rename") => ("", "name=x"),
         ("POST", "/settings/build-servers/{name}/description") => ("", "description=x"),
+        ("POST", "/api/external-apis/{name}/ask") => ("", r#"{"reason":"x"}"#),
         ("POST", "/settings/github" | "/settings/github/remove") => ("", "which=own"),
         ("POST", "/api/builders/pause/{name}") => ("", r#"{"paused":true}"#),
         ("POST", "/api/builders/blobs") => ("", r#"{"shas":[]}"#),
@@ -1106,6 +1116,8 @@ fn route_path(route: &str, job: i64) -> String {
         .replace("{job}", "999")
         .replace("{number}", "999")
         .replace("{*path}", "app.css")
+        .replace("{*rest}", "nobody/x")
+        .replace("{what}", "rules")
         .replace("{secret}", "nosuchsecret")
         .replace("{code}", "AAAA-BBBB")
         .replace("{name}", "nobody")
@@ -1158,7 +1170,8 @@ fn route_methods(rest: &str) -> Vec<String> {
             // The routing function itself, not a handler whose name ends in it.
             !call[..i].chars().next_back().is_some_and(|c| c.is_alphanumeric() || c == '_')
         });
-        if named {
+        // `any(…)` takes each of them.
+        if named || call.contains(" any(") {
             methods.push(m.to_uppercase());
         }
     }
@@ -1169,6 +1182,7 @@ fn route_methods(rest: &str) -> Vec<String> {
 fn a_routes_methods_are_read_from_the_source() {
     assert_eq!(route_methods(r#", get(page).post(save))"#), ["GET", "POST"]);
     assert_eq!(route_methods(", axum::routing::delete(budget(1)))\n.route(\"/x\", get(y))"), ["DELETE"]);
+    assert_eq!(route_methods(", any(forward).layer(company(1)))"), ["GET", "POST", "PUT", "PATCH", "DELETE"]);
     assert_eq!(route_methods(",\n // A bundle.\n post(draft).layer(Limit::max(4 / 3)),\n)"), ["POST"]);
 }
 
