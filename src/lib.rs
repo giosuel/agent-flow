@@ -3,6 +3,7 @@
 
 pub mod actions;
 pub mod activity;
+pub mod api_cmd;
 pub mod approvals;
 pub mod auth;
 pub mod background;
@@ -21,6 +22,7 @@ pub mod contributions;
 pub mod db;
 pub mod demo;
 pub mod export;
+pub mod extapis;
 pub mod github;
 pub mod handbook;
 pub mod hands;

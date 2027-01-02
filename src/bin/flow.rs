@@ -103,6 +103,10 @@ enum Command {
     /// log. `flow note report.md --name "Morning report, 12 Nov" --category "morning report"`.
     /// `flow note --get N-12` prints a note's file back (`--out <file>` saves it).
     Note(cli::NoteArgs),
+    /// Services the owner keeps the keys of (agents): which you may call, asking for one, and
+    /// calling one through AgentFlow, which adds the key. `flow api`, `flow api ask elevenlabs
+    /// "why"`, `flow api call elevenlabs /v1/voices`.
+    Api(agentflow::api_cmd::ApiArgs),
     /// Fetch and start a test build (the owner's machines). Without a product, lists the
     /// products; `run <product> list` lists its builds.
     Run(cli::RunArgs),
@@ -422,6 +426,10 @@ fn real_main() -> anyhow::Result<()> {
             std::process::exit(code);
         }
         Command::Note(args) => cli::note(&config_path, args),
+        Command::Api(args) => {
+            let code = agentflow::api_cmd::run(&config_path, args)?;
+            std::process::exit(code);
+        }
         Command::Time(args) => {
             let code = cli::time(&config_path, args)?;
             std::process::exit(code);

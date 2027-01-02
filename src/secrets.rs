@@ -2,7 +2,7 @@
 //! the agent flow UI settings?"): one for the owner's repositories (Push tag, reading PRs and tags) and
 //! one for other people's (sending contributions). They're kept encrypted in the database with a
 //! key in its own file in the data folder (mode 600), so a copy of the database or a backup alone
-//! doesn't reveal them. Without them, `gh` uses the login of the user it runs as, as before.
+//! doesn't reveal them. External APIs' keys (`crate::extapis`) are sealed the same way. Without them, `gh` uses the login of the user it runs as, as before.
 
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
@@ -68,7 +68,7 @@ fn key(data_dir: &Path) -> anyhow::Result<[u8; 32]> {
     }
 }
 
-fn seal(data_dir: &Path, plain: &str) -> anyhow::Result<String> {
+pub(crate) fn seal(data_dir: &Path, plain: &str) -> anyhow::Result<String> {
     let cipher = Aes256Gcm::new_from_slice(&key(data_dir)?).map_err(|_| anyhow::anyhow!("aes key"))?;
     let nonce = crate::util::random_bytes::<12>();
     let ct = cipher.encrypt(&nonce.into(), plain.as_bytes()).map_err(|_| anyhow::anyhow!("aes-gcm"))?;
@@ -77,7 +77,7 @@ fn seal(data_dir: &Path, plain: &str) -> anyhow::Result<String> {
     Ok(format!("v1:{}", STANDARD.encode(all)))
 }
 
-fn open(data_dir: &Path, sealed: &str) -> anyhow::Result<String> {
+pub(crate) fn open(data_dir: &Path, sealed: &str) -> anyhow::Result<String> {
     let raw = STANDARD.decode(sealed.strip_prefix("v1:").context("an unknown format")?)?;
     if raw.len() < 13 {
         bail!("too short");

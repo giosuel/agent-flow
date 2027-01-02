@@ -150,6 +150,8 @@ struct SettingsPage {
     sessions: Vec<SessionView>,
     /// The Build servers card.
     build_servers: String,
+    /// The External APIs card, when it's the section shown.
+    external_apis: String,
 }
 
 /// A machine with `flow` (the owner, 2026-11-17, D-190: "rename this to clients … and also show
@@ -202,7 +204,7 @@ const SECTIONS: &[(&str, &[Section])] = &[
     ("People", &[("people", "People", "person")]),
     ("Machines", &[("clients", "Clients", "laptop"), ("builders", "Build servers", "server")]),
     ("Agents", &[("agents", "Agent tokens", "robot"), ("consultant", "Consultant", "message")]),
-    ("Connections", &[("github", "GitHub", "git")]),
+    ("Connections", &[("apis", "External APIs", "port"), ("github", "GitHub", "git")]),
 ];
 
 /// The section a key names, or None.
@@ -233,6 +235,10 @@ struct PageQuery {
     done: Option<String>,
     /// What happened on the Build servers card.
     bs: Option<String>,
+    /// What happened in External APIs, and the one that's open.
+    #[serde(rename = "as")]
+    apis: Option<String>,
+    api: Option<String>,
     /// Signed in with a setup or device link where passkeys work later: add one now.
     add_passkey: Option<String>,
 }
@@ -272,6 +278,7 @@ fn notice_for(key: &str) -> Option<&'static str> {
 async fn page(
     State(state): State<AppState>,
     Extension(actor): Extension<Actor>,
+    tz: crate::tz::Tz,
     Query(q): Query<PageQuery>,
 ) -> AppResult<Response> {
     actor.require_owner()?;
@@ -286,7 +293,27 @@ async fn page(
             q.done.as_deref().filter(|d| notice_for(d).is_some()).map(section_of_notice)
         }
     });
-    render_page(&state, &actor, (notice, q.add_passkey.is_some()), q.bs.as_deref(), explicit, None).await
+    let shown =
+        Extra { apis: super::extapis::Shown::from_query(q.apis.as_deref(), q.api.as_deref(), tz), ..Extra::default() };
+    render_page(&state, &actor, (notice, q.add_passkey.is_some()), q.bs.as_deref(), explicit, shown).await
+}
+
+/// The External APIs section after one of its forms was refused.
+pub async fn render_apis(state: &AppState, actor: &Actor, apis: super::extapis::Shown) -> AppResult<Response> {
+    render_page(state, actor, (None, false), None, Some("apis"), Extra { apis, ..Extra::default() }).await
+}
+
+/// What a form just did, beyond a notice.
+#[derive(Default)]
+struct Extra {
+    made: Option<Made>,
+    apis: super::extapis::Shown,
+}
+
+impl From<Made> for Extra {
+    fn from(made: Made) -> Self {
+        Extra { made: Some(made), ..Extra::default() }
+    }
 }
 
 /// A link just made in Settings, shown once (only its hash is kept).
@@ -339,7 +366,7 @@ async fn device_link(
     let me = actor.person().unwrap_or(0);
     let link = make_link(&state, auth::purpose::DEVICE, Some(me), &actor, auth::LINK_MINUTES).await?;
     log(&state, &actor, &ip, Action::Write, "a link for another device made".into()).await;
-    render_page(&state, &actor, (None, false), None, Some("passkeys"), Some(made("device", me, link))).await
+    render_page(&state, &actor, (None, false), None, Some("passkeys"), made("device", me, link).into()).await
 }
 
 /// Settings › People › Invite someone: only the admin (D-273); a link for 7 days.
@@ -351,7 +378,7 @@ async fn invite(
     actor.require_admin()?;
     let link = make_link(&state, auth::purpose::INVITE, None, &actor, auth::INVITE_MINUTES).await?;
     log(&state, &actor, &ip, Action::Write, "an invite made".into()).await;
-    render_page(&state, &actor, (None, false), None, Some("people"), Some(made("invite", 0, link))).await
+    render_page(&state, &actor, (None, false), None, Some("people"), made("invite", 0, link).into()).await
 }
 
 /// Settings › People › Sign-in link: the admin makes a device link for someone who lost theirs.
@@ -365,7 +392,7 @@ async fn person_link(
     let person = state.db.run(async move |c| crate::people::get(c, id).await).await?.ok_or(AppError::NotFound)?;
     let link = make_link(&state, auth::purpose::DEVICE, Some(person.id), &actor, auth::LINK_MINUTES).await?;
     log(&state, &actor, &ip, Action::Write, format!("a sign-in link made for {}", person.name())).await;
-    render_page(&state, &actor, (None, false), None, Some("people"), Some(made("person", person.id, link))).await
+    render_page(&state, &actor, (None, false), None, Some("people"), made("person", person.id, link).into()).await
 }
 
 /// Settings › People › Remove (the security review: nobody could be removed). Only the admin.
@@ -441,7 +468,7 @@ async fn render_page(
     (notice, passkey_hint): (Option<(&'static str, &'static str)>, bool),
     bs: Option<&str>,
     explicit: Option<&'static str>,
-    made: Option<Made>,
+    extra: Extra,
 ) -> AppResult<Response> {
     let current = match actor {
         Actor::Owner { session_id, .. } => *session_id,
@@ -517,6 +544,8 @@ async fn render_page(
         .map(|a| (a.code.clone(), crate::approvals::describe(a), a.machine.clone(), ago(a.created_at, now)))
         .collect();
     let section = explicit.unwrap_or("profile");
+    let asking = super::extapis::asking(state).await?;
+    let external_apis = if section == "apis" { super::extapis::card(state, extra.apis).await? } else { String::new() };
     // Who you are, and the others (D-270, D-272).
     let admin = matches!(actor, Actor::Owner { admin: true, .. });
     let (me_person, people_rows, invites) = state
@@ -579,6 +608,8 @@ async fn render_page(
                     icon,
                     badge: if key == "clients" && !approvals.is_empty() {
                         Some(format!("{} waiting", approvals.len()))
+                    } else if key == "apis" && asking > 0 {
+                        Some(format!("{asking} ask{}", if asking == 1 { "s" } else { "" }))
                     } else if key == "people" && people.len() > 1 {
                         Some(people.len().to_string())
                     } else {
@@ -636,7 +667,7 @@ async fn render_page(
         admin,
         admin_name,
         invites,
-        made,
+        made: extra.made,
         groups,
         section,
         chosen: explicit.is_some(),
@@ -673,6 +704,7 @@ async fn render_page(
         consultant: super::consultant::View { token_hint: consultant_hint, ..super::consultant::view(state).await },
         approvals,
         build_servers: super::remote::servers_card(state, bs).await?,
+        external_apis,
         passkeys_available: state.passkeys.available(),
         public_url: state.config.public_url.clone(),
         // A server whose own flow is a Mac's names Macs once, as its own platform.

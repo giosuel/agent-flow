@@ -13,7 +13,8 @@ export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/agentflow-target}"
 # do 3 first as highest prio"): portable ones, for glibc 2.35 and newer with OpenSSL compiled in
 # (cargo-zigbuild), so a builder with a newer system builds programs this machine runs. That needs
 # `flow` with this project's token (AGENTFLOW_TOKEN_FILE). Otherwise, or with LOCAL=1, they're
-# built here as before.
+# built here, with OpenSSL compiled in too: other machines get this `flow`, and theirs may have
+# another libssl.
 T=x86_64-unknown-linux-gnu
 rel=""
 # A Mac that is the server (D-328) builds here; the Mac programs for other Macs are then its own.
@@ -44,7 +45,7 @@ if [ -z "$rel" ] && [ -n "$darwin" ]; then
   rel="$CARGO_TARGET_DIR/release"
 elif [ -z "$rel" ]; then
   systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 \
-    cargo build --release --locked -j "${JOBS:-2}"
+    cargo build --release --locked --features vendored-openssl -j "${JOBS:-2}"
   rel="$CARGO_TARGET_DIR/release"
 fi
 for bin in agentflow flow agentflow-builder; do

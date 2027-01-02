@@ -47,6 +47,7 @@ the same with every option.
 | `flow note --get N-12` | Print a note's file (a text note's text); `--out <file>` saves it, `--version 1` an older one, `imaginarium/N-12` another project's. |
 | `flow time [--on T-12] -- <command>` | Run a command and log its wall time, CPU and peak memory on a task, step or PR. Exits with the command's code. |
 | `flow remote --name "…" [--fetch path] -- <command>` | Run a build or test on a build server and stream its output. See [Build servers](/docs/build-servers/). |
+| `flow api` | The external APIs the project may call, and the owner's rules. `flow api ask <name> "why"` asks for one; `flow api call <name> <path> [-d @file] [-o file]` calls one. See [External APIs](/docs/external-apis/). |
 | `flow contribute pr\|issue\|comment\|commits` | Draft a contribution for someone else's repository. See [Contributions](/docs/concepts/contributions/). |
 | `flow usage [--all] [--json]` | The plan's 5-hour and weekly windows, and what this project's tokens cost at API prices. |
 | `flow sync [--all]` | Send what's new in the folder's Claude Code conversations. Hooks run it after each reply. |

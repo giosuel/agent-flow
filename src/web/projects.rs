@@ -58,6 +58,9 @@ struct SettingsForm {
     /// Where a job without `--server` goes; the first checked one if it isn't checked.
     #[serde(default)]
     default_builder: String,
+    /// The external APIs its agent may call (D-339), each a checkbox named `apis`.
+    #[serde(default)]
+    apis: Vec<String>,
 }
 
 impl SettingsForm {
@@ -78,6 +81,7 @@ impl SettingsForm {
                 "merge_method" => f.merge_method = v,
                 "builders" => f.builders.push(v),
                 "default_builder" => f.default_builder = v,
+                "apis" => f.apis.push(v),
                 _ => {}
             }
         }
@@ -115,7 +119,7 @@ async fn save_settings(
         ..Default::default()
     };
     let (s, who) = (slug.clone(), actor.name());
-    let (builders, default) = (f.builders.clone(), f.default_builder.clone());
+    let (builders, default, mut apis) = (f.builders.clone(), f.default_builder.clone(), f.apis.clone());
     let result = state
         .db
         .run(async move |c| {
@@ -146,6 +150,22 @@ async fn save_settings(
             if new_server {
                 crate::remote::set_project_builders(&mut tx, p.id, &sorted, &default).await?;
                 changed.push("build servers");
+            }
+            let known = crate::extapis::list(&mut tx).await?;
+            if apis.iter().any(|a| !known.iter().any(|k| &k.name == a)) {
+                return Ok(Err("api"));
+            }
+            apis.sort();
+            apis.dedup();
+            let had: Vec<String> =
+                crate::extapis::of_project(&mut tx, p.id).await?.into_iter().map(|a| a.name).collect();
+            if had != apis {
+                crate::extapis::set_for_project(&mut tx, p.id, &apis).await?;
+                changed.push("external APIs");
+                // Its agent finds out by itself.
+                let now = if apis.is_empty() { "none".to_owned() } else { apis.join(", ") };
+                let what = format!("External APIs you may use now: {now} (hello's external_apis says how)");
+                records::event(&mut tx, Some(p.id), None, "api.changed", &what, &who).await?;
             }
             tx.commit().await?;
             Ok(Ok(changed))
@@ -178,16 +198,19 @@ async fn settings_refused(
     code: &str,
 ) -> AppResult<Response> {
     let s = slug.to_owned();
-    let (p, servers) = state
+    let (p, servers, apis) = state
         .db
         .run(async move |c| {
             let p = projects::require(c, &s).await?;
             let servers = builder_picks(c, &[]).await?;
-            Ok((p, servers))
+            let apis = api_picks(c, p.id, None).await?;
+            Ok((p, servers, apis))
         })
         .await?;
     let builders = servers.into_iter().map(|b| BuilderPick { on: f.builders.contains(&b.name), ..b }).collect();
+    let apis = apis.into_iter().map(|a| ApiPick { on: f.apis.contains(&a.name), ..a }).collect();
     let edit = EditView {
+        apis,
         default_builder: f.default_builder.clone(),
         builders,
         models: super::new_project::choices(super::new_project::MODELS, &f.model),
@@ -325,10 +348,34 @@ async fn builder_picks(c: &mut Conn, on: &[String]) -> anyhow::Result<Vec<Builde
         .collect())
 }
 
+/// Every external API, as a row of a project's Settings, those its agent may use checked (those in
+/// `on`, when given).
+async fn api_picks(c: &mut Conn, project_id: i64, on: Option<&[String]>) -> anyhow::Result<Vec<ApiPick>> {
+    let calls = crate::extapis::calls_today(c).await?;
+    Ok(crate::extapis::list(c)
+        .await?
+        .into_iter()
+        .map(|a| {
+            let on = on.is_some_and(|l| l.contains(&a.name));
+            let today = calls.iter().find(|(n, p, _)| *n == a.name && *p == project_id).map_or(0, |(_, _, n)| *n);
+            let ready = a.refused_at.is_none();
+            let state = match (ready, today) {
+                (false, _) => "key refused".to_owned(),
+                (true, 0) => "ready".to_owned(),
+                (true, 1) => "1 call today".to_owned(),
+                (true, n) => format!("{n} calls today"),
+            };
+            ApiPick { on, ready, state, title: a.title, description: a.description, name: a.name }
+        })
+        .collect())
+}
+
 async fn edit_view(c: &mut Conn, p: &Project) -> anyhow::Result<EditView> {
     let mine = crate::remote::project_builders(c, p.id).await?;
     let on: Vec<String> = mine.iter().map(|b| b.name.clone()).collect();
+    let apis: Vec<String> = crate::extapis::of_project(c, p.id).await?.into_iter().map(|a| a.name).collect();
     Ok(EditView {
+        apis: api_picks(c, p.id, Some(&apis)).await?,
         default_builder: on.first().cloned().unwrap_or_default(),
         builders: builder_picks(c, &on).await?,
         name: p.name.clone(),
@@ -352,6 +399,7 @@ fn settings_notice(code: Option<&str>) -> Option<(String, bool)> {
         "name" => ("The name can't be empty. Nothing was saved.".into(), true),
         "repo" => ("The repository is owner/name, e.g. giosuel/vinculum. Nothing was saved.".into(), true),
         "server" => ("That build server isn't there any more. Nothing was saved.".into(), true),
+        "api" => ("That external API isn't there any more. Nothing was saved.".into(), true),
         "product" => (
             "That build product isn't free or isn't a valid name (lowercase letters, digits and dashes). Nothing was saved.".into(),
             true,
@@ -882,7 +930,23 @@ pub struct BuilderPick {
     description: String,
 }
 
+/// An external API as a row of a project's Settings.
+pub struct ApiPick {
+    name: String,
+    title: String,
+    /// Its agent may call it.
+    on: bool,
+    /// The service takes its key.
+    ready: bool,
+    /// "3 calls today".
+    state: String,
+    /// What it's for and the owner's rules.
+    description: String,
+}
+
 pub struct EditView {
+    /// Every external API, those its agent may call checked (D-339).
+    apis: Vec<ApiPick>,
     /// Every builder, those its agent may use checked (D-327), and where a job without
     /// `--server` goes.
     builders: Vec<BuilderPick>,

@@ -54,6 +54,14 @@ pub struct UpdateProject {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct AskForApi {
+    /// Its name, from hello's external_apis, e.g. "elevenlabs".
+    pub name: String,
+    /// What you need it for and about how much, in a sentence or two: the owner decides by it.
+    pub reason: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct WorkingOn {
     /// One line the owner sees on the project page, e.g. "T-14 and T-16, with 2 subagents". Empty clears it.
     pub note: String,
@@ -291,6 +299,7 @@ pub(crate) async fn hello_reply(
     project: &projects::Project,
     p: &Hello,
     token_dir: &std::path::Path,
+    public_url: &str,
 ) -> anyhow::Result<Value> {
     let prev_hello = projects::hello(c, project.id, &p.session, &p.machine, &p.model, &p.effort).await?;
     // Project-wide decisions since your last session: standing rules to fold into the
@@ -356,6 +365,8 @@ pub(crate) async fn hello_reply(
         "unread_events": unread,
         // Where heavy builds and tests go.
         "builds": crate::remote::build_hint(c, project.id).await?,
+        // Services it may call through AgentFlow, with the owner's rules.
+        "external_apis": crate::extapis::hint(c, project.id, public_url).await?,
         "recent_events": recent.iter().map(|e| json!({"at": crate::util::fmt_utc(e.at), "what": e.summary, "by": e.actor})).collect::<Vec<_>>(),
         // The CLI (publish, screenshot, contribute, remote, wait) needs the same token.
         "cli": {
@@ -387,13 +398,14 @@ impl FlowMcp {
     ) -> Result<CallToolResult, ErrorData> {
         let actor = actor_of(&parts);
         let token_dir = self.state.config.token_dir();
+        let public_url = self.state.config.public_url.clone();
         let a = actor.clone();
         let outcome = self
             .state
             .db
             .run(async move |c| {
                 let project = target_project(c, &a, None, true).await?;
-                let reply = hello_reply(c, &project, &p, &token_dir).await?;
+                let reply = hello_reply(c, &project, &p, &token_dir, &public_url).await?;
                 let what = if p.brief { "hello (brief)" } else { "hello" };
                 Ok(Outcome::new(reply)
                     .summary(format!("{what} from {} on {}", p.session, p.machine))
@@ -436,6 +448,30 @@ impl FlowMcp {
             })
             .await;
         self.finish(&actor, "since_last_check", Action::Read, outcome).await
+    }
+
+    #[tool(
+        description = "Ask the owner to let your project use an external API (ElevenLabs, OpenAI, …) that AgentFlow \
+        keeps the key of; hello's external_apis lists yours and the others you may ask for. They answer in Settings, \
+        and you hear it as news. Then you call it at AgentFlow's address with your own token; you never get the key. \
+        One that isn't listed has to be added by the owner first: ask_question."
+    )]
+    async fn ask_for_api(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<AskForApi>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let actor = actor_of(&parts);
+        let outcome = async {
+            let a = actor.clone();
+            let project = self.state.db.run(async move |c| target_project(c, &a, None, true).await).await?;
+            let title = crate::web::extapis::ask_for(&self.state, project.id, &p.name, &p.reason).await?;
+            Ok(Outcome::new(json!({"asked": p.name, "next": crate::web::extapis::NEXT}))
+                .summary(format!("asked to use {title}"))
+                .project(project.slug))
+        }
+        .await;
+        self.finish(&actor, "ask_for_api", Action::Write, outcome).await
     }
 
     #[tool(

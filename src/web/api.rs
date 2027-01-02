@@ -147,6 +147,7 @@ async fn hello(
         return (StatusCode::FORBIDDEN, Json(json!({"error": "hello is for a project's agent"}))).into_response();
     }
     let token_dir = state.config.token_dir();
+    let public_url = state.config.public_url.clone();
     let a = actor.clone();
     let source = b.source.trim().to_owned();
     let res = state
@@ -170,7 +171,7 @@ async fn hello(
                 effort: keep(b.effort, &project.agent.effort),
                 brief: false,
             };
-            let mut reply = crate::mcp::hello_reply(c, &project, &p, &token_dir).await?;
+            let mut reply = crate::mcp::hello_reply(c, &project, &p, &token_dir, &public_url).await?;
             let news = waiting::read_news(c, project.id, &project.slug).await?;
             reply["news"] = news.iter().map(waiting::news_json).collect::<Vec<_>>().into();
             Ok((reply, Some(p.session), project.slug))
