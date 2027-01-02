@@ -113,6 +113,7 @@ export default defineConfig({
           items: [
             { label: 'Self-hosting', slug: 'docs/self-hosting' },
             { label: 'Build servers', slug: 'docs/build-servers' },
+            { label: 'External APIs', slug: 'docs/external-apis' },
             { label: 'Development', slug: 'docs/development' },
           ],
         },

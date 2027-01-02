@@ -464,6 +464,7 @@ pub fn hello_text(r: &serde_json::Value, source: &str, part: HelloPart) -> Strin
     }
     parts.push(section(8, "Where you are", r.get("where")));
     parts.push(section(6, "Notes coming back", r.get("notes_back")));
+    parts.push(section(5, "External APIs", r.get("external_apis")));
     parts.push(section(7, "Open questions", r.get("open_questions")));
     parts.push(section(3, "Answered this week", r.get("answered_this_week")));
     parts.push(section(

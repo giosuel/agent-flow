@@ -71,6 +71,9 @@ whether each is online and what each is for): `flow remote --name \"Release buil
 target/release/app] -- cargo build --release` runs it on the default one, `--server <name>` on another of \
 yours (every job needs a name, its title in AgentFlow), and prints the output; exit code 75 means it's \
 offline, so build here; 78 means your project has none, so build here. \
+Services that need a key (speech, images, …): the owner keeps the keys in AgentFlow, and you call the ones your \
+project may use through it, without ever getting a key (hello's `external_apis` has the addresses and the owner's \
+rules; `flow api`); `ask_for_api` asks the owner for another. \
 The owner's plan is shared by every agent: `usage` (or `flow usage`) tells how much of its 5-hour and weekly \
 windows is used and what your tokens cost; look before a big job or many subagents. Your token can \
 change only your own project and read all others. Every call is logged.";

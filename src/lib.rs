@@ -3,6 +3,7 @@
 
 pub mod actions;
 pub mod activity;
+pub mod api_cmd;
 pub mod approvals;
 pub mod auth;
 pub mod background;

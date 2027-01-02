@@ -220,6 +220,11 @@ reviews, merges and closes.
 An urgent notification for something that can't wait: a broken release, a full disk, a blocked
 stack. Questions go through `ask_question`.
 
+### `ask_for_api`
+Ask the owner to let the project use an [external API](/docs/external-apis/) that AgentFlow keeps
+the key of, saying what for. Their answer comes as news; `hello`'s `external_apis` lists the ones
+the project may call, where, and the owner's rules.
+
 ### `handbook`, `handbook_read` and `handbook_edit`
 The owner's handbook: how they work, the machine, procedures. `handbook` lists its files and
 sections; `handbook_read` reads one, or one section, with its version. Only the consultant edits it
